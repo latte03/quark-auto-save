@@ -324,6 +324,25 @@ func TestSignNotifyEnabled(t *testing.T) {
 	}
 }
 
+func TestRunNotifyEnabled(t *testing.T) {
+	if !decodeConfig(t, map[string]any{}).RunNotifyEnabled() {
+		t.Fatal("run notify should default to enabled")
+	}
+	if decodeConfig(t, map[string]any{"QUARK_RUN_NOTIFY": "false"}).RunNotifyEnabled() {
+		t.Fatal("string false should disable")
+	}
+	if decodeConfig(t, map[string]any{"QUARK_RUN_NOTIFY": false}).RunNotifyEnabled() {
+		t.Fatal("bool false should disable")
+	}
+	if !decodeConfig(t, map[string]any{"QUARK_RUN_NOTIFY": true}).RunNotifyEnabled() {
+		t.Fatal("bool true should enable")
+	}
+	t.Setenv("QUARK_RUN_NOTIFY", "false")
+	if decodeConfig(t, map[string]any{"QUARK_RUN_NOTIFY": true}).RunNotifyEnabled() {
+		t.Fatal("env false should disable")
+	}
+}
+
 func TestSendSkipsInactiveChannels(t *testing.T) {
 	var out strings.Builder
 	results := New(&out).Send(context.Background(), decodeConfig(t, map[string]any{}), "标题", "正文")

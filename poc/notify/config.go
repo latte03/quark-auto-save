@@ -85,6 +85,20 @@ func (c Config) Int(key string) int {
 	return 0
 }
 
+// RunNotifyEnabled reports whether every finished run pushes a summary, even
+// when nothing new was transferred. Defaults to enabled; set QUARK_RUN_NOTIFY
+// to false (config or env) to keep the old event-only behavior.
+func (c Config) RunNotifyEnabled() bool {
+	if strings.EqualFold(os.Getenv("QUARK_RUN_NOTIFY"), "false") {
+		return false
+	}
+	value, ok := c["QUARK_RUN_NOTIFY"]
+	if !ok || value == nil {
+		return true
+	}
+	return c.Truthy("QUARK_RUN_NOTIFY")
+}
+
 // SignNotifyEnabled reports whether daily sign results join the push body.
 func (c Config) SignNotifyEnabled() bool {
 	if strings.EqualFold(os.Getenv("QUARK_SIGN_NOTIFY"), "false") {

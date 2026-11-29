@@ -43,6 +43,7 @@ export const pushLabels: Record<string, string> = {
   CONSOLE: "控制台",
   HITOKOTO: "随机一言",
   QUARK_SIGN_NOTIFY: "签到结果推送",
+  QUARK_RUN_NOTIFY: "运行摘要推送",
   BARK_PUSH: "Bark 地址",
   BARK_GROUP: "Bark 分组",
   BARK_SOUND: "Bark 声音",

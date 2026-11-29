@@ -71,6 +71,7 @@ var knownKeys = []string{
 	"NTFY_PASSWORD", "NTFY_ACTIONS",
 	"WXPUSHER_APP_TOKEN", "WXPUSHER_TOPIC_IDS", "WXPUSHER_UIDS",
 	"QUARK_SIGN_NOTIFY",
+	"QUARK_RUN_NOTIFY",
 }
 
 var registry = []channel{

@@ -340,6 +340,16 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 	logf("😃 运行时长: %.2fs", time.Since(started).Seconds())
 
 	messages := append(collected, runner.Notifications...)
+	// 运行摘要推送：即使本次没有任何更新/失败事件，正式运行结束也推一条
+	// 执行结果，让「任务跑完了」本身可感知；QUARK_RUN_NOTIFY=false 可关闭。
+	if write && executed > 0 && snapshot.Push.RunNotifyEnabled() {
+		summary := fmt.Sprintf("执行 %d 个任务，%d 个文件已转存", executed, saved)
+		if failedTasks > 0 {
+			summary += fmt.Sprintf("，%d 个任务失败", failedTasks)
+		}
+		summary += fmt.Sprintf("\n运行时长: %.2fs", time.Since(started).Seconds())
+		messages = append([]string{summary}, messages...)
+	}
 	if len(messages) > 0 {
 		if write {
 			s.sendNotifications(out, snapshot.Push, messages)
