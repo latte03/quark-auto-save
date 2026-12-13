@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { AppConfig, PluginConfig, Task } from "../../lib/types";
+import type { AppConfig, PluginConfig, Task, TaskSeed } from "../../lib/types";
 import { deepEqual } from "../../lib/compare";
 import { useBeforeUnload } from "../../hooks/use-before-unload";
 import { emptyTask } from "./constants";
@@ -7,13 +7,38 @@ import { emptyTask } from "./constants";
 type TaskDraftParams = {
   open: boolean;
   task: Task | null;
+  /** 盘搜结果带来的预填，只含 shareurl / taskname。 */
+  seed?: TaskSeed;
   magicRegex: AppConfig["magic_regex"];
   pluginDefaults: Record<string, PluginConfig>;
 };
 
+/**
+ * 新建草稿的初值。`seed` 只覆盖分享链接与任务名——保存路径、排期、结束日期、
+ * 插件一律沿用 `emptyTask`，保证「盘搜一键建」与「任务页新建」的默认值唯一。
+ */
+export function draftFromSeed(seed?: TaskSeed, magicId = ""): Task {
+  const base: Task = { ...structuredClone(emptyTask), magic_id: magicId };
+  if (!seed) return base;
+  return {
+    ...base,
+    shareurl: seed.shareurl,
+    ...(seed.taskname ? { taskname: seed.taskname } : {}),
+  };
+}
+
+/**
+ * 编辑已有任务的草稿：原样深拷贝。`episodes`/`resave` 这类可选字段必须
+ * 跟着任务一起进来，否则打开面板保存一次就被清空了。
+ */
+export function draftFromTask(task: Task): Task {
+  return structuredClone(task);
+}
+
 export function useTaskDraft({
   open,
   task,
+  seed,
   magicRegex,
   pluginDefaults,
 }: TaskDraftParams) {
@@ -21,6 +46,9 @@ export function useTaskDraft({
   const [baseline, setBaseline] = useState("");
   // 规则列表只在新开面板时用来挑默认值；把它放进依赖会让配置刷新重置草稿。
   const magicRegexRef = useRef(magicRegex);
+  // 依赖基本类型而不是 seed 对象本身：父级重渲染时的等价新对象不该重置草稿。
+  const seedShareUrl = seed?.shareurl ?? "";
+  const seedTaskName = seed?.taskname ?? "";
 
   useEffect(() => {
     magicRegexRef.current = magicRegex;
@@ -29,14 +57,16 @@ export function useTaskDraft({
   useEffect(() => {
     if (!open) return;
     const next = task
-      ? structuredClone(task)
-      : {
-          ...structuredClone(emptyTask),
-          magic_id: magicRegexRef.current[0]?.id ?? "",
-        };
+      ? draftFromTask(task)
+      : draftFromSeed(
+          seedShareUrl
+            ? { shareurl: seedShareUrl, ...(seedTaskName ? { taskname: seedTaskName } : {}) }
+            : undefined,
+          magicRegexRef.current[0]?.id ?? "",
+        );
     setDraft(next);
     setBaseline(JSON.stringify(next));
-  }, [open, task]);
+  }, [open, task, seedShareUrl, seedTaskName]);
 
   const dirty = open && baseline !== "" && !deepEqual(draft, JSON.parse(baseline));
   useBeforeUnload(dirty);

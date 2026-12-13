@@ -142,20 +142,29 @@ func ExtractShareURL(raw string) (ShareRef, error) {
 	if pwd := rePasscode.FindStringSubmatch(raw); len(pwd) >= 2 {
 		ref.Passcode = pwd[1]
 	}
+	ref.Paths = ParseSharePath(raw)
+	if len(ref.Paths) > 0 {
+		ref.PdirFID = ref.Paths[len(ref.Paths)-1].FID
+	}
+	return ref, nil
+}
+
+// ParseSharePath extracts the #/list/share/<fid>-<name>/... entries of a share
+// link or of a bare navigation fragment. It is the single place that knows the
+// fragment rules, so callers resolving a subpath never reimplement them.
+func ParseSharePath(raw string) []SharePath {
+	var out []SharePath
 	for _, match := range reSubPath.FindAllStringSubmatch(raw, -1) {
 		name, err := url.PathUnescape(match[2])
 		if err != nil {
 			name = match[2]
 		}
-		ref.Paths = append(ref.Paths, SharePath{
+		out = append(out, SharePath{
 			FID:  match[1],
 			Name: strings.ReplaceAll(name, "*101", "-"),
 		})
 	}
-	if len(ref.Paths) > 0 {
-		ref.PdirFID = ref.Paths[len(ref.Paths)-1].FID
-	}
-	return ref, nil
+	return out
 }
 
 func parseMParam(cookie string) map[string]string {
@@ -642,6 +651,28 @@ func (c *Client) MoveFiles(fids []string, toPdirFID string) error {
 		}
 		if env.Code != 0 {
 			return fmt.Errorf("移动第 %d-%d 个文件: %w", start+1, end, apiErr("move", env, raw))
+		}
+	}
+	return nil
+}
+
+// CopyFiles copies fids into toPdirFID with the same batching and reporting as
+// MoveFiles: one call per server-sized batch, stopping at the first failure.
+func (c *Client) CopyFiles(fids []string, toPdirFID string) error {
+	params := url.Values{"pr": {"ucpro"}, "fr": {"pc"}, "uc_param_str": {""}}
+	for start := 0; start < len(fids); start += moveBatch {
+		end := min(start+moveBatch, len(fids))
+		env, raw, err := c.request(http.MethodPost, c.baseURL+"/1/clouddrive/file/copy", params, map[string]any{
+			"filelist":     fids[start:end],
+			"to_pdir_fid":  toPdirFID,
+			"exclude_fids": []string{},
+			"action_type":  1,
+		})
+		if err != nil {
+			return fmt.Errorf("复制第 %d-%d 个文件: %w", start+1, end, err)
+		}
+		if env.Code != 0 {
+			return fmt.Errorf("复制第 %d-%d 个文件: %w", start+1, end, apiErr("copy", env, raw))
 		}
 	}
 	return nil

@@ -9,7 +9,7 @@ import type { Page } from "../../lib/types";
 
 export type MenuIconId = Extract<
   Page,
-  "overview" | "tasks" | "files" | "runs" | "settings"
+  "overview" | "tasks" | "search" | "files" | "runs" | "settings"
 >;
 
 type Params = Record<string, number>;
@@ -60,6 +60,11 @@ function circlePath(p: Params) {
     `M ${cx - r} ${cy} a ${r} ${r} 0 1 0 ${2 * r} 0 ` +
     `a ${r} ${r} 0 1 0 ${-2 * r} 0`
   );
+}
+
+/** 任意方向线段（两个端点都可动画），给需要沿斜线伸缩的手柄用。 */
+function segmentPath(p: Params) {
+  return `M ${p.x1} ${p.y1} L ${p.x2} ${p.y2}`;
 }
 
 /** 静态形状（d 不随动画变化）。 */
@@ -193,6 +198,38 @@ const ICON_DEFS: Record<
           { my: 0.9, mx: 1, st: 1.14, sq: 0.76 },
         ),
         delay: 120,
+      },
+    ],
+  },
+
+  // 盘搜：放大镜（lucide search）的镜片平移收放，手柄沿同一斜线跟着伸缩，
+  // 看起来像在画面里真的"对焦"了一下。
+  search: {
+    viewBox: "0 0 24 24",
+    shapes: [
+      {
+        render: circlePath,
+        base: { cx: 11, cy: 11, r: 8 },
+        kfs: [
+          kf(0, { cx: 11, cy: 11, r: 8 }),
+          kf(150, { cx: 9.8, cy: 9.8, r: 8.6 }),
+          kf(390, { cx: 12.2, cy: 12.2, r: 7.4 }, EASE_OUT_BACK),
+          kf(570, { cx: 10.6, cy: 10.6, r: 8.15 }),
+          kf(DURATION, { cx: 11, cy: 11, r: 8 }),
+        ],
+        delay: 0,
+      },
+      {
+        render: segmentPath,
+        base: { x1: 21, y1: 21, x2: 16.65, y2: 16.65 },
+        kfs: [
+          kf(0, { x1: 21, y1: 21, x2: 16.65, y2: 16.65 }),
+          kf(150, { x1: 21, y1: 21, x2: 15.9, y2: 15.9 }),
+          kf(390, { x1: 20.6, y1: 20.6, x2: 17.4, y2: 17.4 }, EASE_OUT_BACK),
+          kf(570, { x1: 21, y1: 21, x2: 16.4, y2: 16.4 }),
+          kf(DURATION, { x1: 21, y1: 21, x2: 16.65, y2: 16.65 }),
+        ],
+        delay: 40,
       },
     ],
   },

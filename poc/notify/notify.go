@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -166,7 +167,7 @@ func (s *Sender) Send(ctx context.Context, cfg Config, title, content string) []
 		}
 	}
 	if len(active) == 0 {
-		s.logf("无推送渠道，请检查通知变量是否正确")
+		s.warnNoChannel()
 		return nil
 	}
 
@@ -194,6 +195,23 @@ func (s *Sender) Send(ctx context.Context, cfg Config, title, content string) []
 	}
 	return results
 }
+
+// noChannelWarned makes the "no push channel" line a once-per-process notice.
+// It used to be printed on every run (and on every event), which told the user
+// nothing new: the line is still emitted so the reason stays visible, but only
+// the first time.
+var noChannelWarned atomic.Bool
+
+// warnNoChannel reports the missing channel configuration once per process.
+func (s *Sender) warnNoChannel() {
+	if noChannelWarned.Swap(true) {
+		return
+	}
+	s.logf("无推送渠道，请检查通知变量是否正确（本进程只提示一次）")
+}
+
+// resetNoChannelWarn lets a test see the notice again.
+func resetNoChannelWarn() { noChannelWarned.Store(false) }
 
 // Summary renders a compact one-line outcome for run logs.
 func Summarize(results []Result) string {

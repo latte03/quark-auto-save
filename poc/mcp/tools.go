@@ -223,6 +223,105 @@ func (s *Server) buildTools() []*Tool {
 			Write:   true,
 			Handler: s.toolNotifyTest,
 		},
+		{
+			Name: "list_downloads",
+			Description: "查看下载队列的批次：状态、进度、速度、ETA、排队位次。" +
+				"detail=true 时额外返回每个文件的状态（pending/done/skipped/failed），大批次体积明显变大。",
+			Schema: objectSchema(map[string]any{
+				"detail": booleanSchema("true 时返回每文件明细，默认只返回批次概览"),
+			}),
+			Handler: s.toolListDownloads,
+		},
+		{
+			Name: "pause_download",
+			Description: "暂停一个下载批次（排队中或传输中都可以）。已下载的部分保留在磁盘上，可用 resume_download 续传；" +
+				"id 取自 list_downloads，批次不存在或状态不支持时返回服务端中文错误。",
+			Schema: objectSchema(map[string]any{
+				"id": stringSchema("批次 ID，例如 dl-1700000000000000000"),
+			}, "id"),
+			Write:   true,
+			Handler: s.toolPauseDownload,
+		},
+		{
+			Name:        "resume_download",
+			Description: "恢复一个已暂停的下载批次，从磁盘上的 .part 续传；id 取自 list_downloads，未暂停的批次会被服务端拒绝。",
+			Schema: objectSchema(map[string]any{
+				"id": stringSchema("批次 ID"),
+			}, "id"),
+			Write:   true,
+			Handler: s.toolResumeDownload,
+		},
+		{
+			Name: "cancel_download",
+			Description: "取消一个还没结束的下载批次：不再传输、不能撤销，已下载的 .part 留在磁盘上但不会再自动续传；" +
+				"id 取自 list_downloads，已结束的批次会被服务端拒绝。",
+			Schema: objectSchema(map[string]any{
+				"id": stringSchema("批次 ID"),
+			}, "id"),
+			Write:       true,
+			Destructive: true,
+			Handler:     s.toolCancelDownload,
+		},
+		{
+			Name: "clear_downloads",
+			Description: "清空下载队列里已结束（完成/失败/取消）的批次记录，不影响排队中、传输中与已暂停的批次，也不删除磁盘上的任何文件。" +
+				"返回被移除的批次数。",
+			Schema:  objectSchema(nil),
+			Write:   true,
+			Handler: s.toolClearDownloads,
+		},
+		{
+			Name: "batch_files",
+			Description: "批量操作云端文件，一次最多 200 项，逐项返回 ok/error；部分失败不回滚已成功的项。" +
+				"op=delete 必须显式传 confirm=true，否则本工具直接拒绝、不会发出请求；" +
+				"op=rename 用 name 统一改名，或 items[].name 逐条指定；" +
+				"op=move / op=copy 需要 target_dir 或 target_fid（两个都给且不一致会报错）。任务运行中会被拒绝。",
+			Schema: objectSchema(map[string]any{
+				"op": map[string]any{
+					"type":        "string",
+					"enum":        []string{"delete", "rename", "move", "copy"},
+					"description": "操作类型：delete 删除 / rename 重命名 / move 移动 / copy 复制",
+				},
+				"items": arraySchema(objectSchema(map[string]any{
+					"path": stringSchema("云端绝对路径，例如 /video/tv/a.mp4"),
+					"fid":  stringSchema("文件 ID，与 path 二选一"),
+					"name": stringSchema("该条目的新名称（仅 rename），覆盖请求级 name"),
+				}), "要操作的文件，1-200 项"),
+				"name":       stringSchema("rename 的统一新名称；需要逐条命名时改用 items[].name"),
+				"target_dir": stringSchema("move/copy 的目标目录，例如 /video/新目录"),
+				"target_fid": stringSchema("move/copy 的目标目录 fid，与 target_dir 二选一"),
+				"confirm":    booleanSchema("delete 必须为 true，表示确认删除；其它操作可省略"),
+			}, "op", "items"),
+			Write:       true,
+			Destructive: true,
+			Handler:     s.toolBatchFiles,
+		},
+		{
+			Name: "share_tree",
+			Description: "递归展开分享目录，返回 name/fid/is_dir/size/children 节点树；只读，不会转存。" +
+				"depth 默认 1、上限 3；节点超过 2000 个会标注 truncated。" +
+				"subpath、pdir_fid、startfid 都指同一个位置，最多用一个，冲突会报错而不是猜。",
+			Schema: objectSchema(map[string]any{
+				"shareurl": stringSchema("分享链接 https://pan.quark.cn/s/xxx，可带 #/list/share/<fid> 子路径"),
+				"subpath":  stringSchema("子路径： #/list/share/<fid>-<名字>，或 /剧集/Season 1"),
+				"pdir_fid": stringSchema("目录 fid，与 subpath / startfid 三选一"),
+				"startfid": stringSchema("起始文件 fid，与 subpath / pdir_fid 三选一"),
+				"depth":    integerSchema("展开深度 1-3，默认 1"),
+			}, "shareurl"),
+			Handler: s.toolShareTree,
+		},
+		{
+			Name: "share_summary",
+			Description: "汇总分享目录：标题、文件数、集数、缺失集号、大小分布（min/median/max/total）、是否含压缩包、垃圾文件与子目录；只读，不会转存。" +
+				"位置来源同 share_tree（subpath / pdir_fid / startfid 三选一），节点超过 2000 个会标注 truncated。",
+			Schema: objectSchema(map[string]any{
+				"shareurl": stringSchema("分享链接 https://pan.quark.cn/s/xxx，可带 #/list/share/<fid> 子路径"),
+				"subpath":  stringSchema("子路径： #/list/share/<fid>-<名字>，或 /剧集/Season 1"),
+				"pdir_fid": stringSchema("目录 fid，与 subpath / startfid 三选一"),
+				"startfid": stringSchema("起始文件 fid，与 subpath / pdir_fid 三选一"),
+			}, "shareurl"),
+			Handler: s.toolShareSummary,
+		},
 	}
 }
 
@@ -622,6 +721,163 @@ func (s *Server) toolNotifyTest(ctx context.Context, args map[string]any) (any, 
 	}
 	var data map[string]any
 	if err := s.api.post(ctx, "/api/notify/test", body, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// ---------- download queue ----------
+
+func (s *Server) toolListDownloads(ctx context.Context, args map[string]any) (any, error) {
+	// detail is opt-in: a large batch carries one entry per file and would
+	// otherwise ride along on every poll of the queue.
+	query := url.Values{}
+	if boolArg(args, "detail") {
+		query.Set("detail", "1")
+	}
+	var data map[string]any
+	if err := s.api.get(ctx, "/api/downloads", query, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// downloadAction posts one queue control verb. All three share the same
+// {id}/<action> route and the same 404 when the batch or its state says no, so
+// the handler's Chinese message is passed straight through.
+func (s *Server) downloadAction(ctx context.Context, args map[string]any, action string) (any, error) {
+	id := stringArg(args, "id")
+	if id == "" {
+		return nil, errors.New("id 不能为空，先 list_downloads 取批次 ID")
+	}
+	var data map[string]any
+	path := "/api/downloads/" + url.PathEscape(id) + "/" + action
+	if err := s.api.post(ctx, path, map[string]any{}, &data); err != nil {
+		return nil, err
+	}
+	return map[string]any{"id": id, "action": action, "ok": true}, nil
+}
+
+func (s *Server) toolPauseDownload(ctx context.Context, args map[string]any) (any, error) {
+	return s.downloadAction(ctx, args, "pause")
+}
+
+func (s *Server) toolResumeDownload(ctx context.Context, args map[string]any) (any, error) {
+	return s.downloadAction(ctx, args, "resume")
+}
+
+func (s *Server) toolCancelDownload(ctx context.Context, args map[string]any) (any, error) {
+	return s.downloadAction(ctx, args, "cancel")
+}
+
+func (s *Server) toolClearDownloads(ctx context.Context, _ map[string]any) (any, error) {
+	var data map[string]any
+	if err := s.api.post(ctx, "/api/downloads/clear", map[string]any{}, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// ---------- cloud batch operations ----------
+
+// maxBatchFiles mirrors the server's own limit, so an oversized list fails
+// before it is sent instead of coming back as one opaque 400.
+const maxBatchFiles = 200
+
+func (s *Server) toolBatchFiles(ctx context.Context, args map[string]any) (any, error) {
+	op := strings.ToLower(stringArg(args, "op"))
+	switch op {
+	case "delete", "rename", "move", "copy":
+	default:
+		return nil, fmt.Errorf("op 只支持 delete / rename / move / copy，收到 %q", op)
+	}
+	rawItems, ok := args["items"].([]any)
+	if !ok || len(rawItems) == 0 {
+		return nil, errors.New("items 需要 1 到 200 个文件")
+	}
+	if len(rawItems) > maxBatchFiles {
+		return nil, fmt.Errorf("一次最多处理 %d 个文件，请分批调用", maxBatchFiles)
+	}
+	items := make([]map[string]any, 0, len(rawItems))
+	for index, raw := range rawItems {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("items[%d] 必须是含 path 或 fid 的对象", index)
+		}
+		path := stringArg(item, "path")
+		fid := stringArg(item, "fid")
+		if path == "" && fid == "" {
+			return nil, fmt.Errorf("items[%d] 需要 path 或 fid", index)
+		}
+		entry := map[string]any{"path": path, "fid": fid}
+		if name := stringArg(item, "name"); name != "" {
+			entry["name"] = name
+		}
+		items = append(items, entry)
+	}
+	// Deleting is the only irreversible operation here; it stays behind the
+	// same explicit confirmation the server endpoint requires. The tool never
+	// fills confirm in on the caller's behalf.
+	confirm := boolArg(args, "confirm")
+	if op == "delete" && !confirm {
+		return nil, errors.New("批量删除需要显式 confirm=true（本工具不会替调用方确认）")
+	}
+	body := map[string]any{
+		"op":         op,
+		"items":      items,
+		"name":       stringArg(args, "name"),
+		"target_dir": stringArg(args, "target_dir"),
+		"target_fid": stringArg(args, "target_fid"),
+		"confirm":    confirm,
+	}
+	var data map[string]any
+	if err := s.api.post(ctx, "/api/files/batch", body, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// ---------- share exploration ----------
+
+// shareTargetBody forwards only the caller's answers: the server merges the
+// three position sources and reports a conflict instead of guessing one.
+func shareTargetBody(args map[string]any) (map[string]any, error) {
+	shareurl := stringArg(args, "shareurl")
+	if shareurl == "" {
+		return nil, errors.New("shareurl 不能为空")
+	}
+	return map[string]any{
+		"shareurl": shareurl,
+		"subpath":  stringArg(args, "subpath"),
+		"pdir_fid": stringArg(args, "pdir_fid"),
+		"startfid": stringArg(args, "startfid"),
+	}, nil
+}
+
+func (s *Server) toolShareTree(ctx context.Context, args map[string]any) (any, error) {
+	body, err := shareTargetBody(args)
+	if err != nil {
+		return nil, err
+	}
+	depth, err := intArg(args, "depth", 0)
+	if err != nil {
+		return nil, err
+	}
+	body["depth"] = depth
+	var data map[string]any
+	if err := s.api.post(ctx, "/api/share/tree", body, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (s *Server) toolShareSummary(ctx context.Context, args map[string]any) (any, error) {
+	body, err := shareTargetBody(args)
+	if err != nil {
+		return nil, err
+	}
+	var data map[string]any
+	if err := s.api.post(ctx, "/api/share/summary", body, &data); err != nil {
 		return nil, err
 	}
 	return data, nil

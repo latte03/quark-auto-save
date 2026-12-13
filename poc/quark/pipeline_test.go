@@ -241,3 +241,303 @@ func TestUpdateSavepathFIDIgnoresEndDateForOnceTasks(t *testing.T) {
 		t.Fatalf("mkdirs = %v", api.mkdirs)
 	}
 }
+
+// TestPipelineFiltersEpisodesAfterRename pins P2-1: the judgment runs on the
+// renamed file name, so an episode is selected by the number the pattern put
+// there, and the dropped leaf never reaches the transfer plan.
+func TestPipelineFiltersEpisodesAfterRename(t *testing.T) {
+	api := &fakeAPI{
+		share: map[string][]ShareFile{"0": {
+			{FID: "f1", ShareFIDToken: "t1", FileName: "Show.S01E01.mkv"},
+			{FID: "f2", ShareFIDToken: "t2", FileName: "Show.S01E02.mkv"},
+			{FID: "f3", ShareFIDToken: "t3", FileName: "Show.S01E03.mkv"},
+		}},
+		dest: map[string][]ShareFile{"/tv": {}},
+	}
+	runner, out := newFakeRunner(api)
+	task := newPipelineTask("/tv")
+	task.Pattern = `.*\.mkv`
+	task.Replace = `测试.S01E{E}.mkv`
+	task.Episodes = "2-3"
+	tree, err := runner.DoSaveTask(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree == nil || tree.Size() != 2 {
+		t.Fatalf("tree = %#v", tree)
+	}
+	var kept []string
+	for _, child := range tree.Root().Children {
+		kept = append(kept, child.Data.FileNameRe)
+	}
+	if strings.Join(kept, ",") != "测试.S01E02.mkv,测试.S01E03.mkv" {
+		t.Fatalf("kept = %v", kept)
+	}
+	if len(api.renames) != 2 {
+		t.Fatalf("only the kept leaves may be renamed: %v", api.renames)
+	}
+	for _, rename := range api.renames {
+		if rename.Name == "测试.S01E01.mkv" {
+			t.Fatalf("dropped episode was renamed: %v", api.renames)
+		}
+	}
+	if !strings.Contains(out.String(), "按 episodes 过滤：保留 2，剔除 1") {
+		t.Fatalf("missing filter summary:\n%s", out.String())
+	}
+}
+
+// TestPipelineEpisodesDropsUnnumberedFiles covers the strict side of the
+// whitelist: a file whose name carries no episode number is not proven to be in
+// range, so it stays out of the plan as well.
+func TestPipelineEpisodesDropsUnnumberedFiles(t *testing.T) {
+	api := &fakeAPI{
+		share: map[string][]ShareFile{"0": {
+			{FID: "f1", ShareFIDToken: "t1", FileName: "Show.S01E02.mkv"},
+			{FID: "f2", ShareFIDToken: "t2", FileName: "readme.txt"},
+		}},
+		dest: map[string][]ShareFile{"/tv": {}},
+	}
+	runner, out := newFakeRunner(api)
+	task := newPipelineTask("/tv")
+	task.Pattern = `.*`
+	task.Episodes = "2"
+	tree, err := runner.DoSaveTask(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree == nil || tree.Size() != 1 {
+		t.Fatalf("tree = %#v", tree)
+	}
+	if name := tree.Root().Children[0].Data.FileNameRe; name != "Show.S01E02.mkv" {
+		t.Fatalf("kept = %q", name)
+	}
+	if !strings.Contains(out.String(), "按 episodes 过滤：保留 1，剔除 1") {
+		t.Fatalf("missing filter summary:\n%s", out.String())
+	}
+}
+
+// TestPipelineEpisodesEmptyKeepsEverythingAndStaysQuiet is the no-regression
+// half: without the field nothing is filtered and no filter line is printed.
+func TestPipelineEpisodesEmptyKeepsEverythingAndStaysQuiet(t *testing.T) {
+	api := &fakeAPI{
+		share: map[string][]ShareFile{"0": {
+			{FID: "f1", ShareFIDToken: "t1", FileName: "Show.S01E02.mkv"},
+			{FID: "f2", ShareFIDToken: "t2", FileName: "readme.txt"},
+		}},
+		dest: map[string][]ShareFile{"/tv": {}},
+	}
+	runner, out := newFakeRunner(api)
+	task := newPipelineTask("/tv")
+	task.Pattern = `.*`
+	tree, err := runner.DoSaveTask(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree == nil || tree.Size() != 2 {
+		t.Fatalf("tree = %#v", tree)
+	}
+	if strings.Contains(out.String(), "按 episodes 过滤") {
+		t.Fatalf("empty episodes must not log a filter line:\n%s", out.String())
+	}
+}
+
+// TestPipelineBadEpisodesWarnsInsteadOfDroppingEverything covers a hand-edited
+// config: the save API rejects it, but an already scheduled run must not transfer
+// nothing because of it.
+func TestPipelineBadEpisodesWarnsInsteadOfDroppingEverything(t *testing.T) {
+	api := &fakeAPI{
+		share: map[string][]ShareFile{"0": {
+			{FID: "f1", ShareFIDToken: "t1", FileName: "Show.S01E02.mkv"},
+		}},
+		dest: map[string][]ShareFile{"/tv": {}},
+	}
+	runner, out := newFakeRunner(api)
+	task := newPipelineTask("/tv")
+	task.Pattern = `.*`
+	task.Episodes = "abc"
+	tree, err := runner.DoSaveTask(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree == nil || tree.Size() != 1 {
+		t.Fatalf("tree = %#v", tree)
+	}
+	if !strings.Contains(out.String(), "⚠ episodes 解析失败，本次不做集号过滤") {
+		t.Fatalf("missing warning:\n%s", out.String())
+	}
+}
+
+// ---------- resave (P2-1 upgrade) ----------
+
+// resaveAPI overrides fakeAPI's delete/recycle calls so a test can prove the old
+// destination file is removed before the leaf is transferred again.
+type resaveAPI struct {
+	*fakeAPI
+	deletes []string
+	recycle []RecycleItem
+	purged  []string
+}
+
+func (f *resaveAPI) Delete(fids []string) (string, error) {
+	f.deletes = append(f.deletes, fids...)
+	return "task-0", nil
+}
+
+func (f *resaveAPI) RecycleList() ([]RecycleItem, error) { return f.recycle, nil }
+
+func (f *resaveAPI) RecycleRemove(recordIDs []string) error {
+	f.purged = append(f.purged, recordIDs...)
+	return nil
+}
+
+// newResaveFixture is one episode that is already in the destination under its
+// final name: 新源.S01E02.mkv would become 剧集.S01E02.mkv, which exists as old-2.
+func newResaveFixture() *resaveAPI {
+	return &resaveAPI{fakeAPI: &fakeAPI{
+		share: map[string][]ShareFile{"0": {
+			{FID: "sf-2", ShareFIDToken: "t2", FileName: "新源.S01E02.mkv"},
+		}},
+		dest: map[string][]ShareFile{"/tv": {
+			{FID: "old-2", FileName: "剧集.S01E02.mkv"},
+		}},
+		savedFiles: []ShareFile{{FID: "saved-2", FileName: "剧集.S01E02.mkv"}},
+	}, recycle: []RecycleItem{{RecordID: "record-2", FID: "old-2"}}}
+}
+
+func newResaveRunner(api API) (*Runner, *bytes.Buffer) {
+	out := &bytes.Buffer{}
+	runner := NewRunner(api, nil)
+	runner.DryRun = false
+	runner.Out = out
+	return runner, out
+}
+
+func newResaveTask(resave bool) *Task {
+	task := newPipelineTask("/tv")
+	task.Pattern = `新源.*`
+	task.Replace = `剧集.S01E{E}.mkv`
+	task.Episodes = "2"
+	task.Resave = resave
+	return task
+}
+
+// TestResaveOffStillSkipsExistingFile pins the default: without resave a task
+// that finds its final name in the destination transfers nothing and deletes
+// nothing.
+func TestResaveOffStillSkipsExistingFile(t *testing.T) {
+	api := newResaveFixture()
+	runner, out := newResaveRunner(api)
+	tree, err := runner.DoSaveTask(newResaveTask(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree != nil || api.saves != 0 {
+		t.Fatalf("existing file was handled: tree=%v saves=%d", tree, api.saves)
+	}
+	if len(api.deletes) != 0 {
+		t.Fatalf("resave off deleted something: %v", api.deletes)
+	}
+	if len(runner.Replacements) != 0 || strings.Contains(out.String(), "重存") {
+		t.Fatalf("resave off must not log replacements: %v\n%s", runner.Replacements, out.String())
+	}
+}
+
+// TestResaveReplacesExistingFile is the upgrade path: delete the old copy once,
+// purge its recycle record, then transfer and rename the episode as usual.
+func TestResaveReplacesExistingFile(t *testing.T) {
+	api := newResaveFixture()
+	runner, out := newResaveRunner(api)
+	tree, err := runner.DoSaveTask(newResaveTask(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree == nil || tree.Size() != 1 {
+		t.Fatalf("tree = %#v", tree)
+	}
+	if name := tree.Root().Children[0].Data.FileNameRe; name != "剧集.S01E02.mkv" {
+		t.Fatalf("saved leaf = %q", name)
+	}
+	if len(api.deletes) != 1 || api.deletes[0] != "old-2" {
+		t.Fatalf("deletes = %v, want [old-2]", api.deletes)
+	}
+	if api.saves != 1 {
+		t.Fatalf("saves = %d, want 1", api.saves)
+	}
+	if len(api.purged) != 1 || api.purged[0] != "record-2" {
+		t.Fatalf("recycle purge = %v, want [record-2]", api.purged)
+	}
+	if len(api.renames) != 1 || api.renames[0].Name != "剧集.S01E02.mkv" {
+		t.Fatalf("renames = %v", api.renames)
+	}
+	if len(runner.Replacements) != 1 || runner.Replacements[0] != "剧集.S01E02.mkv" {
+		t.Fatalf("replacements = %v", runner.Replacements)
+	}
+	if !strings.Contains(out.String(), "重存：删除 剧集.S01E02.mkv（旧 old-2）") {
+		t.Fatalf("missing resave log:\n%s", out.String())
+	}
+}
+
+// TestResaveDryRunOnlyPlans covers the drill: no delete request, but the plan
+// still shows the replacement so a caller can see what a real run would do.
+func TestResaveDryRunOnlyPlans(t *testing.T) {
+	api := newResaveFixture()
+	runner, out := newResaveRunner(api)
+	runner.DryRun = true
+	tree, err := runner.DoSaveTask(newResaveTask(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree == nil || tree.Size() != 1 || !tree.Root().Children[0].Data.Planned {
+		t.Fatalf("tree = %#v", tree)
+	}
+	if len(api.deletes) != 0 || api.saves != 0 {
+		t.Fatalf("dry run wrote: deletes=%v saves=%d", api.deletes, api.saves)
+	}
+	if len(runner.Replacements) != 1 {
+		t.Fatalf("replacements = %v", runner.Replacements)
+	}
+	if !strings.Contains(out.String(), "（演练）将删除并重存 剧集.S01E02.mkv") {
+		t.Fatalf("missing drill resave log:\n%s", out.String())
+	}
+}
+
+// TestResaveWithoutOldFidFailsLoudly: a destination entry without a fid cannot be
+// replaced, and the task must stop instead of saving over it blindly.
+func TestResaveWithoutOldFidFailsLoudly(t *testing.T) {
+	api := newResaveFixture()
+	api.dest["/tv"] = []ShareFile{{FileName: "剧集.S01E02.mkv"}}
+	runner, _ := newResaveRunner(api)
+	tree, err := runner.DoSaveTask(newResaveTask(true))
+	if err == nil {
+		t.Fatalf("resave without a fid must fail, tree = %#v", tree)
+	}
+	if !strings.Contains(err.Error(), "找不到") {
+		t.Fatalf("error = %v", err)
+	}
+	if api.saves != 0 || len(api.deletes) != 0 {
+		t.Fatalf("nothing may be written: saves=%d deletes=%v", api.saves, api.deletes)
+	}
+}
+
+// failingResaveAPI makes the delete request fail: half a replacement is worse
+// than none, so the task must stop before transferring anything.
+type failingResaveAPI struct{ *resaveAPI }
+
+func (f *failingResaveAPI) Delete([]string) (string, error) {
+	return "", &APIError{Op: "delete", Status: 400, Code: 1, Message: "空间不足"}
+}
+
+func TestResaveDeleteFailureStopsTask(t *testing.T) {
+	base := newResaveFixture()
+	runner, _ := newResaveRunner(&failingResaveAPI{resaveAPI: base})
+	tree, err := runner.DoSaveTask(newResaveTask(true))
+	if err == nil {
+		t.Fatalf("a failed delete must fail the task, tree = %#v", tree)
+	}
+	if !strings.Contains(err.Error(), "删除已存在的文件") {
+		t.Fatalf("error = %v", err)
+	}
+	if base.saves != 0 {
+		t.Fatalf("nothing may be transferred after a failed delete: saves=%d", base.saves)
+	}
+}

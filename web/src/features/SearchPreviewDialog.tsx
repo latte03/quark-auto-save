@@ -6,6 +6,7 @@ import { shareDetail, type ShareDetail, type ShareDetailFile } from "../lib/api"
 import { cn } from "../lib/utils";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
+import { ResultCard } from "./search/ResultCard";
 import {
   Dialog,
   DialogBody,
@@ -112,22 +113,19 @@ export function SearchPreviewDialog({
         </DialogHeader>
 
         <DialogBody className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge variant="info">{hit?.source || "搜索结果"}</Badge>
-            {hit?.channel ? (
-              <span className="font-mono text-[12px] text-subtle">
-                {hit.channel}
-              </span>
-            ) : null}
-            {hit?.datetime ? (
-              <span className="font-mono text-[12px] text-subtle">
-                {hit.datetime}
-              </span>
-            ) : null}
-            <span className="ml-auto font-mono text-[12px] text-subtle">
-              {loading ? "读取中…" : `${files.length} 项`}
-            </span>
-          </div>
+          {/* 与盘搜页共用同一个结果卡片；标题已在 DialogTitle 里，摘要形态
+              只保留徽标与来源时间，观感与改造前保持一致。 */}
+          {hit ? (
+            <ResultCard
+              hit={hit}
+              variant="summary"
+              trailing={
+                <span className="ml-auto font-mono text-[12px] text-subtle">
+                  {loading ? "读取中…" : `${files.length} 项`}
+                </span>
+              }
+            />
+          ) : null}
 
           <div className="flex flex-wrap items-center gap-1 rounded-md border border-line bg-line-soft/40 px-2.5 py-1.5 text-[12px]">
             <button

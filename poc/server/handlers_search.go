@@ -20,11 +20,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	snapshot := s.store.Snapshot()
 	options := snapshot.Sources
-	cloudConfigured := options.CloudSaver.Enable && strings.TrimSpace(options.CloudSaver.Server) != ""
+	cloudConfigured := options.CloudSaver.Enable && len(options.CloudSaver.Endpoints()) > 0
 	cloudReady := cloudConfigured &&
 		(strings.TrimSpace(options.CloudSaver.Token) != "" ||
 			(strings.TrimSpace(options.CloudSaver.Username) != "" && strings.TrimSpace(options.CloudSaver.Password) != ""))
-	panReady := options.PanSou.Enable && strings.TrimSpace(options.PanSou.Server) != ""
+	panReady := options.PanSou.Enable && len(options.PanSou.Endpoints()) > 0
 	if !cloudReady && !panReady {
 		switch {
 		case cloudConfigured:
@@ -43,7 +43,10 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	options.CloudSaver.Enable = cloudReady
 	options.PanSou.Enable = panReady
 	options.HTTP = s.http
-	results, messages, token := source.Search(keyword, r.URL.Query().Get("deep") == "1", options)
+	// 检索参数全部可选：不传时与旧的 /api/search 行为完全一致。
+	// 其中 verify 本波次只接收、不参与过滤（等 P3-M3 接入 pansou 校验后生效）。
+	query := source.QueryFromValues(r.URL.Query())
+	results, messages, token := source.SearchContext(r.Context(), keyword, query, options)
 	if token != "" {
 		if err := s.store.UpdateSourceToken(token); err != nil {
 			s.logger.Printf("保存 CloudSaver token 失败: %v", err)

@@ -5,7 +5,7 @@ import {
   Play,
   Trash2,
 } from "lucide-react";
-import type { AppConfig, PluginConfig, Task } from "../lib/types";
+import type { AppConfig, PluginConfig, Task, TaskSeed } from "../lib/types";
 import { Button } from "../components/ui/button";
 import {
   Sheet,
@@ -22,6 +22,7 @@ import { useToast } from "../components/ToastProvider";
 import { FilePickerDialog } from "./FilePickerDialog";
 import { SearchPreviewDialog } from "./SearchPreviewDialog";
 import { BasicInfoSection } from "./task-sheet/BasicInfoSection";
+import { AdvancedSection } from "./task-sheet/AdvancedSection";
 import { ScheduleSection } from "./task-sheet/ScheduleSection";
 import { MatchSection } from "./task-sheet/MatchSection";
 import { PluginsSection } from "./task-sheet/PluginsSection";
@@ -30,6 +31,7 @@ import {
   type PickerMode,
 } from "./task-sheet/TaskDraftContext";
 import { useTaskDraft } from "./task-sheet/useTaskDraft";
+import { normalizeDraft } from "./task-sheet/payload";
 import { useShareSearch } from "./task-sheet/useShareSearch";
 import { useLinkValidation } from "./task-sheet/useLinkValidation";
 
@@ -42,6 +44,8 @@ type TaskSheetProps = {
   searchReady: boolean;
   /** 打开时自动展开搜索面板（失效修复入口直接带用户到搜索）。 */
   initialSearch?: boolean;
+  /** 盘搜结果的预填：只有 shareurl / taskname，其余字段仍走面板默认值。 */
+  seed?: TaskSeed;
   onOpenSettings: () => void;
   onSave: (task: Task, runAfter: boolean) => Promise<boolean>;
   onTry: (task: Task) => Promise<boolean>;
@@ -56,6 +60,7 @@ export function TaskSheet({
   pluginDefaults,
   searchReady,
   initialSearch = false,
+  seed,
   onOpenSettings,
   onSave,
   onTry,
@@ -65,6 +70,7 @@ export function TaskSheet({
   const { draft, setDraft, dirty, update, updateAddition } = useTaskDraft({
     open,
     task,
+    seed,
     magicRegex,
     pluginDefaults,
   });
@@ -123,11 +129,12 @@ export function TaskSheet({
       );
       return null;
     }
-    const next: Task = {
+    // normalizeDraft 负责「空的 episodes 不进提交」等归一，见 payload.ts。
+    const next = normalizeDraft({
       ...draft,
       shareurl_ban: undefined,
       status: banned ? "tracking" : draft.status,
-    };
+    });
     if (!onceMode) delete next.mode;
     if (!downloadOnly) delete next.download_only;
     return next;
@@ -213,6 +220,7 @@ export function TaskSheet({
               <>
                 <MatchSection open={open} />
                 <PluginsSection open={open} />
+                <AdvancedSection />
               </>
             )}
           </SheetBody>

@@ -344,6 +344,8 @@ func TestRunNotifyEnabled(t *testing.T) {
 }
 
 func TestSendSkipsInactiveChannels(t *testing.T) {
+	// 提示是每进程一次的，别的用例可能已经用掉了，这里从头算。
+	resetNoChannelWarn()
 	var out strings.Builder
 	results := New(&out).Send(context.Background(), decodeConfig(t, map[string]any{}), "标题", "正文")
 	if len(results) != 0 {

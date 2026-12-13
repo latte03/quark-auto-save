@@ -123,6 +123,16 @@ type Runner struct {
 	SaveBatch     int
 	savepathFID   map[string]string
 	Notifications []string
+	// episodes is the task's current selector (empty = no filter), and the two
+	// counters feed the single "按 episodes 过滤" line per task.
+	episodes       EpisodeFilter
+	episodeKept    int
+	episodeDropped int
+	// Replacements lists the destination files this task deleted (or, in a
+	// drill, would delete) because of Resave, in pipeline order. The upgrade
+	// endpoint reports them so a dry-run caller sees which episodes get
+	// replaced.
+	Replacements []string
 }
 
 func NewRunner(api API, rules []Rule) *Runner {
@@ -205,9 +215,19 @@ func (r *Runner) UpdateSavepathFID(tasks []*Task) error {
 // DoSaveTask mirrors Quark.do_save_task: validate the share, diff the
 // destination, transfer missing files and rename them.
 func (r *Runner) DoSaveTask(task *Task) (*Tree, error) {
+	r.episodes, r.episodeKept, r.episodeDropped = EpisodeFilter{}, 0, 0
+	r.Replacements = nil
 	if task.ShareURLBan != "" {
 		r.logf("《%s》：%s", task.TaskName, task.ShareURLBan)
 		return nil, nil
+	}
+	if filter, err := task.EpisodesOf(); err != nil {
+		// A hand-edited config can carry a bad value; the save API rejects it,
+		// but a scheduled run must still do something sensible. Transferring
+		// everything (and saying so) beats silently dropping the task.
+		r.logf("⚠ episodes 解析失败，本次不做集号过滤：%v", err)
+	} else {
+		r.episodes = filter
 	}
 	ref, err := ExtractShareURL(task.ShareURL)
 	if err != nil {
@@ -228,6 +248,9 @@ func (r *Runner) DoSaveTask(task *Task) (*Tree, error) {
 	tree, err := r.dirCheckAndSave(task, ref.PwdID, stoken.Stoken, ref.PdirFID, "")
 	if err != nil {
 		return nil, err
+	}
+	if !r.episodes.Empty() {
+		r.logf("按 episodes 过滤：保留 %d，剔除 %d", r.episodeKept, r.episodeDropped)
 	}
 	if tree.Size() > 0 {
 		r.doRename(tree)
@@ -303,6 +326,16 @@ func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath 
 	pattern, replace := magic.ResolveTask(task.MagicID, task.Pattern, task.Replace)
 
 	var needSave []*ShareFile
+	// replaceExisting drops one destination entry when resave is on, and keeps the
+	// locally cached listing in sync so the next Exists call no longer sees it.
+	replaceExisting := func(existing string) (string, error) {
+		removed, err := r.resaveFile(dirFiles, existing)
+		if err != nil {
+			return "", err
+		}
+		dirFiles, dirNames = dropDirEntry(dirFiles, dirNames, removed)
+		return "", nil
+	}
 	for _, item := range shareFiles {
 		shareFile := item
 		searchPattern := pattern
@@ -315,6 +348,13 @@ func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath 
 		}
 		if matched {
 			existing := magic.Exists(shareFile.FileName, dirNames, task.IgnoreExtension && !shareFile.Dir)
+			if existing != "" && task.Resave && !shareFile.Dir {
+				// The original name is already there: replace it, then plan the
+				// leaf as if the destination were empty.
+				if existing, err = replaceExisting(existing); err != nil {
+					return nil, err
+				}
+			}
 			if existing == "" {
 				if shareFile.Dir || subdirPath != "" {
 					shareFile.FileNameRe = shareFile.FileName
@@ -324,7 +364,16 @@ func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath 
 					if err != nil {
 						return nil, err
 					}
-					if magic.Exists(nameRe, dirNames, task.IgnoreExtension) == "" {
+					// The final name is what the destination actually holds, and
+					// it is the check that blocks an upgrade of an episode that
+					// is already there under its renamed form.
+					kept := magic.Exists(nameRe, dirNames, task.IgnoreExtension)
+					if kept != "" && task.Resave && !shareFile.Dir {
+						if kept, err = replaceExisting(kept); err != nil {
+							return nil, err
+						}
+					}
+					if kept == "" {
 						shareFile.FileNameRe = nameRe
 						needSave = append(needSave, &shareFile)
 					}
@@ -367,10 +416,44 @@ func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath 
 		magic.SortFileList(needSave)
 	}
 
+	needSave = r.filterEpisodes(needSave)
+
 	if err := r.saveBatch(task, needSave, toPdirFID, pwdID, stoken, savepath, root); err != nil {
 		return nil, err
 	}
 	return tree, nil
+}
+
+// filterEpisodes drops the leaves the task's episodes selector does not cover.
+// The judgment runs on the final name: the pattern has already renamed it, and
+// "Show.S01E11.mkv" and "剧名.第11集.mkv" only agree after that rename.
+//
+// Directories are never dropped: a directory is transferred as one fid, so its
+// contents cannot be judged per episode. A file whose name carries no episode
+// number is not proven to be in range and is dropped with the others.
+func (r *Runner) filterEpisodes(files []*ShareFile) []*ShareFile {
+	if r.episodes.Empty() {
+		return files
+	}
+	kept := make([]*ShareFile, 0, len(files))
+	for _, file := range files {
+		if file.Dir {
+			kept = append(kept, file)
+			continue
+		}
+		name := file.FileNameRe
+		if name == "" {
+			name = file.FileName
+		}
+		episode, ok := ParseEpisode(name)
+		if ok && r.episodes.Contains(episode) {
+			r.episodeKept++
+			kept = append(kept, file)
+			continue
+		}
+		r.episodeDropped++
+	}
+	return kept
 }
 
 func (r *Runner) resaveSubdir(dirFiles []ShareFile, existingName string) error {
@@ -411,6 +494,73 @@ func (r *Runner) resaveSubdir(dirFiles []ShareFile, existingName string) error {
 		}
 	}
 	return nil
+}
+
+// resaveFile deletes an existing destination file so the leaf can be saved
+// again, then reports the removed name so the caller can drop it from its cached
+// listing. It mirrors resaveSubdir: wait for the delete to finish, purge the
+// recycle record (a deleted file still occupies quota, and the re-save needs the
+// room), and fail the task on any error instead of transferring half of it.
+func (r *Runner) resaveFile(dirFiles []ShareFile, existingName string) (string, error) {
+	var entry *ShareFile
+	for i := range dirFiles {
+		if dirFiles[i].FileName == existingName {
+			entry = &dirFiles[i]
+			break
+		}
+	}
+	if entry == nil || entry.FID == "" {
+		return "", fmt.Errorf("目标目录里找不到 %q 的 fid，无法重存", existingName)
+	}
+	r.Replacements = append(r.Replacements, existingName)
+	if r.DryRun {
+		r.logf("（演练）将删除并重存 %s", existingName)
+		return existingName, nil
+	}
+	taskID, err := r.api.Delete([]string{entry.FID})
+	if err != nil {
+		return "", fmt.Errorf("删除已存在的文件 %q 失败: %w", existingName, err)
+	}
+	if _, err := r.api.QueryTask(taskID); err != nil {
+		return "", fmt.Errorf("等待删除 %q 完成失败: %w", existingName, err)
+	}
+	r.logf("重存：删除 %s（旧 %s）", existingName, entry.FID)
+	recycle, err := r.api.RecycleList()
+	if err != nil {
+		return "", fmt.Errorf("读取回收站失败: %w", err)
+	}
+	var records []string
+	for _, item := range recycle {
+		if item.FID == entry.FID {
+			records = append(records, item.RecordID)
+		}
+	}
+	if len(records) > 0 {
+		if err := r.api.RecycleRemove(records); err != nil {
+			return "", fmt.Errorf("清理回收站失败: %w", err)
+		}
+	}
+	return existingName, nil
+}
+
+// dropDirEntry removes one name from the cached destination listing, so a file
+// this run just deleted no longer shadows the re-save that follows.
+func dropDirEntry(dirFiles []ShareFile, dirNames []string, name string) ([]ShareFile, []string) {
+	files := make([]ShareFile, 0, len(dirFiles))
+	for _, file := range dirFiles {
+		if file.FileName == name {
+			continue
+		}
+		files = append(files, file)
+	}
+	names := make([]string, 0, len(dirNames))
+	for _, entry := range dirNames {
+		if entry == name {
+			continue
+		}
+		names = append(names, entry)
+	}
+	return files, names
 }
 
 func (r *Runner) saveBatch(task *Task, needSave []*ShareFile, toPdirFID, pwdID, stoken, savepath string, root *TreeNode) error {

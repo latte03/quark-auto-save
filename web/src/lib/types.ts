@@ -1,4 +1,16 @@
-export type Page = "overview" | "tasks" | "files" | "runs" | "settings";
+export type Page =
+  | "overview"
+  | "tasks"
+  | "search"
+  | "files"
+  | "runs"
+  | "settings";
+
+/**
+ * 从盘搜结果带进新建面板的预填。只允许这两个字段：保存路径、排期、插件
+ * 一律由面板自己的默认值决定，否则「普通新建」就变成了「另一种新建」。
+ */
+export type TaskSeed = { shareurl: string; taskname?: string };
 
 export type TaskStatus =
   | "tracking"
@@ -27,6 +39,13 @@ export type Task = {
   update_subdir?: string;
   update_subdir_resave_mode?: boolean;
   ignore_extension?: boolean;
+  /**
+   * 只处理这些集，例 `11,17,18,24-51`。留空＝pattern 命中的全部集；
+   * 服务端只有非空时才落盘，提交时空值不写这个键。
+   */
+  episodes?: string;
+  /** 同名重存：目标目录已有同名文件时先删除再重存（不可撤销），默认关。 */
+  resave?: boolean;
   /** 仅下载任务：savepath 是网盘源目录，跳过分享转存，直接增量下载到本地。 */
   download_only?: boolean;
   /** 已停用：不参与定时调度与「运行全部」，仍可手动运行。 */
@@ -66,9 +85,24 @@ export type DownloadJob = {
   bytes: number;
   total_bytes?: number;
   speed?: number;
+  /** 剩余秒数；后端拿不到速度（暂停、5 秒内无数据）时不返回。 */
+  eta_seconds?: number;
+  /** 未终结批次在队列里的 1 基位次；后端未实现时不返回。 */
+  queue_pos?: number;
+  /** 逐文件明细，仅 `?detail=1` 时返回；缺失表示服务端没给。 */
+  items?: DownloadItem[];
   message?: string;
   started_at?: string;
   finished_at?: string;
+};
+
+export type DownloadItemState = "pending" | "done" | "skipped" | "failed";
+
+export type DownloadItem = {
+  rel: string;
+  fid?: string;
+  size?: number;
+  state: DownloadItemState;
 };
 
 export type MagicRegex = {
@@ -91,6 +125,25 @@ export type SearchResult = {
   source: string;
   tags?: string[];
   verify?: boolean;
+  /** 以下字段随 P3（3.7 / 3.6）落地；缺失时界面按「未启用校验」降级。 */
+  disk_type?: string;
+  password?: string;
+  state?: LinkState;
+};
+
+/** 链接校验状态，对齐 pansou 的 check 状态机。 */
+export type LinkState = "ok" | "bad" | "locked" | "unsupported" | "uncertain";
+
+export type SearchResponse = {
+  keyword: string;
+  results: SearchResult[];
+  messages: string[];
+  /** `verify=1` 时被过滤掉的失效链接数；字段缺失表示服务端没做校验。 */
+  filtered?: number;
+  /** 服务端是否真的执行了链接校验。 */
+  verify?: boolean;
+  /** 搜索源运行模式，只用于展示，前端行为不依赖它。 */
+  mode?: "embedded" | "remote";
 };
 
 export type ShareFile = {
@@ -121,6 +174,10 @@ export type SourceConfig = {
   pansou: {
     enable: boolean;
     server: string;
+    /** 运行模式：内置（embedded）/ 远程（remote）。空值表示跟随服务端。 */
+    mode?: "embedded" | "remote" | "";
+    /** 服务端下发的提示行（内置模式缺能力、插件被裁剪之类）。 */
+    notices?: string[] | string;
   };
 };
 
@@ -142,7 +199,8 @@ export type AppConfig = {
   api_token: string;
   plugin_status: Record<string, boolean>;
   webui: { username: string };
-  push_config: Record<string, string | number | boolean>;
+  /** 渠道参数是标量；`events` 是事件订阅名单，值为 `string[]`。 */
+  push_config: Record<string, string | number | boolean | string[]>;
   plugins: Record<string, PluginConfig>;
   magic_regex: MagicRegex[];
   source: SourceConfig;

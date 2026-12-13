@@ -130,7 +130,8 @@ func TestRunDownloadOnlyTask(t *testing.T) {
 	}
 	_ = json.Unmarshal(body, &dry)
 	dryLog := strings.Join(waitRun(t, instance, dry.RunID), "\n")
-	if !strings.Contains(dryLog, "任务类型: 仅下载") || !strings.Contains(dryLog, "（演练）将下载 1 个文件") {
+	// 演练的计数口径是"计划数"，与正式运行的"实际入队数"分开（见 P0-1/P0-4 的队列去重）。
+	if !strings.Contains(dryLog, "任务类型: 仅下载") || !strings.Contains(dryLog, "（演练）计划下载 1 个文件") {
 		t.Fatalf("dry log missing download plan:\n%s", dryLog)
 	}
 	if strings.Contains(dryLog, "已加入本地下载队列") {

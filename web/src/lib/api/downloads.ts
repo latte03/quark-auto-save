@@ -1,8 +1,11 @@
 import type { DownloadJob } from "../types";
 import { post, request } from "./client";
 
-export function getDownloads() {
-  return request<{ jobs: DownloadJob[] }>("/api/downloads");
+/** `detail` 为真时额外取回 `items[]`（逐文件状态），体积更大。 */
+export function getDownloads(detail = false) {
+  return request<{ jobs: DownloadJob[] }>(
+    `/api/downloads${detail ? "?detail=1" : ""}`,
+  );
 }
 
 export function pauseDownload(id: string) {

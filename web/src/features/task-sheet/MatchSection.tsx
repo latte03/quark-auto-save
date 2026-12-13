@@ -3,7 +3,7 @@ import { ChevronDown, Sparkles } from "lucide-react";
 import { previewRename } from "../../lib/api";
 import { cn } from "../../lib/utils";
 import { Button } from "../../components/ui/button";
-import { Field, FieldLabel } from "../../components/ui/field";
+import { Field, FieldDescription, FieldLabel } from "../../components/ui/field";
 import { Input } from "../../components/ui/input";
 import {
   Select,
@@ -13,8 +13,38 @@ import {
   SelectValue,
 } from "../../components/ui/select";
 import { SwitchField } from "../../components/SwitchField";
-import { sectionTitle } from "./constants";
+import {
+  episodesHint,
+  episodesLabel,
+  episodesPlaceholder,
+  sectionTitle,
+} from "./constants";
 import { useTaskDraftContext } from "./TaskDraftContext";
+
+/**
+ * 「只处理这些集」筛选。前端只给格式提示、不做硬校验：服务端
+ * （`quark.ParseEpisodes`）会逐段校验并以中文说明哪一段错了，前端抢先拒会
+ * 让两边口径不一致。
+ */
+export function EpisodeFilterField() {
+  const { draft, update } = useTaskDraftContext();
+  const id = useId();
+  return (
+    <Field>
+      <FieldLabel htmlFor={id}>{episodesLabel}</FieldLabel>
+      <Input
+        id={id}
+        value={draft.episodes ?? ""}
+        onChange={(event) => update("episodes", event.target.value)}
+        placeholder={episodesPlaceholder}
+        autoComplete="off"
+        spellCheck={false}
+        className="font-mono text-[12px]"
+      />
+      <FieldDescription>{episodesHint}</FieldDescription>
+    </Field>
+  );
+}
 
 export function MatchSection({ open }: { open: boolean }) {
   const { draft, setDraft, update, magicRegex, openPicker } =
@@ -64,6 +94,8 @@ export function MatchSection({ open }: { open: boolean }) {
   const ruleSummary =
     (ruleName || draft.pattern || "不筛选，保持原名") +
     (draft.replace ? ` → ${draft.replace}` : "");
+  // 折叠时也露出集号筛选，免得用户忘了自己开过「只处理这些集」。
+  const episodeSpec = (draft.episodes ?? "").trim();
 
   return (
     <section className="space-y-3 border-t border-line pt-3.5">
@@ -88,6 +120,7 @@ export function MatchSection({ open }: { open: boolean }) {
           {showRules ? null : (
             <span className="max-w-[220px] truncate font-mono text-[11px] text-subtle">
               {ruleSummary}
+              {episodeSpec ? ` · 仅 ${episodeSpec}` : ""}
             </span>
           )}
           <Button
@@ -102,6 +135,7 @@ export function MatchSection({ open }: { open: boolean }) {
       </div>
       {showRules ? (
         <div className="space-y-3">
+          <EpisodeFilterField />
           <div className="grid gap-2 sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
             <Field>
               <FieldLabel htmlFor={selectId}>匹配表达式</FieldLabel>

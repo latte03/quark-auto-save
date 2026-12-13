@@ -1,7 +1,11 @@
-import { useEffect, useRef, useState } from "react";
-import { searchShares } from "../../lib/api";
+import { useEffect, useState } from "react";
 import type { SearchResult } from "../../lib/types";
+import { useSearchRunner } from "../search/useSearchPage";
 
+/**
+ * 任务面板里的搜索：输入停顿 350ms 后自动搜，其余取数逻辑（seq 守卫、
+ * 错误与提示文案）和盘搜页共用 `useSearchRunner`，不另写一套。
+ */
 export function useShareSearch(
   open: boolean,
   searchReady: boolean,
@@ -9,50 +13,29 @@ export function useShareSearch(
 ) {
   const [show, setShow] = useState(false);
   const [query, setQuery] = useState("");
-  const [hits, setHits] = useState<SearchResult[]>([]);
-  const [messages, setMessages] = useState<string[]>([]);
-  const [searching, setSearching] = useState(false);
   const [previewHit, setPreviewHit] = useState<SearchResult | null>(null);
-  const seq = useRef(0);
+  const { hits, messages, searching, run, reset } = useSearchRunner();
 
   useEffect(() => {
     if (!open) return;
     setShow(initialShow);
     setQuery("");
-    setHits([]);
-    setMessages([]);
     setPreviewHit(null);
-  }, [open, initialShow]);
+    reset();
+  }, [open, initialShow, reset]);
 
   useEffect(() => {
     if (!show) return;
-    const current = (seq.current += 1);
     const keyword = query.trim();
     if (!searchReady || !keyword) {
-      setHits([]);
-      setMessages([]);
-      setSearching(false);
+      reset();
       return;
     }
     const timer = window.setTimeout(() => {
-      setSearching(true);
-      searchShares(keyword)
-        .then((result) => {
-          if (seq.current !== current) return;
-          setHits(result.results);
-          setMessages(result.messages);
-        })
-        .catch((cause: unknown) => {
-          if (seq.current !== current) return;
-          setHits([]);
-          setMessages([cause instanceof Error ? cause.message : "搜索失败"]);
-        })
-        .finally(() => {
-          if (seq.current === current) setSearching(false);
-        });
+      void run(keyword, {});
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [query, show, searchReady]);
+  }, [query, show, searchReady, run, reset]);
 
   return {
     show,

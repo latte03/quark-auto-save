@@ -101,6 +101,8 @@ func TestIsoToCST(t *testing.T) {
 }
 
 func TestSearchMergesSourcesAndRefreshesToken(t *testing.T) {
+	// 冷缓存：缓存跨用例/跨 -count 轮次是共享的，端口被复用时会命中上一轮的答案。
+	resetSearchCache()
 	cloudSaver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/user/login":
@@ -156,6 +158,7 @@ func TestSearchMergesSourcesAndRefreshesToken(t *testing.T) {
 }
 
 func TestSearchReportsPartialFailure(t *testing.T) {
+	resetSearchCache()
 	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "boom", http.StatusInternalServerError)
 	}))

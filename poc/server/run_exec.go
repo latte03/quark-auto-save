@@ -127,6 +127,16 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 	} else {
 		logf("模式：演练（不会写入网盘）")
 	}
+	// 事件告警：download_done / download_failed / disk_low 由队列在批次终结时发
+	// （download_queue.go 的 raiseEvent），task_failed 在本循环里逐任务发。
+	// push_config.events 决定哪些事件真的推送；演练不推送任何事件。
+	var alerts *notify.Emitter
+	if write {
+		// 按本次运行的配置重挂一次：队列只刷新同一个 emitter 的配置（见 alerts.go），
+		// 所以不会变成两份 emitter 各推一次。
+		alerts = s.attachEventAlerts()
+		logf("🔔 事件告警：%s", strings.Join(snapshot.Push.EnabledEvents(), "、"))
+	}
 	if spec.Inline != nil {
 		logf("临时任务：执行后不写入任务列表")
 	}
@@ -151,6 +161,15 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 	// Tasks that hit their own error: the run as a whole still "finishes", but
 	// the UI must not present that as success.
 	failedTasks := 0
+	// task_failed 是单任务级事件：运行摘要照样推，但用户不必等摘要才知道哪个
+	// 任务挂了。去重键带本次运行 ID，一个任务在一次运行里只发一条。
+	taskFailed := func(task *quark.Task, reason string) {
+		failedTasks++
+		if !write || task == nil {
+			return
+		}
+		raiseTaskFailed(alerts, run, task.TaskName, reason)
+	}
 	for position, job := range jobs {
 		index := job.index
 		task := job.task
@@ -193,7 +212,7 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		scheduled, err := runnableTask(task, time.Now())
 		if err != nil {
 			logf("✗ 任务周期解析失败: %v", err)
-			failedTasks++
+			taskFailed(task, fmt.Sprintf("任务周期解析失败: %v", err))
 			continue
 		}
 		if !scheduled {
@@ -227,7 +246,7 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		if task.DownloadOnly {
 			if task.LocalDownload == nil {
 				logf("✗ 仅下载任务缺少「下载到 NAS」配置")
-				failedTasks++
+				taskFailed(task, "仅下载任务缺少「下载到 NAS」配置")
 				continue
 			}
 			root := strings.TrimSpace(task.LocalDownload.Dir)
@@ -238,7 +257,7 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 			if write {
 				if message := localRootValidator(root); message != "" {
 					logf("✗ 本地下载目录无效：%s", message)
-					failedTasks++
+					taskFailed(task, "本地下载目录无效："+message)
 					continue
 				}
 				queued, count := s.enqueueTaskDownload(task, nil, snapshot, client, logf, onDownloadDone)
@@ -246,7 +265,7 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 				saved += count
 				if !counted && run.HasErrorSince(markerLine) {
 					// 云端目录读取失败等 pipeline 级 ❌：任务没有完成同步。
-					failedTasks++
+					taskFailed(task, "云端目录读取失败，任务没有完成同步")
 				}
 				finishOnce(queued)
 				continue
@@ -255,8 +274,11 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 				logf("✗ 本地下载目录无效：%s", message)
 				continue
 			}
-			items := s.collectMissingDownloads(client, task, root, overwrite, nil, logf)
-			logf("（演练）将下载 %d 个文件 → %s", len(items), root)
+			// The dry run uses the same three-way judgment as the real run, so
+			// the plan it prints is what the transfer will actually do.
+			items, verdicts := s.collectLocalCopies(client, task, root, overwrite, nil, logf)
+			logf("（演练）本地比对：%s", verdicts.line(task.ComparesSize()))
+			logf("（演练）计划下载 %d 个文件 → %s", len(items), root)
 			saved += len(items)
 			continue
 		}
@@ -264,13 +286,13 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		tree, err := runner.DoSaveTask(task)
 		if err != nil {
 			logf("✗ 任务失败: %v", err)
-			failedTasks++
+			taskFailed(task, fmt.Sprintf("任务失败: %v", err))
 			counted = true
 			continue
 		}
 		if task.ShareURLBan != "" && (index < 0 || task.ShareURLBan != snapshot.Tasks[index].ShareURLBan) {
 			// 本次运行发现分享失效：任务没有完成转存，计入失败数。
-			failedTasks++
+			taskFailed(task, task.ShareURLBan)
 			counted = true
 			if write && index >= 0 {
 				// 立即落盘，运行过程被打断时封锁标记也不会丢。
@@ -294,7 +316,7 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 			}
 			if !counted && run.HasErrorSince(markerLine) {
 				// pipeline 容错继续了（转存失败兜底、目录缺失），但任务没转成。
-				failedTasks++
+				taskFailed(task, "执行过程中出现错误，详见运行日志")
 			}
 			finishOnce(queued)
 			continue
@@ -305,6 +327,7 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		}
 		saved += count
 		if !write {
+			logDryRunLocalCopies(task, tree, snapshot, logf)
 			logf("（演练）跳过插件执行")
 			continue
 		}
@@ -319,7 +342,7 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		}
 		queued, _ := s.enqueueTaskDownload(task, tree, snapshot, client, logf, onDownloadDone)
 		if !counted && run.HasErrorSince(markerLine) {
-			failedTasks++
+			taskFailed(task, "执行过程中出现错误，详见运行日志")
 		}
 		finishOnce(queued)
 	}
@@ -374,6 +397,24 @@ func (s *Server) onceDoneCallback(task *quark.Task) func(string) {
 	}
 }
 
+// raiseTaskFailed pushes the single-task failure event. The dedup key carries
+// the run id, so one task raises one alert per run even when several failure
+// signals point at the same task.
+func raiseTaskFailed(alerts *notify.Emitter, run *Run, taskName, reason string) {
+	if taskName == "" {
+		return
+	}
+	key := "task:" + taskName
+	if run != nil {
+		key = "task:" + run.ID + ":" + taskName
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "未知原因，详见运行日志"
+	}
+	alerts.Emit(context.Background(), notify.EventTaskFailed, key,
+		fmt.Sprintf("任务：%s\n原因：%s", taskName, reason))
+}
+
 // sendNotifications pushes the aggregated run summary; failures stay in the
 // run log and never abort the transfer.
 func (s *Server) sendNotifications(out io.Writer, cfg notify.Config, messages []string) {
@@ -399,4 +440,28 @@ func countSavedFiles(tree *quark.Tree) int {
 		}
 	})
 	return count
+}
+
+// logDryRunLocalCopies prints how this run's transfers compare with the NAS so
+// a drill run shows which files would be re-downloaded and why. It only stats
+// local files and reads the tree the run already built (a dry-run tree leaf is
+// Planned, and its path and size come from the share listing), so this adds no
+// Quark call. Tasks without "download to NAS" have nothing to compare.
+func logDryRunLocalCopies(task *quark.Task, tree *quark.Tree, snapshot Snapshot, logf func(string, ...any)) {
+	if task == nil || tree == nil || task.LocalDownload == nil || !task.LocalDownload.Enable {
+		return
+	}
+	root := strings.TrimSpace(task.LocalDownload.Dir)
+	if root == "" {
+		root = snapshot.Download.Dir
+	}
+	if root == "" || localRootValidator(root) != "" {
+		return
+	}
+	overwrite := task.LocalDownload.Overwrite
+	items, verdicts := filterLocalCopies(root,
+		collectPlannedDownloadItems(tree, task, snapshot.Plugins["auto_unarchive"]),
+		task.ComparesSize(), overwrite)
+	logf("（演练）本地比对：%s%s", verdicts.line(task.ComparesSize()), overwriteNote(overwrite))
+	logf("（演练）计划下载 %d 个文件 → %s", len(items), root)
 }

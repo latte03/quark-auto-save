@@ -36,6 +36,10 @@ func (q *downloadQueue) transfer(job *downloadJob, ctx context.Context, item dow
 		return transferFailed
 	}
 
+	// A task-driven batch arrives already judged by judgeLocalCopy (see
+	// download_collect.go) and job.Overwrite carries that per-file decision:
+	// verify=size / refresh=update keep files that exist but no longer match.
+	// This check must not second-guess such a batch by name.
 	if info, err := os.Stat(target); err == nil && !info.IsDir() && !job.Overwrite {
 		job.addSkipped()
 		return transferSkipped

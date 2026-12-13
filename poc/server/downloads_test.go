@@ -1,17 +1,21 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -390,5 +394,830 @@ func TestSplitCloudPath(t *testing.T) {
 	}
 	if parent, name := splitCloudPath("/tv"); parent != "/" || name != "tv" {
 		t.Fatalf("top level = %q, %q", parent, name)
+	}
+}
+
+// ---------- P0-1 文件级去重 ----------
+
+// cloudForFiles builds a fake Quark API in front of a local file server and
+// counts how often a download URL was asked for: one transfer means one hit.
+func cloudForFiles(t *testing.T, serveFile http.HandlerFunc) (*quark.Client, *atomic.Int64) {
+	t.Helper()
+	files := httptest.NewServer(serveFile)
+	t.Cleanup(files.Close)
+	hits := &atomic.Int64{}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"status":200,"data":[{"download_url":"`+files.URL+`/f"}]}`)
+	}))
+	t.Cleanup(api.Close)
+	client := quark.New("")
+	client.SetBaseURL(api.URL, api.URL)
+	return client, hits
+}
+
+// allowTempDownloadRoots loosens the fnOS storage-space rule so a batch can
+// download into a temp directory.
+func allowTempDownloadRoots(t *testing.T) {
+	t.Helper()
+	original := localRootValidator
+	localRootValidator = func(string) string { return "" }
+	t.Cleanup(func() { localRootValidator = original })
+}
+
+// waitFinish waits for a batch to report its terminal status.
+func waitFinish(t *testing.T, done <-chan string) string {
+	t.Helper()
+	select {
+	case status := <-done:
+		return status
+	case <-time.After(5 * time.Second):
+		t.Fatal("下载批次没有在超时前结束")
+	}
+	return ""
+}
+
+// cloudCountingDownloads builds a fake Quark API that hands out one URL per fid
+// and counts how often each fid's download URL was requested: it proves which
+// files a batch really fetched instead of only which ones it reported.
+func cloudCountingDownloads(t *testing.T, serve func(fid string, w http.ResponseWriter)) (*quark.Client, func(fid string) int) {
+	t.Helper()
+	files := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serve(strings.TrimPrefix(r.URL.Path, "/"), w)
+	}))
+	t.Cleanup(files.Close)
+	var mu sync.Mutex
+	hits := map[string]int{}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			FIDs []string `json:"fids"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		mu.Lock()
+		for _, fid := range request.FIDs {
+			hits[fid]++
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		data := make([]map[string]string, 0, len(request.FIDs))
+		for _, fid := range request.FIDs {
+			data = append(data, map[string]string{"download_url": files.URL + "/" + fid})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "status": 200, "data": data})
+	}))
+	t.Cleanup(api.Close)
+	client := quark.New("")
+	client.SetBaseURL(api.URL, api.URL)
+	return client, func(fid string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return hits[fid]
+	}
+}
+
+func TestEnqueueDropsFilesOwnedByAnotherBatch(t *testing.T) {
+	root := t.TempDir()
+	queue := &downloadQueue{jobs: map[string]*downloadJob{}, queue: make(chan *downloadJob, 8)}
+	running := &downloadJob{
+		ID:       "dl-running",
+		TaskName: "任务甲",
+		Root:     root,
+		status:   "running",
+		Items:    []downloadItem{{RelPath: "S01E01.mkv", FID: "f1"}},
+	}
+	queue.jobs[running.ID] = running
+	queue.order = append(queue.order, running.ID)
+
+	// Same file, another task name: the old fold only merged batches of the same
+	// task, so this is exactly the pair that used to truncate one .part file.
+	duplicate := &downloadJob{TaskName: "任务乙", Root: root,
+		Items: []downloadItem{{RelPath: "S01E01.mkv", FID: "f9"}}}
+	if id := queue.Enqueue(duplicate); id != "" {
+		t.Fatalf("只含重复文件的批次也入队了：%q", id)
+	}
+	if len(queue.order) != 1 {
+		t.Fatalf("队列 = %v，只应有运行中的批次", queue.order)
+	}
+
+	// A batch that also brings a new file keeps that one.
+	mixed := &downloadJob{TaskName: "任务乙", Root: root, Items: []downloadItem{
+		{RelPath: "S01E01.mkv", FID: "f9"},
+		{RelPath: "S01E02.mkv", FID: "f2"},
+	}}
+	id := queue.Enqueue(mixed)
+	if id == "" {
+		t.Fatal("带新文件的批次必须入队")
+	}
+	if got := queue.get(id); got == nil || len(got.Items) != 1 || got.Items[0].RelPath != "S01E02.mkv" {
+		t.Fatalf("过滤后的条目 = %+v", got)
+	}
+	if got := queue.get(id).view().Total; got != 1 {
+		t.Fatalf("批次条目数 = %d，want 1", got)
+	}
+
+	// Once the first batch ended, the file is free again: a later run of another
+	// task must still be able to download it (overwrite is its own decision).
+	running.markFinished("done")
+	later := &downloadJob{TaskName: "任务丙", Root: root,
+		Items: []downloadItem{{RelPath: "S01E01.mkv", FID: "f9"}}}
+	if id := queue.Enqueue(later); id == "" {
+		t.Fatal("已结束的批次不应继续占用文件")
+	}
+}
+
+func TestEnqueueDropsPendingItemAndNamesItsOwner(t *testing.T) {
+	root := t.TempDir()
+	var logs strings.Builder
+	queue := &downloadQueue{
+		jobs:   map[string]*downloadJob{},
+		queue:  make(chan *downloadJob, 8),
+		logger: log.New(&logs, "", 0),
+	}
+	// A paused batch counts as unfinished: resuming it must not find a second
+	// batch writing the same .part file.
+	paused := &downloadJob{
+		ID:       "dl-paused",
+		TaskName: "任务甲",
+		Root:     root,
+		status:   "paused",
+		Items:    []downloadItem{{RelPath: "S01E01.mkv", FID: "f1"}},
+	}
+	queue.jobs[paused.ID] = paused
+	queue.order = append(queue.order, paused.ID)
+
+	second := &downloadJob{TaskName: "任务乙", Root: root,
+		Items: []downloadItem{{RelPath: "S01E01.mkv", FID: "f9"}}}
+	if id := queue.Enqueue(second); id != "" {
+		t.Fatalf("未完成条目被其它批次占用时不应入队：%q", id)
+	}
+	if len(queue.order) != 1 {
+		t.Fatalf("队列 = %v，只应有原批次", queue.order)
+	}
+	if got := logs.String(); !strings.Contains(got, "⚠ 跳过 S01E01.mkv：已由批次 dl-paused 处理（状态 pending）") {
+		t.Fatalf("跳过日志缺少归属批次：\n%s", got)
+	}
+}
+
+func TestOverwriteBatchMayRetakeFinishedItemOfAnotherBatch(t *testing.T) {
+	payloadOne := bytes.Repeat([]byte("one"), 50)
+	payloadTwo := bytes.Repeat([]byte("two"), 50)
+	release := make(chan struct{})
+	client, hits := cloudCountingDownloads(t, func(fid string, w http.ResponseWriter) {
+		switch fid {
+		case "f1":
+			_, _ = w.Write(payloadOne)
+		case "f2":
+			<-release
+			_, _ = w.Write(payloadTwo)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	allowTempDownloadRoots(t)
+
+	var logs strings.Builder
+	queue := newDownloadQueue(log.New(&logs, "", 0))
+	root := t.TempDir()
+	// 第一个批次下两个文件，第二个文件卡在慢速上游里，让它保持 running。
+	firstDone := make(chan string, 1)
+	first := &downloadJob{
+		TaskName: "任务甲", Root: root, Client: client, Concurrency: 1,
+		Items: []downloadItem{
+			{RelPath: "01.mkv", FID: "f1", Size: int64(len(payloadOne))},
+			{RelPath: "02.mkv", FID: "f2", Size: int64(len(payloadTwo))},
+		},
+	}
+	first.OnFinish = func(status string) { firstDone <- status }
+	queue.Enqueue(first)
+
+	// 等 01.mkv 真正落盘（状态 done），此时第一个批次仍在跑第二个文件。
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		first.mu.Lock()
+		state := first.itemStates["01.mkv"]
+		first.mu.Unlock()
+		if state == itemDone {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("第一个文件没有在超时前完成")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := first.currentStatus(); got != "running" {
+		t.Fatalf("第一个批次状态 = %q，用例前提是它仍在运行", got)
+	}
+
+	// overwrite 批次想重下已落盘的那一集：必须放行，否则"重下"永远不可能。
+	secondDone := make(chan string, 1)
+	second := &downloadJob{
+		TaskName: "任务乙", Root: root, Client: client, Overwrite: true,
+		Items: []downloadItem{{RelPath: "01.mkv", FID: "f1", Size: int64(len(payloadOne))}},
+	}
+	second.OnFinish = func(status string) { secondDone <- status }
+	id := queue.Enqueue(second)
+	if id == "" {
+		t.Fatal("其它批次已完成的条目必须放行")
+	}
+
+	close(release)
+	if status := waitFinish(t, firstDone); status != "done" {
+		t.Fatalf("第一个批次状态 = %q", status)
+	}
+	if status := waitFinish(t, secondDone); status != "done" {
+		t.Fatalf("第二个批次状态 = %q", status)
+	}
+	if got := hits("f1"); got != 2 {
+		t.Fatalf("01.mkv 被下载 %d 次，want 2（重下必须真的重传）", got)
+	}
+	if got := hits("f2"); got != 1 {
+		t.Fatalf("02.mkv 被下载 %d 次，want 1", got)
+	}
+	if got := strings.Count(logs.String(), "✓ 01.mkv"); got != 2 {
+		t.Fatalf("✓ 01.mkv 出现 %d 次，want 2：\n%s", got, logs.String())
+	}
+	if content, err := os.ReadFile(filepath.Join(root, "01.mkv")); err != nil || !bytes.Equal(content, payloadOne) {
+		t.Fatalf("01.mkv 内容 = %q（%v）", content, err)
+	}
+}
+
+func TestClaimFileBlocksSecondWriter(t *testing.T) {
+	queue := &downloadQueue{jobs: map[string]*downloadJob{}}
+	key, claimed := queue.claimFile("/vol2/tv/甲", "S01E01.mkv")
+	if !claimed || key == "" {
+		t.Fatalf("首次占位失败：key=%q claimed=%v", key, claimed)
+	}
+	// The same target reached through another spelling of the root.
+	if _, claimed := queue.claimFile("/vol2/tv/甲/", "/S01E01.mkv"); claimed {
+		t.Fatal("同名文件的第二次占位必须被拒绝")
+	}
+	if _, claimed := queue.claimFile("/vol2/tv/甲", "S01E02.mkv"); !claimed {
+		t.Fatal("另一个文件不应被阻挡")
+	}
+	queue.releaseFile(key)
+	if _, claimed := queue.claimFile("/vol2/tv/甲", "S01E01.mkv"); !claimed {
+		t.Fatal("释放后的文件必须可以再次占位")
+	}
+	// A path the transfer rejects anyway is not deduped: it fails with its own
+	// message instead of being dropped silently.
+	if key, claimed := queue.claimFile("/vol2/tv/甲", "../escape.mkv"); !claimed || key != "" {
+		t.Fatalf("非法路径 = %q, %v", key, claimed)
+	}
+}
+
+func TestSecondTaskSkipsFileOfFinishedBatch(t *testing.T) {
+	payload := "episode-bytes"
+	client, hits := cloudForFiles(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, payload)
+	})
+	allowTempDownloadRoots(t)
+
+	var logs strings.Builder
+	queue := newDownloadQueue(log.New(&logs, "", 0))
+	root := t.TempDir()
+	item := downloadItem{RelPath: "S01E01.mkv", FID: "f1", Size: int64(len(payload))}
+
+	firstDone := make(chan string, 1)
+	first := &downloadJob{TaskName: "任务甲", Root: root, Client: client, Items: []downloadItem{item}}
+	first.OnFinish = func(status string) { firstDone <- status }
+	queue.Enqueue(first)
+	if status := waitFinish(t, firstDone); status != "done" {
+		t.Fatalf("第一个批次状态 = %q", status)
+	}
+
+	// Another task pointing at the same root: the file already exists, so the
+	// transfer must skip it instead of asking the cloud again.
+	secondDone := make(chan string, 1)
+	second := &downloadJob{TaskName: "任务乙", Root: root, Client: client, Items: []downloadItem{item}}
+	second.OnFinish = func(status string) { secondDone <- status }
+	id := queue.Enqueue(second)
+	if id == "" {
+		t.Fatal("已结束的批次不能阻止后续批次入队")
+	}
+	if status := waitFinish(t, secondDone); status != "done" {
+		t.Fatalf("第二个批次状态 = %q", status)
+	}
+
+	view := queue.get(id).view()
+	if view.Skipped != 1 || view.Done != 0 || view.Failed != 0 {
+		t.Fatalf("第二个批次计数 = %+v，want skipped=1", view)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("下载地址被请求 %d 次，want 1", got)
+	}
+	if got := strings.Count(logs.String(), "✓ S01E01.mkv"); got != 1 {
+		t.Fatalf("成功日志出现 %d 次，want 1：\n%s", got, logs.String())
+	}
+}
+
+func TestEnqueueDuringTransferKeepsOnePartialFile(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789"), 1000)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	client, hits := cloudForFiles(t, func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(started) })
+		<-release
+		_, _ = w.Write(payload)
+	})
+	allowTempDownloadRoots(t)
+
+	queue := newDownloadQueue(nil)
+	root := t.TempDir()
+	item := downloadItem{RelPath: "S01E01.mkv", FID: "f1", Size: int64(len(payload))}
+
+	done := make(chan string, 1)
+	first := &downloadJob{TaskName: "任务甲", Root: root, Client: client, Items: []downloadItem{item}}
+	first.OnFinish = func(status string) { done <- status }
+	queue.Enqueue(first)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("第一个批次的传输没有开始")
+	}
+
+	// Two more enqueues of the same batch while the first one writes the file:
+	// nothing may join the queue, otherwise two goroutines would write the same
+	// .part file and rename a broken result into place.
+	for index := 0; index < 2; index++ {
+		again := &downloadJob{
+			TaskName: fmt.Sprintf("任务%d", index+2),
+			Root:     root,
+			Client:   client,
+			Items:    []downloadItem{item},
+		}
+		if id := queue.Enqueue(again); id != "" {
+			t.Fatalf("第 %d 次重复入队通过了：%q", index+1, id)
+		}
+	}
+	if views := queue.Snapshot(); len(views) != 1 {
+		t.Fatalf("队列 = %d 个批次，want 1", len(views))
+	}
+
+	close(release)
+	if status := waitFinish(t, done); status != "done" {
+		t.Fatalf("第一个批次状态 = %q", status)
+	}
+
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "S01E01.mkv" {
+		t.Fatalf("下载目录内容 = %v，want 只有一个落地文件（不能留下 .part）", entries)
+	}
+	content, err := os.ReadFile(filepath.Join(root, "S01E01.mkv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(content) != len(payload) {
+		t.Fatalf("落盘大小 = %d，want %d（stub 的大小）", len(content), len(payload))
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("下载地址被请求 %d 次，want 1", got)
+	}
+}
+
+// ---------- P0-2 队列持久化 ----------
+
+func TestRestoreStatusMapping(t *testing.T) {
+	cases := map[string]string{
+		"queued":   "queued",
+		"paused":   "paused",
+		"running":  "queued", // 重启必然中断传输，.part 让续传从这里接上
+		"done":     "",
+		"failed":   "",
+		"canceled": "",
+		"":         "",
+	}
+	for stored, want := range cases {
+		if got := restoreStatus(stored); got != want {
+			t.Fatalf("restoreStatus(%q) = %q，want %q", stored, got, want)
+		}
+	}
+}
+
+func TestDownloadQueuePersistAndRestore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), downloadsFileName)
+	queue := &downloadQueue{jobs: map[string]*downloadJob{}, queue: make(chan *downloadJob, 8), persistPath: path}
+	queuedAt := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	queue.order = []string{"dl-queued", "dl-running", "dl-paused", "dl-done"}
+	queue.jobs["dl-queued"] = &downloadJob{
+		ID: "dl-queued", TaskName: "甲", Root: "/vol2/tv/甲", status: "queued",
+		Concurrency: 3, MinFreeGB: 5, Overwrite: true, queuedAt: queuedAt,
+		Items: []downloadItem{{RelPath: "01.mkv", FID: "f1", Size: 10}, {RelPath: "02.mkv", FID: "f2", Size: 20}},
+	}
+	// 01.mkv 已经落盘：落盘清单必须记下来，重启后不能在 overwrite 批次里被再下一遍。
+	queue.jobs["dl-queued"].setItemState("01.mkv", itemDone)
+	queue.jobs["dl-running"] = &downloadJob{
+		ID: "dl-running", TaskName: "乙", Root: "/vol2/tv/乙", status: "running",
+		Items: []downloadItem{{RelPath: "03.mkv", FID: "f3", Size: 30}},
+	}
+	queue.jobs["dl-paused"] = &downloadJob{
+		ID: "dl-paused", TaskName: "丙", Root: "/vol2/tv/丙", status: "paused",
+		Items: []downloadItem{{RelPath: "04.mkv", FID: "f4", Size: 40}},
+	}
+	queue.jobs["dl-done"] = &downloadJob{
+		ID: "dl-done", TaskName: "丁", Root: "/vol2/tv/丁", status: "done",
+		Items: []downloadItem{{RelPath: "05.mkv", FID: "f5", Size: 50}},
+	}
+	queue.persistNow()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("队列文件没有写出来: %v", err)
+	}
+	var stored downloadPersistFile
+	if err := json.Unmarshal(data, &stored); err != nil {
+		t.Fatalf("队列文件不是合法 JSON: %v", err)
+	}
+	// 只落未终结的批次，且保持入队顺序。
+	if len(stored.Jobs) != 3 {
+		t.Fatalf("落盘批次 = %d，want 3（%+v）", len(stored.Jobs), stored.Jobs)
+	}
+	if stored.Jobs[0].ID != "dl-queued" || stored.Jobs[1].ID != "dl-running" || stored.Jobs[2].ID != "dl-paused" {
+		t.Fatalf("落盘顺序 = %v", stored.Jobs)
+	}
+	first := stored.Jobs[0]
+	if first.TaskName != "甲" || first.Root != "/vol2/tv/甲" || !first.Overwrite || first.Concurrency != 3 || first.MinFreeGB != 5 {
+		t.Fatalf("落盘字段丢失: %+v", first)
+	}
+	if first.QueuedAt != queuedAt.Format(time.RFC3339) {
+		t.Fatalf("queued_at = %q", first.QueuedAt)
+	}
+	if len(first.Items) != 2 || first.Items[1].Rel != "02.mkv" || first.Items[1].FID != "f2" || first.Items[1].Size != 20 {
+		t.Fatalf("落盘条目 = %+v", first.Items)
+	}
+	if len(first.Done) != 1 || first.Done[0] != "01.mkv" {
+		t.Fatalf("落盘完成清单 = %v，want [01.mkv]", first.Done)
+	}
+
+	// 反序列化后状态映射：queued/paused 原样回来，running 降级为 queued。
+	restored := &downloadQueue{jobs: map[string]*downloadJob{}, queue: make(chan *downloadJob, 8), persistPath: path}
+	restored.restore()
+	byID := map[string]downloadJobView{}
+	for _, view := range restored.Snapshot() {
+		byID[view.ID] = view
+	}
+	if len(byID) != 3 {
+		t.Fatalf("恢复批次 = %d，want 3（%+v）", len(byID), byID)
+	}
+	if byID["dl-queued"].Status != "queued" || byID["dl-paused"].Status != "paused" || byID["dl-running"].Status != "queued" {
+		t.Fatalf("恢复状态 = %+v", byID)
+	}
+	if byID["dl-queued"].Total != 2 || byID["dl-queued"].TotalBytes != 30 || byID["dl-running"].TotalBytes != 30 {
+		t.Fatalf("恢复计数 = %+v", byID)
+	}
+	if !restored.get("dl-paused").isPaused() {
+		t.Fatal("恢复后的暂停批次必须仍是暂停状态")
+	}
+	restoredQueued := restored.get("dl-queued")
+	restoredQueued.mu.Lock()
+	fullItems := len(restoredQueued.Items)
+	pending := append([]downloadItem(nil), restoredQueued.pendingItems...)
+	doneState := restoredQueued.itemStates["01.mkv"]
+	restoredQueued.mu.Unlock()
+	if fullItems != 2 {
+		t.Fatalf("恢复后 Items 必须保留全量（UI 的 total 不变）：%d", fullItems)
+	}
+	if len(pending) != 1 || pending[0].RelPath != "02.mkv" {
+		t.Fatalf("恢复后待下载条目 = %+v，want 只有 02.mkv", pending)
+	}
+	if doneState != itemDone {
+		t.Fatalf("恢复后已完成条目的明细状态 = %q，want done", doneState)
+	}
+	if _, ok := byID["dl-done"]; ok {
+		t.Fatal("已结束的批次不应回到队列")
+	}
+	// 重新入队的批次要交给 worker（这里没有 worker，看 channel 里排队即可）。
+	deadline := time.Now().Add(2 * time.Second)
+	for len(restored.queue) != 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := len(restored.queue); got != 2 {
+		t.Fatalf("交给 worker 的批次 = %d，want 2", got)
+	}
+}
+
+// TestRestoredOverwriteBatchSkipsFinishedFiles pins the P0-2/P0-4 interaction:
+// an overwrite batch (refresh=update) restored after a reboot must only fetch
+// the files that were still missing, not download the whole batch again.
+func TestRestoredOverwriteBatchSkipsFinishedFiles(t *testing.T) {
+	client, hits := cloudCountingDownloads(t, func(fid string, w http.ResponseWriter) {
+		switch fid {
+		case "f1":
+			_, _ = io.WriteString(w, "one")
+		case "f2":
+			_, _ = io.WriteString(w, "two")
+		case "f3":
+			_, _ = io.WriteString(w, "three")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	allowTempDownloadRoots(t)
+	root := t.TempDir()
+	// 重启前已经落盘的两个文件。
+	for name, body := range map[string]string{"01.mkv": "one", "02.mkv": "two"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), downloadsFileName)
+	before := &downloadQueue{jobs: map[string]*downloadJob{}, queue: make(chan *downloadJob, 8), persistPath: path}
+	job := &downloadJob{
+		ID: "dl-ow", TaskName: "任务甲", Root: root, status: "running", Overwrite: true,
+		Items: []downloadItem{
+			{RelPath: "01.mkv", FID: "f1", Size: 3},
+			{RelPath: "02.mkv", FID: "f2", Size: 3},
+			{RelPath: "03.mkv", FID: "f3", Size: 5},
+		},
+	}
+	job.setItemState("01.mkv", itemDone)
+	job.setItemState("02.mkv", itemSkipped)
+	before.jobs[job.ID] = job
+	before.order = []string{job.ID}
+	before.persistNow()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored downloadPersistFile
+	if err := json.Unmarshal(data, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.Jobs) != 1 || strings.Join(stored.Jobs[0].Done, ",") != "01.mkv,02.mkv" {
+		t.Fatalf("落盘完成清单 = %+v，want 01.mkv,02.mkv", stored.Jobs)
+	}
+
+	queue := newDownloadQueue(nil)
+	queue.attachPersistence(path, func() *quark.Client { return client })
+	t.Cleanup(queue.detachPersistence)
+	deadline := time.Now().Add(5 * time.Second)
+	var views []downloadJobView
+	for {
+		views = queue.Snapshot()
+		if len(views) == 1 {
+			switch views[0].Status {
+			case "done":
+				// 全量 total，已完成的两个文件也算进完成数与字节数：恢复后的进度
+				// 必须是 3/3，而不是从 0/3 重新开始数。
+				if views[0].Total != 3 || views[0].Done != 3 || views[0].Bytes != 11 || views[0].TotalBytes != 11 {
+					t.Fatalf("恢复批次计数 = %+v，want total=3 done=3 bytes=11", views[0])
+				}
+			case "failed":
+				t.Fatalf("恢复批次失败：%+v", views[0])
+			}
+			if views[0].Status == "done" {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("恢复批次没有在超时前跑完：%+v", views)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := hits("f1"); got != 0 {
+		t.Fatalf("已落盘的 01.mkv 被重新下载 %d 次", got)
+	}
+	if got := hits("f2"); got != 0 {
+		t.Fatalf("已落盘的 02.mkv 被重新下载 %d 次", got)
+	}
+	if got := hits("f3"); got != 1 {
+		t.Fatalf("剩余文件被下载 %d 次，want 1", got)
+	}
+	if content, err := os.ReadFile(filepath.Join(root, "03.mkv")); err != nil || string(content) != "three" {
+		t.Fatalf("03.mkv 内容 = %q（%v）", content, err)
+	}
+	// 明细里已完成的条目也必须是 done，用户展开批次能看到真实状态。
+	states := map[string]string{}
+	for _, view := range queue.SnapshotDetail() {
+		for _, item := range view.Items {
+			states[item.Rel] = item.State
+		}
+	}
+	if states["01.mkv"] != itemDone || states["02.mkv"] != itemDone || states["03.mkv"] != itemDone {
+		t.Fatalf("恢复批次的明细状态 = %v", states)
+	}
+}
+
+func TestRestoredBatchRunsPrepareBeforeTransfer(t *testing.T) {
+	// 存储空间没挂载时，恢复的批次必须在写盘之前就被 prepare() 拦住，否则整批
+	// 会落到系统盘上。
+	stubMounts(t, []string{"/", "/vol1"}, nil)
+	root := "/vol2/qas-restore-guard-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+
+	path := filepath.Join(t.TempDir(), downloadsFileName)
+	payload, err := json.Marshal(downloadPersistFile{Jobs: []downloadPersistJob{{
+		ID:       "dl-restored",
+		TaskName: "空枪",
+		Root:     root,
+		Status:   "running",
+		Items:    []downloadPersistItem{{Rel: "电影/空枪.mkv", FID: "f1", Size: 10}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs strings.Builder
+	queue := newDownloadQueue(log.New(&logs, "", 0))
+	// 没有 Cookie 也要先报"未挂载"：prepare() 在客户端之前跑。
+	queue.attachPersistence(path, nil)
+	// 恢复会起一个写盘 goroutine：先停掉它再读日志/交还临时目录，否则它可能在
+	// t.TempDir 清理或日志读取的同时写盘（-race 下会被判成竞争）。
+	t.Cleanup(queue.detachPersistence)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		views := queue.Snapshot()
+		if len(views) == 1 && views[0].Status == "failed" {
+			if !strings.Contains(views[0].Message, "未挂载") {
+				t.Fatalf("恢复批次失败原因 = %q，want 未挂载", views[0].Message)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("恢复的批次没有按预期失败：%+v", views)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	queue.detachPersistence()
+	// 用户必须能从日志里看出"批次出队了，要重跑任务"，而不是以为它还挂着。
+	if got := logs.String(); !strings.Contains(got, "已从待恢复队列移除") {
+		t.Fatalf("恢复批次失败日志缺少出队提示：\n%s", got)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("%s 被创建了，但存储空间没有挂载", root)
+	}
+}
+
+// TestServerRestoresQueueOnStart checks the wiring in server.New: a batch left
+// in <appdata>/downloads.json by the previous process is picked up at startup
+// and goes through the normal worker path.
+func TestServerRestoresQueueOnStart(t *testing.T) {
+	stubMounts(t, []string{"/", "/vol1"}, nil)
+	root := "/vol2/qas-restart-guard-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+
+	dataDir := t.TempDir()
+	path := filepath.Join(dataDir, downloadsFileName)
+	payload, err := json.Marshal(downloadPersistFile{Jobs: []downloadPersistJob{{
+		ID:       "dl-previous",
+		TaskName: "空枪",
+		Root:     root,
+		Status:   "queued",
+		Items:    []downloadPersistItem{{Rel: "电影/空枪.mkv", FID: "f1", Size: 10}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	instance, _ := newTestServerWithConfigAndDataDir(t, testConfig, dataDir)
+	t.Cleanup(instance.downloads.detachPersistence)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		views := instance.downloads.Snapshot()
+		if len(views) == 1 {
+			if views[0].ID != "dl-previous" {
+				t.Fatalf("恢复批次 id = %q", views[0].ID)
+			}
+			if views[0].Status == "failed" {
+				if !strings.Contains(views[0].Message, "未挂载") {
+					t.Fatalf("恢复批次失败原因 = %q", views[0].Message)
+				}
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("控制台启动后没有恢复队列：%+v", views)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// ---------- P0-3 可观测 ----------
+
+func TestDownloadViewsExposeETAAndQueuePosition(t *testing.T) {
+	queue := &downloadQueue{jobs: map[string]*downloadJob{}, queue: make(chan *downloadJob, 8)}
+	running := &downloadJob{
+		ID: "dl-run", TaskName: "甲", Root: "/vol2/tv/甲", status: "running", TotalBytes: 1000,
+		Items: []downloadItem{{RelPath: "01.mkv", FID: "f1", Size: 400}, {RelPath: "02.mkv", FID: "f2", Size: 600}},
+	}
+	running.bytes = 400
+	running.speed = 100
+	running.lastRead = time.Now()
+	running.setItemState("01.mkv", itemDone)
+	waiting := &downloadJob{
+		ID: "dl-queued", TaskName: "乙", Root: "/vol2/tv/乙", status: "queued", TotalBytes: 600,
+		Items: []downloadItem{{RelPath: "03.mkv", FID: "f3", Size: 600}},
+	}
+	// A paused batch keeps its speed sample but must not show an ETA.
+	paused := &downloadJob{
+		ID: "dl-paused", TaskName: "丙", Root: "/vol2/tv/丙", status: "paused", TotalBytes: 100,
+		Items: []downloadItem{{RelPath: "04.mkv", FID: "f4", Size: 100}},
+	}
+	paused.bytes = 50
+	paused.speed = 100
+	paused.lastRead = time.Now()
+	finished := &downloadJob{
+		ID: "dl-done", TaskName: "丁", Root: "/vol2/tv/丁", status: "done",
+		Items: []downloadItem{{RelPath: "05.mkv", FID: "f5", Size: 5}},
+	}
+	queue.order = []string{"dl-run", "dl-queued", "dl-done", "dl-paused"}
+	queue.jobs[running.ID] = running
+	queue.jobs[waiting.ID] = waiting
+	queue.jobs[paused.ID] = paused
+	queue.jobs[finished.ID] = finished
+
+	byID := map[string]downloadJobView{}
+	for _, view := range queue.Snapshot() {
+		byID[view.ID] = view
+	}
+	if got := byID["dl-run"].ETASeconds; got != 6 {
+		t.Fatalf("运行中批次 eta_seconds = %d，want 6", got)
+	}
+	if got := byID["dl-queued"].QueuePos; got != 2 {
+		t.Fatalf("排队批次 queue_pos = %d，want 2", got)
+	}
+	if got := byID["dl-paused"].QueuePos; got != 3 {
+		t.Fatalf("暂停批次 queue_pos = %d，want 3", got)
+	}
+	if got := byID["dl-done"].QueuePos; got != 0 {
+		t.Fatalf("已结束批次不应有 queue_pos：%d", got)
+	}
+	if byID["dl-paused"].ETASeconds != 0 || byID["dl-queued"].ETASeconds != 0 {
+		t.Fatalf("暂停/排队批次不应给 ETA：%+v", byID)
+	}
+	if len(byID["dl-run"].Items) != 0 {
+		t.Fatal("列表视图不应带明细（体积）")
+	}
+
+	detail := map[string]downloadJobView{}
+	for _, view := range queue.SnapshotDetail() {
+		detail[view.ID] = view
+	}
+	items := detail["dl-run"].Items
+	if len(items) != 2 {
+		t.Fatalf("明细条目 = %+v，want 2", items)
+	}
+	if items[0].State != "done" || items[1].State != "pending" {
+		t.Fatalf("明细状态 = %+v", items)
+	}
+	if items[0].Rel != "01.mkv" || items[0].FID != "f1" || items[0].Size != 400 || items[1].Size != 600 {
+		t.Fatalf("明细字段 = %+v", items)
+	}
+}
+
+func TestDownloadsDetailQueryShape(t *testing.T) {
+	queue := &downloadQueue{jobs: map[string]*downloadJob{}, queue: make(chan *downloadJob, 8)}
+	job := &downloadJob{
+		ID: "dl-1", TaskName: "甲", Root: "/vol2/tv/甲", status: "running", TotalBytes: 10,
+		Items: []downloadItem{{RelPath: "01.mkv", FID: "f1", Size: 10}},
+	}
+	job.bytes = 5
+	job.speed = 1
+	job.lastRead = time.Now()
+	queue.jobs[job.ID] = job
+	queue.order = []string{job.ID}
+	instance := &Server{downloads: queue}
+
+	plain := httptest.NewRecorder()
+	instance.handleDownloads(plain, httptest.NewRequest(http.MethodGet, "/api/downloads", nil))
+	if plain.Code != http.StatusOK {
+		t.Fatalf("GET /api/downloads = %d", plain.Code)
+	}
+	body := plain.Body.String()
+	if strings.Contains(body, `"items"`) {
+		t.Fatalf("不带 detail 的响应不应包含明细：%s", body)
+	}
+	if !strings.Contains(body, `"queue_pos":1`) || !strings.Contains(body, `"eta_seconds":5`) {
+		t.Fatalf("旧形状缺少新字段：%s", body)
+	}
+
+	detailed := httptest.NewRecorder()
+	instance.handleDownloads(detailed, httptest.NewRequest(http.MethodGet, "/api/downloads?detail=1", nil))
+	var payload struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Jobs []downloadJobView `json:"jobs"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(detailed.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("detail 响应不是合法 JSON: %v", err)
+	}
+	if !payload.Success || len(payload.Data.Jobs) != 1 {
+		t.Fatalf("detail 响应 = %+v", payload)
+	}
+	items := payload.Data.Jobs[0].Items
+	if len(items) != 1 || items[0].Rel != "01.mkv" || items[0].FID != "f1" || items[0].Size != 10 || items[0].State != "pending" {
+		t.Fatalf("detail 明细 = %+v", items)
 	}
 }
