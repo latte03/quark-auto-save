@@ -77,7 +77,8 @@ func (s *Server) handleMediaIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	indexPath, err := media.Locate(media.AppdataDir("", s.dataDir), cleaned)
+	appdata := media.AppdataDir("", s.dataDir)
+	indexPath, err := media.Locate(appdata, cleaned)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -86,8 +87,13 @@ func (s *Server) handleMediaIndex(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, os.ErrNotExist):
+			// 路径写全是刻意的：probe 与 serve 用错数据目录时，用户看到的就是
+			// "我明明刚跑过 probe"。把两边该对齐的那个目录直接点出来。
 			writeError(w, http.StatusNotFound, fmt.Sprintf(
-				"索引不存在：先运行 qas probe --dir %s（索引文件 %s）", cleaned, indexPath))
+				"索引不存在：先运行 qas probe --dir %s，且必须和服务端用同一个数据目录 %s"+
+					"（probe 加 -appdata %s；在别的应用的 shell 里跑 probe 时，"+
+					"环境变量 TRIM_PKGVAR 会指向那个应用的目录）。索引文件 %s",
+				cleaned, appdata, appdata, indexPath))
 		case errors.Is(err, media.ErrUnsupportedSchema):
 			writeError(w, http.StatusNotFound, fmt.Sprintf("索引格式已过期，请重跑 qas probe --dir %s", cleaned))
 		default:

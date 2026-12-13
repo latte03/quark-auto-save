@@ -42,18 +42,28 @@ func cmdProbeMedia(args []string) {
 	if err != nil {
 		fatalf("目录无效: %v", err)
 	}
+	// 数据目录的来源要打出来：probe 与 serve 必须用同一个 @appdata 目录，否则
+	// 索引写进去 API 也读不到（在别的应用的 shell 里跑 probe，TRIM_PKGVAR 会被
+	// 那个应用的值带偏）。
+	location := media.AppdataDirDetail(*appdata)
 	indexPath := strings.TrimSpace(*out)
 	if indexPath == "" {
-		indexPath, err = media.Locate(media.AppdataDir(*appdata), root)
-		if err != nil {
-			fatalf("解析索引路径失败: %v", err)
-		}
+		indexPath = media.IndexPath(location.Dir, root)
 	} else {
 		indexPath, err = filepath.Abs(indexPath)
 		if err != nil {
 			fatalf("解析 -out 失败: %v", err)
 		}
 		indexPath = filepath.Clean(indexPath)
+	}
+	if *asJSON {
+		// stdout 只留 JSON，给人看的行走 stderr。
+		fmt.Fprintf(os.Stderr, "数据目录 %s（来源 %s）\n", location.Dir, location.Origin)
+	} else {
+		fmt.Printf("数据目录 %s（来源 %s）\n", location.Dir, location.Origin)
+	}
+	if warning := appdataWarning(location, *appdata); warning != "" {
+		fmt.Fprintln(os.Stderr, warning)
 	}
 
 	// --newer 的旧索引读不出来（不存在/版本不认识/坏 JSON）就当没有，退化成全量，
@@ -89,6 +99,8 @@ func cmdProbeMedia(args []string) {
 		payload := map[string]any{
 			"root":         result.Index.Root,
 			"index":        indexPath,
+			"appdata":      location.Dir,
+			"appdata_from": string(location.Origin),
 			"scanned":      result.Scanned,
 			"probed":       result.Probed,
 			"skipped":      result.Skipped,
@@ -111,6 +123,24 @@ func cmdProbeMedia(args []string) {
 	if result.Failed > 0 {
 		fmt.Printf("有 %d 个文件 probe 失败：已记在 error 字段里，不计入码率统计（可 -json 看详情）\n", result.Failed)
 	}
+}
+
+// appdataWarning 只在"数据目录明显不是 QAS 自己的"时出声。
+//
+// QAS_APPDATA / -appdata 都是用户显式指定的，不提示；只有当 TRIM_PKGVAR 把
+// probe 带到了别的应用的 @appdata 目录（例如在另一个应用的 shell 里跑），
+// 才提醒它 serve 读不到这份索引。
+func appdataWarning(location media.AppdataLocation, override string) string {
+	if strings.TrimSpace(override) != "" || location.Origin != media.OriginEnvTrim {
+		return ""
+	}
+	if media.LooksLikeQASAppdata(location.Dir) {
+		return ""
+	}
+	return fmt.Sprintf(
+		"⚠ 数据目录取自 TRIM_PKGVAR=%s，看起来不是 QAS 自己的目录；serve 只读它自己的 -data 目录，"+
+			"若 /api/media/index 报「索引不存在」，请加 -appdata <serve 的 -data 目录> 重跑（或先 unset TRIM_PKGVAR）",
+		location.Dir)
 }
 
 // isMediaProbeArgs 判断 `qas probe` 这次是媒体索引还是分享校验。

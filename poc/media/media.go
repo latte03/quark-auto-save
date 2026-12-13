@@ -114,27 +114,70 @@ func Locate(appdata, dir string) (string, error) {
 	return IndexPath(appdata, root), nil
 }
 
-// AppdataDir 解析数据目录，与 `qas pansou` 的取值顺序一致：
+// AppdataOrigin 说明数据目录是从哪一项解析出来的。CLI 把它打印出来，用户才
+// 能看出 probe 与 serve 用的是不是同一个目录（TRIM_PKGVAR 是 fnOS 按应用注入
+// 的，在别的应用的 shell 里跑 probe 会被带到那个应用的数据目录去）。
+type AppdataOrigin string
+
+const (
+	OriginOverride  AppdataOrigin = "-appdata"
+	OriginEnvQAS    AppdataOrigin = "QAS_APPDATA"
+	OriginEnvTrim   AppdataOrigin = "TRIM_PKGVAR"
+	OriginServer    AppdataOrigin = "serve -data"
+	OriginUserCache AppdataOrigin = "用户缓存目录"
+	OriginTemp      AppdataOrigin = "临时目录"
+)
+
+// AppdataLocation 是 AppdataDirDetail 的结果：目录 + 来源 + 命中的环境变量值。
+type AppdataLocation struct {
+	Dir      string
+	Origin   AppdataOrigin
+	EnvValue string
+}
+
+// AppdataDir 解析数据目录，取值顺序见 AppdataDirDetail。
+func AppdataDir(override string, fallbacks ...string) string {
+	return AppdataDirDetail(override, fallbacks...).Dir
+}
+
+// AppdataDirDetail 与 AppdataDir 同序，但额外报出「从哪来的」：
 // 显式值 > QAS_APPDATA > TRIM_PKGVAR > fallbacks（服务端把自己的 dataDir
 // 传进来，这样 API 读到的就是 CLI 写的那份）> 用户缓存目录 > 临时目录。
-func AppdataDir(override string, fallbacks ...string) string {
+func AppdataDirDetail(override string, fallbacks ...string) AppdataLocation {
 	if dir := strings.TrimSpace(override); dir != "" {
-		return dir
+		return AppdataLocation{Dir: dir, Origin: OriginOverride}
 	}
-	for _, key := range []string{"QAS_APPDATA", "TRIM_PKGVAR"} {
-		if dir := strings.TrimSpace(os.Getenv(key)); dir != "" {
-			return dir
+	for _, item := range []struct {
+		key    string
+		origin AppdataOrigin
+	}{
+		{"QAS_APPDATA", OriginEnvQAS},
+		{"TRIM_PKGVAR", OriginEnvTrim},
+	} {
+		if dir := strings.TrimSpace(os.Getenv(item.key)); dir != "" {
+			return AppdataLocation{Dir: dir, Origin: item.origin, EnvValue: dir}
 		}
 	}
 	for _, dir := range fallbacks {
 		if dir = strings.TrimSpace(dir); dir != "" {
-			return dir
+			return AppdataLocation{Dir: dir, Origin: OriginServer}
 		}
 	}
 	if dir, err := os.UserCacheDir(); err == nil && dir != "" {
-		return filepath.Join(dir, "qas")
+		return AppdataLocation{Dir: filepath.Join(dir, "qas"), Origin: OriginUserCache}
 	}
-	return filepath.Join(os.TempDir(), "qas")
+	return AppdataLocation{Dir: filepath.Join(os.TempDir(), "qas"), Origin: OriginTemp}
+}
+
+// LooksLikeQASAppdata 判断某个数据目录是不是本应用自己的（@appdata 下叫
+// qas / qas-xxx）。只用来在 CLI 里给一条提示：TRIM_PKGVAR 指向别的应用的
+// 目录时，probe 写的索引 serve 读不到。
+func LooksLikeQASAppdata(dir string) bool {
+	base := filepath.Base(filepath.Clean(strings.TrimSpace(dir)))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return false
+	}
+	return base == "qas" || strings.HasPrefix(base, "qas-")
 }
 
 // NormalizeExtensions 把 `-match mkv,mp4` 这种写法规整成带点小写的集合。

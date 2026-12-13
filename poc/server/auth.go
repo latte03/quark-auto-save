@@ -55,33 +55,71 @@ func (s *Server) validSession(value, username, password string) bool {
 	return hmac.Equal([]byte(expected), []byte(parts[1]))
 }
 
-func (s *Server) authenticated(r *http.Request) bool {
+// authState 把"没通过鉴权"拆成三种情况，因为它们的处理方式完全不同：
+//
+//   - authNotReady：配置里的 WebUI 账号还没写全（首次启动 / 正在初始化）。
+//     这不是凭据问题，回 401 会被当成"token 失效"，应该回 503 让客户端重试。
+//   - authMissing：请求根本没带凭据（客户端没配 Authorization，或 Cookie
+//     没带上）。回一句"未登录"用户会以为自己密码错了，得点明缺什么。
+//   - authInvalid：带了凭据但不匹配（改过 WebUI 密码、token 抄错、会话过期）。
+type authState int
+
+const (
+	authOK authState = iota
+	authNotReady
+	authMissing
+	authInvalid
+)
+
+func (s *Server) authState(r *http.Request) authState {
 	username, password := s.store.WebUI()
 	if username == "" || password == "" {
-		return false
+		// 首次启动时 ensureDefaults 一定会补上；真拿到空值时说明配置还没落定。
+		return authNotReady
 	}
+	expected := []byte(s.apiToken(username, password))
+	presented := false
 	if token := r.URL.Query().Get("token"); token != "" {
-		return subtle.ConstantTimeCompare([]byte(token), []byte(s.apiToken(username, password))) == 1
-	}
-	if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
-		if subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(header, "Bearer ")), []byte(s.apiToken(username, password))) == 1 {
-			return true
+		presented = true
+		if subtle.ConstantTimeCompare([]byte(token), expected) == 1 {
+			return authOK
 		}
 	}
-	cookie, err := r.Cookie(sessionCookie)
-	if err != nil {
-		return false
+	if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
+		presented = true
+		if subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(header, "Bearer ")), expected) == 1 {
+			return authOK
+		}
 	}
-	return s.validSession(cookie.Value, username, password)
+	if cookie, err := r.Cookie(sessionCookie); err == nil {
+		presented = true
+		if s.validSession(cookie.Value, username, password) {
+			return authOK
+		}
+	}
+	if presented {
+		return authInvalid
+	}
+	return authMissing
+}
+
+func (s *Server) authenticated(r *http.Request) bool {
+	return s.authState(r) == authOK
 }
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.authenticated(r) {
-			writeError(w, http.StatusUnauthorized, "未登录")
-			return
+		switch s.authState(r) {
+		case authOK:
+			next(w, r)
+		case authNotReady:
+			w.Header().Set("Retry-After", "5")
+			writeError(w, http.StatusServiceUnavailable, "服务正在初始化：配置里还没有 WebUI 账号密码，请稍后重试")
+		case authMissing:
+			writeError(w, http.StatusUnauthorized, "未登录：请求没有带凭据（Authorization: Bearer <token>，或先 POST /api/login 拿会话 Cookie）")
+		default:
+			writeError(w, http.StatusUnauthorized, "凭证无效：API token 与本机 WebUI 账号不匹配（改过 WebUI 密码后需要在客户端更新 token，会话过期请重新登录）")
 		}
-		next(w, r)
 	}
 }
 
