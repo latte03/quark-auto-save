@@ -59,7 +59,7 @@
 
 | 项 | 结果 |
 | --- | --- |
-| fpk 体积 | `dist/qas_0.4.4_x86.fpk` = **5.67 MiB**（0.4.3 是 4.18 MiB），远低于 60 MiB 上限 |
+| fpk 体积 | `dist/qas_0.4.4_x86.fpk` = **5.70 MiB**（0.4.3 是 4.18 MiB；含本地批量与优先级后的最终版），远低于 60 MiB 上限 |
 | 内置 pansou 初始化 | `qas pansou health`：0.03s、**RSS 15.0 MB**、8 插件、缓存落 appdata、代理直连 |
 | 冷搜索 | `pansou search -kw 黑镜 -batch 15s`：**4.0s**、RSS 24.4 MB（增量 < 150 MB 要求）；**首次可能 0 条**——pansou 的异步窗口一到就返回，后台继续抓并写缓存，第二次 3.8s 命中缓存出结果。嫌首搜空可把 `embedded.async_response_timeout_seconds` 调到 8–10 |
 | 真 ffprobe | `qas probe -dir /vol2/…/沧元图`：**37 个文件 / 2.4s**，码率 14 783–21 606 kbps（中位 16 817）、3840×1776 HEVC、无 HDR；`below=15000` 能精确挑出低码率那一集 |
