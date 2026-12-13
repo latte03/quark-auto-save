@@ -9,7 +9,10 @@ export function SettingsNav({
   onNavigate: (id: SettingsSection) => void;
 }) {
   return (
-    <aside className="lg:sticky lg:top-5 lg:self-start">
+    // 顶部悬浮工具条是 absolute（top-2 + h-12 = 8~56px），内容区在 lg 上又留了
+    // 76px 的上内边距。sticky 的偏移必须和这个内边距对齐，否则滚动时导航会被
+    // 工具条压住（top-5 只有 20px，正是之前被 header 拦住的原因）。
+    <aside className="lg:sticky lg:top-[76px] lg:self-start">
       <div className="grid grid-cols-3 gap-1 lg:flex lg:flex-col lg:gap-0.5">
         {sections.map((item) => {
           const Icon = item.icon;

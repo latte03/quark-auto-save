@@ -55,10 +55,10 @@ META-INF/developer.crt     # 与签名私钥配套的证书
 
 ```bash
 # 1) 包内三件套齐不齐
-tar -tf dist/qas_0.5.1_x86.fpk | grep META-INF
+tar -tf dist/qas_0.5.2_x86.fpk | grep META-INF
 
 # 2) 包内证书是不是你本机那张（比对 sha256 指纹）
-mkdir -p /tmp/sigcheck && tar -xf dist/qas_0.5.1_x86.fpk -C /tmp/sigcheck META-INF/developer.crt
+mkdir -p /tmp/sigcheck && tar -xf dist/qas_0.5.2_x86.fpk -C /tmp/sigcheck META-INF/developer.crt
 openssl x509 -in /tmp/sigcheck/META-INF/developer.crt -noout -fingerprint -sha256 -subject -dates
 openssl x509 -in /mnt/c/Users/admin1/.fnos-signing/developer.crt -noout -fingerprint -sha256
 
@@ -66,7 +66,7 @@ openssl x509 -in /mnt/c/Users/admin1/.fnos-signing/developer.crt -noout -fingerp
 python3 -c "import json;print(json.load(open('/tmp/sigcheck/META-INF/signature.json')).keys())"
 ```
 
-2026-12-13 实测（`0.5.1`，6 157 072 B）：包内证书与 `C:\Users\admin1\.fnos-signing\developer.crt`
+2026-12-13 实测（`0.5.2`，6 157 029 B）：包内证书与 `C:\Users\admin1\.fnos-signing\developer.crt`
 的 sha256 指纹一致（`13:1C:8A:…:88:D6`），`signature.json` 含
 `version/algorithm/certificate_sha256/signature`，`checksums.json` 含 `version/hash/files`。
 同一份内容签名约 +3 KB（`0.4.4` 实测 5 978 238 B → 5 981 096 B）。
