@@ -1,9 +1,9 @@
 #!/bin/bash
 set -u
 
-APP_DIR="${TRIM_APPDEST:-/var/apps/qas/target}"
-CONFIG="${TRIM_PKGETC:-/var/apps/qas/etc}/config.json"
-DATA="${TRIM_PKGVAR:-/var/apps/qas/var}"
+APP_DIR="${TRIM_APPDEST:-/var/apps/qas-console/target}"
+CONFIG="${TRIM_PKGETC:-/var/apps/qas-console/etc}/config.json"
+DATA="${TRIM_PKGVAR:-/var/apps/qas-console/var}"
 PORT="${TRIM_SERVICE_PORT:-8710}"
 PIDFILE="$DATA/qas.pid"
 LOGFILE="$DATA/qas.log"
