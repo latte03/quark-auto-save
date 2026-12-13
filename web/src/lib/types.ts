@@ -221,6 +221,11 @@ export type PansouEmbeddedConfig = {
   plugin_timeout_seconds?: number;
   async_response_timeout_seconds?: number;
   channels?: string[];
+  /**
+   * 启用的插件白名单。**空数组/缺键 = 全部启用**，所以"一个都不要"没法表达，
+   * 界面上最后一个勾选项不允许取消（见 features/settings/pansouConfig.ts）。
+   */
+  plugins?: string[];
 };
 
 export type LocalDownload = {

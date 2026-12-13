@@ -35,7 +35,8 @@ var (
 func TestMain(m *testing.M) {
 	// 子进程模式（proxy_test.go 的显式代理用例）：整个测试进程只跑那一条用例，
 	// 不设污染环境变量、不调 Init、也不做收尾检查，因为父进程已经把状态定好了。
-	if os.Getenv(proxyChildEnvVar) == "1" {
+	// plugins_test.go 的部分白名单用例同理：白名单不同就得换一个进程 Init。
+	if os.Getenv(proxyChildEnvVar) == "1" || os.Getenv(pluginsChildEnvVar) == "1" {
 		os.Exit(m.Run())
 	}
 	dir, err := os.MkdirTemp("", "qas-pansoubridge-*")
@@ -222,6 +223,23 @@ func TestHealth(t *testing.T) {
 	if info.ImportedCount < len(DefaultPlugins) {
 		t.Errorf("ImportedCount = %d，至少应有 %d 个插件被导入", info.ImportedCount, len(DefaultPlugins))
 	}
+	// 可启用集合是"编译全集"，DefaultPlugins 就是它；21 个是这一版的档位。
+	if len(info.AvailablePlugins) != 21 {
+		t.Errorf("AvailablePlugins 数 = %d，期望 21（Tier1 8 + Tier2 5 + 老班底 8）",
+			len(info.AvailablePlugins))
+	}
+	if info.ImportedCount != len(info.AvailablePlugins) {
+		t.Errorf("ImportedCount = %d，应等于 AvailablePlugins 的长度 %d",
+			info.ImportedCount, len(info.AvailablePlugins))
+	}
+	// 这份 Init 没配白名单（Options{}），所以 Whitelist 必须原样为空 =
+	// "没指定/全部可启用"，而不是兜底后的 21 个名字。
+	if len(info.Whitelist) != 0 {
+		t.Errorf("Whitelist = %v，配置没写白名单时应为空（空 = 全部可启用）", info.Whitelist)
+	}
+	if info.AsyncResponseTimeout != defaultAsyncResponseTimeout {
+		t.Errorf("AsyncResponseTimeout = %v，期望内置默认 %v", info.AsyncResponseTimeout, defaultAsyncResponseTimeout)
+	}
 	want := append([]string(nil), DefaultPlugins...)
 	got := append([]string(nil), info.Plugins...)
 	sort.Strings(want)
@@ -229,8 +247,8 @@ func TestHealth(t *testing.T) {
 	if strings.Join(want, ",") != strings.Join(got, ",") {
 		t.Errorf("生效插件 = %v，期望白名单 %v", info.Plugins, DefaultPlugins)
 	}
-	if len(info.Plugins) != 8 {
-		t.Errorf("插件数 = %d，M1 的白名单档位是 8 个", len(info.Plugins))
+	if len(info.Plugins) != 21 {
+		t.Errorf("插件数 = %d，这一版的白名单档位是 21 个", len(info.Plugins))
 	}
 	if info.Appdata != testAppdata {
 		t.Errorf("Appdata = %s，期望 %s", info.Appdata, testAppdata)

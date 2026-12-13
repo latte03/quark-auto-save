@@ -1,6 +1,6 @@
 # QAS 下一阶段需求（v2）
 
-> 基线：本仓库 commit `996cf7d`；本轮落地后版本升到 **0.5.0**（`poc/fnos/manifest`）。注意 NAS 上原有的 `0.4.4` 是更早的构建（2026-12-04，二进制里没有任何本轮功能的标记），同名不同码。
+> 基线：本仓库 commit `996cf7d`；本轮落地后版本升到 **0.5.1**（`poc/fnos/manifest`）。注意 NAS 上原有的 `0.4.4` 是更早的构建（2026-12-04，二进制里没有任何本轮功能的标记），同名不同码。
 > 文中所有 `文件:行` 都是对当前 HEAD 核对过的位置，不是示意。
 > 本文档给实施 agent 用：每条都写了**现状证据 / 改动点 / 验收 / 量级**。先读第 0 节，那里列了"已经实现、禁止重造"的清单。
 
@@ -52,14 +52,14 @@
 | P1-3 告警事件 | ✅ 已合入 | `notify.Event` + `Emitter`（去重回填、可 Rebind）；`push_config.events`（空=全开、未知值退化全开、兼容逗号字符串）；`download_done/download_failed/disk_low/task_failed`；无渠道日志每进程一次；**恢复批次**在启动挂载 emitter 后也会推 | `disk_low` 靠 `ensureFreeSpace` 文案识别（有测试钉住）；推送同步，最坏让下一批延后 ~15s；全磁盘批次双推 |
 | MCP 新工具 | ✅ 已合入 | 30 个工具（+8）：`list_downloads`（`detail`）、`pause/resume/cancel_download`、`clear_downloads`、`batch_files`、`share_tree`、`share_summary`；delete 必须调用方显式 `confirm` | `maxBatchFiles=200` 与服务端常量双写；`depth` 省略传 0 依赖服务端默认 1 |
 | P2-1 episodes/upgrade | ✅ 已合入（后端） | `Task.Episodes` 严格解析（非法段 400）；`quark.ParseEpisode` 统一集号；pipeline 改名后过滤并打汇总行；`POST /api/tasks/{index}/upgrade`（临时任务，不落库）；`Task.Resave` + `replace=true` 实现"删旧集再重存"（演练只列计划、正式删后转存，删除失败即终止）；未知 `verify/refresh` 保存即 400 | `replace=true` 必须显式给 `episodes`（防整库重洗）；`episodes` 对 `download_only` 无效；目录级转存不按集细分；`max_bitrate` 仍 400（等 P2-2）；升级会清相关 fid 的回收站记录（沿用 `resaveSubdir` 做法，否则配额不够） |
-| P3 内置 pansou | ✅ M1–M5 已合入（装到 NAS 后的控制台点验待用户） | vendor 上游 `221665fb`（284 文件/3.3 MB）+ 8 条补丁；`poc/pansoubridge`（Init/Search/Check/Health，幂等、env 隔离、代理显式化）；`qas pansou health\|search`；运行时接线：`source.pansou.mode`+`embedded{}`、启动 Init 与降级、embedded 搜索、`verify` 过滤（夸克走自己的 `GetStoken`、其它走 Check）、`POST /api/links/check`、`GET /api/pansou/health`；MCP `check_links`/`pansou_health`/`search_shares` 扩参（34 工具）；设置页三档模式 + 内置状态面板 + 盘搜页提示；fpk 已出包并在 NAS 上跑过 health/冷搜索/probe | 二进制 +3.2 MiB（12.24 MiB）、fpk 5.70 MiB；auto=**内置优先**；`embedded.*` 只在首次 Init 生效，改参数要重启；pansou 的 stdout 日志会混进 serve 日志；`GetStoken` 无 ctx，`verify=1` 最坏十几秒；`/api/links/check` 的 `proxy_url` 只接收不生效；运行期切回 remote 后已 Init 的 bridge 驻留（单例限制） |
+| P3 内置 pansou | ✅ M1–M5 已合入（装到 NAS 后的控制台点验待用户） | vendor 上游 `221665fb`（284 文件/3.3 MB）+ 8 条补丁；`poc/pansoubridge`（Init/Search/Check/Health，幂等、env 隔离、代理显式化）；**21 个插件**（见 3.10）；`qas pansou health\|search`；运行时接线：`source.pansou.mode`+`embedded{}`、启动 Init 与降级、embedded 搜索、`verify` 过滤（夸克走自己的 `GetStoken`、其它走 Check）、`POST /api/links/check`、`GET /api/pansou/health`（暴露 `available_plugins`/`plugins`/`whitelist`/`missing`）；MCP `check_links`/`pansou_health`/`search_shares` 扩参（34 工具）；设置页三档模式 + 内置状态面板 + **插件逐个启停** + 盘搜页提示；fpk 已出包并在 NAS 上跑过 health/冷搜索/probe | 二进制 +0.92 MiB（21 插件，13.16 MiB）；auto=**内置优先**；`embedded.*` 只在首次 Init 生效，改参数要重启；异步窗口默认 8s（老配置若存过 4 会保留）；pansou 的 stdout 日志会混进 serve 日志；`GetStoken` 无 ctx，`verify=1` 最坏十几秒；`/api/links/check` 的 `proxy_url` 只接收不生效；运行期切回 remote 后已 Init 的 bridge 驻留（单例限制） |
 | P2-2 probe 索引 | ✅ 已合入 | `qas probe -dir`（`--out/--match/--jobs/--newer/--json`，缺 ffprobe 退出码 2、先查再遍历）+ `GET /api/media/index?path=&below=&sort=&limit=`（只读、白名单目录、404 提示先 probe）；索引落 `<appdata>/media-index/<root-hash>.json`（写临时再 rename），CLI 与 API 共用 `poc/media` 的同一路径函数 | `qas probe` 现在按有无 `-dir` 分流（老用法是分享校验）；未设 `QAS_APPDATA`/`TRIM_PKGVAR` 时 CLI 落用户缓存目录、`serve -data` 的 API 找不到（fnOS 恒有 `TRIM_PKGVAR`，dev 需显式）；`--newer` 只认 mtime；probe 失败条目保留并计入 total；码率缺省按 size*8/duration 估算；真 ffprobe 待 NAS 联调验证 |
 
 ### 0.4 实机验证（NAS，2026-12-13）
 
 | 项 | 结果 |
 | --- | --- |
-| fpk 体积 | `dist/qas_0.5.0_x86.fpk` = **5.70 MiB**（5 981 317 B，已签名；0.4.3 是 4.18 MiB），远低于 60 MiB 上限 |
+| fpk 体积 | `dist/qas_0.5.1_x86.fpk` = **5.87 MiB**（6 157 072 B，已签名，21 插件；0.4.3 是 4.18 MiB），远低于 60 MiB 上限 |
 | 内置 pansou 初始化 | `qas pansou health`：0.03s、**RSS 15.0 MB**、8 插件、缓存落 appdata、代理直连 |
 | 冷搜索 | `pansou search -kw 黑镜 -batch 15s`：**4.0s**、RSS 24.4 MB（增量 < 150 MB 要求）；**首次可能 0 条**——pansou 的异步窗口一到就返回，后台继续抓并写缓存，第二次 3.8s 命中缓存出结果。嫌首搜空可把 `embedded.async_response_timeout_seconds` 调到 8–10 |
 | 真 ffprobe | `qas probe -dir /vol2/…/沧元图`：**37 个文件 / 2.4s**，码率 14 783–21 606 kbps（中位 16 817）、3840×1776 HEVC、无 HDR；`below=15000` 能精确挑出低码率那一集 |
@@ -234,7 +234,7 @@
    - (b) **换掉 sonic**：pansou 业务代码全部走 `pansou/util/json`（`util/json/json.go`、`adapter.go` 各一屏），把它改成 `encoding/json` 即可，`sonic:"..."` 标签可忽略（每个 struct 同时有 `json:` 标签）。风险：`UseNumber` 语义与 `Decoder` 是值还是指针的差异，需要过一遍调用点。
    建议先做 (b) 的 1 小时 spike，通过就彻底解掉工具链耦合；不通过再退回 (a)。
 3. **缓存目录默认 `./cache`**（`config/config.go:294` `getCachePath`）。fpk 里 cwd 不可靠，必须显式指到 `/vol1/@appdata/qas/pansou-cache`，并把 `CACHE_MAX_SIZE`（默认 100MB）纳入配置。
-4. **78 个插件是体积与维护的主要来源**。bridge 里只空导入我们要的（先 quark 相关 + TG，约 3–8 个），其余不导入——插件靠 init 注册，不导入即不注册，无副作用。
+4. **插件是体积与维护的主要来源**。bridge 里只空导入我们要的（最终 21 个，见 3.10），其余不导入——插件靠 init 注册，不导入即不注册，无副作用；上游 `main.go` 实际生效的是 75 个空导入（不是文档早期的"78"）。
 5. **全局配置只能初始化一次**（`config.AppConfig`、`plugin` 包内的 `apiResponseCache`）。QAS 已有自己的配置加载流程，bridge 必须在 `config.Init()` 之前把 pansou 需要的值准备好（或给 pansou 加一个 `config.Apply(Overrides)` 小函数，改 20 行），**不要**让 pansou 直接读一堆环境变量，避免和 `QUARK_*` 混在一起。
 6. **内存与并发**：pansou 有出口总闸 `OUTBOUND_MAX_CONCURRENCY`（`service/outbound_gate.go`，默认 128）与后台 worker 池；内置后在 NAS 上要压到 8–16，否则一次搜索会把家里宽带上行打满。
 7. **`API` 面不要直接暴露 pansou 的 JWT 认证**。QAS 自己的 session/cookie 认证（`poc/server/auth.go`）已经够用；pansou 的 `AUTH_ENABLED` 内置后必须固定 false。
@@ -384,6 +384,35 @@ cd web && pnpm test && pnpm build
 ### lead 审查清单
 
 逐条对需求原文的"验收"；`verify`/`refresh` 语义是否只增不改；队列去重是否覆盖 running 批次与跨任务；新路由是否走 `s.auth`；是否有 goroutine/文件句柄泄漏；错误信息是否中文且不泄露 cookie；是否越界改了别人的文件；测试是否真的执行过（看输出而不是描述）。
+
+### 3.10 插件清单与产出（21 个）
+
+编译进二进制的插件全集在 `poc/pansoubridge/plugins.go`（空导入集合 + `DefaultPlugins` 两处，字母序一一对应）。设置页「搜索源 → 内置参数 → 启用的插件」可逐个启停（写 `source.pansou.embedded.plugins`，空=全部；改完重启生效）。
+
+| 分组 | 插件 |
+| --- | --- |
+| 夸克专用（原有 8） | `quark4k` `quarkres` `quarksoo` `quarktv` `huban` `panlian` `pan365` `weibo` |
+| Tier 1（实测稳定出夸克链接，2026-12-13 接入） | `melost` `yingso` `yunso` `ikantv` `haitunsou` `meitizy` `erxiaopan` `aipan` |
+| Tier 2（偶发产出，一并接入） | `duoduo` `jutoushe` `xiaoyu` `kkv` `susu` |
+
+**产出实测**（上游全量构建 73 插件、`cloud_types=quark`、`src=plugin`，按 `merged_by_type.quark[].source` 归因；每个关键词只跑一次，数字是"夸克链接条数"）：
+
+| 插件 | 黑镜 | 沧元图 | 凡人修仙传 | 庆余年 |
+| --- | --- | --- | --- | --- |
+| `melost` | 87 | 49 | 62 | 74 |
+| `yingso` | – | 21 | 24 | 24 |
+| `yunso` | – | 3 | 10 | 32 |
+| `ikantv` | 1 | 4 | 12 | 4 |
+| `haitunsou` | – | 5 | 10 | 6 |
+| `meitizy` | 7 | 1 | 4 | 6 |
+| `erxiaopan` | 8 | 1 | 2 | 4 |
+| `aipan` | 1 | 1 | 3 | – |
+
+“–” = 没进该次前 8 名（可能是个位数，不是确定为零）。同一轮里我们原有的 8 个插件产出为 0–2 条（`quark4k` 有一次直接失败），这是这次扩插件的主要依据。
+
+**仍然不要加**：`diduan`/`gying`（cloudscraper + goja，单条 +15 MB）；`dygang`/`nyaa`/`thepiratebay` 是磁力站，对夸克转存没意义。
+
+**加插件的成本**：13 个新插件让二进制从 12.24 MiB 涨到 13.16 MiB（+0.92 MiB）。改完要同时动 `plugins.go` 的两处名单并重编译；设置页只能开关已编译的插件。
 
 ## 附 A · 原清单 13 条 → 本文档映射
 

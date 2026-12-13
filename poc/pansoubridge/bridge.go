@@ -45,6 +45,11 @@ const (
 	defaultOutboundMaxConcurrency = 8
 	defaultAsyncBackgroundWorkers = 8
 	defaultAsyncBackgroundTasks   = 32
+	// defaultAsyncResponseTimeout 是插件异步窗口。上游默认 4 秒，是给"独立部署 +
+	// 自己挑几个插件"定的；内置模式一次挂 21 个插件、共用一个 8 路出口，4 秒内
+	// 能回来的源明显偏少，所以内置默认抬到 8 秒（先拿到已回来的，其它后台补）。
+	// 超过这个窗口的插件不丢结果：返回"处理中"，后台补跑完再并进主缓存。
+	defaultAsyncResponseTimeout   = 8 * time.Second
 	minimumOutboundMaxConcurrency = 1
 	maximumOutboundMaxConcurrency = 128
 	maximumCacheMaxSizeMB         = 4096
@@ -62,7 +67,8 @@ var ErrEmptyKeyword = errors.New("pansoubridge: 关键词不能为空")
 // Options 是宿主能决定的全部 pansou 参数。零值字段一律落到"内置默认档"，
 // 不会回落到 pansou 自己的环境变量默认（那是独立部署的默认，写在 NAS 上就太大）。
 type Options struct {
-	// Plugins 是插件白名单（顺序即注册顺序）。空表示用 DefaultPlugins。
+	// Plugins 是插件白名单（顺序即注册顺序）。空表示用 DefaultPlugins——而
+	// DefaultPlugins 就是二进制可启用的全集，所以"空"在语义上等于"全部可用"。
 	// 名单里写了二进制没导入的名字不会报错：pansou 只会安静地少一个源，
 	// 所以 Init 会把它算进 HealthInfo.Missing 并打一行告警。
 	Plugins []string
@@ -85,6 +91,7 @@ type Options struct {
 	AsyncMaxBackgroundWorkers int
 	AsyncMaxBackgroundTasks   int
 	// AsyncResponseTimeout 是插件异步窗口（超时就返回"处理中"并后台补缓存）。
+	// 零值落到内置默认 8s（上游独立部署的默认是 4s）。
 	AsyncResponseTimeout time.Duration
 	// PluginBatchTimeout 是插件批任务软截止（一次搜索最多等多久）。
 	PluginBatchTimeout time.Duration
@@ -126,6 +133,9 @@ func (o Options) normalized() Options {
 	if n.AsyncMaxBackgroundTasks <= 0 {
 		n.AsyncMaxBackgroundTasks = defaultAsyncBackgroundTasks
 	}
+	if n.AsyncResponseTimeout <= 0 {
+		n.AsyncResponseTimeout = defaultAsyncResponseTimeout
+	}
 	return n
 }
 
@@ -140,10 +150,18 @@ type HealthInfo struct {
 	CacheMaxSizeMB int
 	// Whitelist 是请求的白名单；Plugins 是真正注册上的（白名单 ∩ 二进制里导入的）；
 	// Missing 是白名单里有、但这次编译没导入的（安静少源，不是错误）。
-	Whitelist     []string
-	Plugins       []string
-	Missing       []string
-	ImportedCount int
+	//
+	// Whitelist 是**配置原样**（去空白、去重，但空就是空）：空表示"没有指定"，也就是
+	// 用 DefaultPlugins，而 DefaultPlugins 恰好等于二进制可启用的全集。所以把
+	// Whitelist 当成"用户勾了哪些"来读，别把 DefaultPlugins 当成用户的意图。
+	Whitelist []string
+	// Plugins 是**本次生效**的插件（白名单 ∩ 二进制可启用集合），已排序。
+	Plugins []string
+	Missing []string
+	// AvailablePlugins 是编译进本二进制的全部插件（排序）：这次不可用不代表下次不可用，
+	// 它是"运行时能打开的开关集合"，UI/巡检据此画可选项。ImportedCount 是它的长度。
+	AvailablePlugins []string
+	ImportedCount    int
 	// Channels 是 TG 频道列表，内置模式默认为空（只用插件）。
 	Channels []string
 	// OutboundMaxConcurrency 是全进程出口并发总闸。
@@ -173,10 +191,11 @@ type bridgeState struct {
 	check     *pansouservice.CheckService
 	writer    *pansoucache.DelayedBatchWriteManager
 
-	whitelist     []string
-	active        []string
-	missing       []string
-	importedCount int
+	// whitelist 是配置原样（空=未指定），imported 是本次编译导入的全集。
+	whitelist []string
+	active    []string
+	missing   []string
+	imported  []string
 }
 
 var (
@@ -215,6 +234,9 @@ func Init(appdata string, opts Options) error {
 	}
 	cachePath := filepath.Join(abs, CacheDirName)
 	n := opts.normalized()
+	// requested 是配置原样：空 = 没指定（下面用 DefaultPlugins 兜），不能把兜底后的
+	// 名单当成"用户勾了 21 个"回显给 UI。
+	requested := dedupeTrimmed(opts.Plugins)
 
 	// 代理必须在动手之前就校验：非法地址要在这里就报错，而不是等到第一次搜索
 	// 才在某个 goroutine 里炸（那时错误已经离开调用栈，只剩一行日志）。
@@ -278,16 +300,16 @@ func Init(appdata string, opts Options) error {
 	}
 
 	current = &bridgeState{
-		appdata:       abs,
-		cachePath:     cachePath,
-		options:       n,
-		search:        svc,
-		check:         pansouservice.NewCheckService(),
-		writer:        writer,
-		whitelist:     append([]string(nil), n.Plugins...),
-		active:        active,
-		missing:       missing,
-		importedCount: len(imported),
+		appdata:   abs,
+		cachePath: cachePath,
+		options:   n,
+		search:    svc,
+		check:     pansouservice.NewCheckService(),
+		writer:    writer,
+		whitelist: requested,
+		active:    active,
+		missing:   missing,
+		imported:  imported,
 	}
 	return nil
 }
@@ -313,6 +335,7 @@ func Init(appdata string, opts Options) error {
 //	ENABLED_PLUGINS         → 白名单（上游"不设置就一个插件都不注册"）
 //	OUTBOUND_MAX_CONCURRENCY→ 8（上游默认 128）
 //	ASYNC_MAX_BACKGROUND_WORKERS/TASKS → 8/32
+//	ASYNC_RESPONSE_TIMEOUT  → 8s（上游默认 4s；21 个插件共用 8 路出口，4s 收不齐）
 //	GC_PERCENT/OPTIMIZE_MEMORY → 还原宿主的 GC 设置
 //
 // 没有覆盖的：GOMEMLIMIT。它只被 util/memlimit.ApplyFromCgroup 读取，而那条路
@@ -346,6 +369,7 @@ func applyHostOverrides(n Options, cachePath string, previousGC int) {
 		c.OutboundMaxConcurrency = n.OutboundMaxConcurrency
 		c.AsyncMaxBackgroundWorkers = n.AsyncMaxBackgroundWorkers
 		c.AsyncMaxBackgroundTasks = n.AsyncMaxBackgroundTasks
+		// normalized() 已经保证为正，所以这里无条件覆盖（不再"零值就沿用上游"）。
 		if n.AsyncResponseTimeout > 0 {
 			c.AsyncResponseTimeout = int(n.AsyncResponseTimeout / time.Second)
 			c.AsyncResponseTimeoutDur = n.AsyncResponseTimeout
@@ -379,7 +403,8 @@ func Health() HealthInfo {
 		Whitelist:                 append([]string(nil), st.whitelist...),
 		Plugins:                   append([]string(nil), st.active...),
 		Missing:                   append([]string(nil), st.missing...),
-		ImportedCount:             st.importedCount,
+		AvailablePlugins:          append([]string(nil), st.imported...),
+		ImportedCount:             len(st.imported),
 		Channels:                  append([]string(nil), st.options.Channels...),
 		OutboundMaxConcurrency:    st.options.OutboundMaxConcurrency,
 		AsyncMaxBackgroundWorkers: st.options.AsyncMaxBackgroundWorkers,
@@ -405,6 +430,7 @@ func Health() HealthInfo {
 	// 插件注册表是 map，遍历顺序随机；Health 是给人读的，排一下序（白名单本身保留
 	// 请求顺序，因为那才是注册顺序）。
 	sort.Strings(info.Plugins)
+	sort.Strings(info.AvailablePlugins)
 	return info
 }
 

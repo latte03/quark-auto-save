@@ -1,10 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, RefreshCw, ServerCog } from "lucide-react";
-import {
-  getPansouHealth,
-  PansouHealthUnavailable,
-  type PansouHealth,
-} from "../../lib/api";
+import type { PansouHealth } from "../../lib/api";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { AlertStrip } from "../../components/AlertStrip";
@@ -19,8 +14,11 @@ import {
   isEmbeddedReady,
   modeLabel,
   outboundText,
+  pluginCountsText,
+  pluginEnableHint,
   pluginCountText,
   pluginNames,
+  pluginStats,
   proxySourceNotice,
   proxySourceText,
   remoteNotice,
@@ -109,6 +107,9 @@ export function PansouHealthPanel({
   const proxy = proxySourceText(embedded?.proxy_source, embedded?.proxy_url);
   const auth = authLabel(health);
   const warnings = healthWarnings(health);
+  const stats = pluginStats(embedded);
+  const counts = pluginCountsText(stats);
+  const enableHint = pluginEnableHint(stats);
   const background =
     embedded?.background_workers !== undefined || embedded?.background_tasks !== undefined
       ? `${embedded?.background_workers ?? "?"} 线程 / ${embedded?.background_tasks ?? "?"} 队列`
@@ -131,6 +132,9 @@ export function PansouHealthPanel({
             <span className="font-mono text-[12px] text-subtle">
               插件 {pluginCountText(embedded)}
             </span>
+            {counts ? (
+              <span className="font-mono text-[12px] text-subtle">{counts}</span>
+            ) : null}
             {outboundText(embedded) ? (
               <span className="font-mono text-[12px] text-subtle">
                 出口并发 {outboundText(embedded)}
@@ -147,6 +151,13 @@ export function PansouHealthPanel({
           <span className="ml-auto font-mono text-[12px] text-subtle">读取中…</span>
         ) : null}
       </div>
+
+      {/* 生效数 < 可启用数：告诉用户去搜索源里把插件勾上。 */}
+      {enableHint ? (
+        <p className="rounded-md bg-line-soft/50 px-3 py-2 text-[12px] leading-5 text-muted-ink">
+          {enableHint}
+        </p>
+      ) : null}
 
       {/* 代理来源 = env 是真风险：补丁可能被上游升级冲掉，必须显眼。 */}
       {proxyNotice ? (
@@ -258,46 +269,12 @@ export function PansouHealthPanel({
 /**
  * 设置页里的「内置 PanSou 状态」：PanSou 没启用时连请求都不发；启用后取一次
  * health，之后靠手动「刷新」。后端没落地时按"接口未提供"降级，不报错。
+ * 请求与状态放在 SettingsProvider（`usePansouHealth`）里，搜索源的插件勾选共用同一份。
  */
 export function PansouHealthSection() {
-  const { config } = useSettings();
+  const { config, pansouHealth } = useSettings();
   const enabled = config.source.pansou.enable;
-  const [health, setHealth] = useState<PansouHealth | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const [unavailable, setUnavailable] = useState(false);
-  const seq = useRef(0);
-
-  const load = useCallback(async () => {
-    const current = (seq.current += 1);
-    setLoading(true);
-    setError("");
-    try {
-      const result = await getPansouHealth();
-      if (seq.current !== current) return;
-      setHealth(result);
-      setUnavailable(false);
-    } catch (cause) {
-      if (seq.current !== current) return;
-      if (cause instanceof PansouHealthUnavailable) {
-        setHealth(null);
-        setUnavailable(true);
-      } else {
-        setError(cause instanceof Error ? cause.message : "读取失败");
-      }
-    } finally {
-      if (seq.current === current) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!enabled) return;
-    void load();
-    return () => {
-      // 卸载后仍在飞的请求不再落状态。
-      seq.current += 1;
-    };
-  }, [enabled, load]);
+  const { health, loading, error, unavailable, reload } = pansouHealth;
 
   return (
     <PageSection
@@ -309,7 +286,7 @@ export function PansouHealthSection() {
           variant="secondary"
           size="sm"
           disabled={!enabled || loading}
-          onClick={() => void load()}
+          onClick={() => reload()}
         >
           {loading ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />

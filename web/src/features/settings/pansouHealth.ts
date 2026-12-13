@@ -23,6 +23,62 @@ export function pluginNames(embedded?: PansouHealthEmbedded): string[] {
   return Array.isArray(embedded?.plugins) ? embedded.plugins : [];
 }
 
+/**
+ * 插件三档计数：可启用（编译进二进制的全部）/ 生效（本次真的跑了）/ 未编译（配置了但没编进来）。
+ * 字段缺失就给 undefined，界面上缺哪项不显示哪项，不补造数字。
+ */
+export type PluginStats = {
+  available?: number;
+  effective?: number;
+  missing?: number;
+};
+
+function countOf(names?: string[]): number | undefined {
+  return Array.isArray(names) ? names.length : undefined;
+}
+
+export function pluginStats(embedded?: PansouHealthEmbedded): PluginStats {
+  if (!embedded) return {};
+  // 空数组一律当"没给"：available_plugins=[] 与白名单为空（＝全部启用）都不能算成 0。
+  const available =
+    countOf(embedded.available_plugins) ||
+    // 老后端没有 available_plugins：白名单非空时至少是"能启用"的下界。
+    countOf(embedded.whitelist) ||
+    undefined;
+  const effective =
+    countOf(embedded.plugins) ||
+    (typeof (embedded.plugin_count ?? embedded.imported_count) === "number"
+      ? (embedded.plugin_count ?? embedded.imported_count)
+      : undefined);
+  const missing = countOf(embedded.missing);
+  return { available, effective, missing };
+}
+
+/** 「可启用 21 / 生效 3 / 未编译 1」，缺的项不写。 */
+export function pluginCountsText(stats: PluginStats): string | null {
+  const parts: string[] = [];
+  if (stats.available !== undefined) parts.push(`可启用 ${stats.available}`);
+  if (stats.effective !== undefined) parts.push(`生效 ${stats.effective}`);
+  if (stats.missing !== undefined) parts.push(`未编译 ${stats.missing}`);
+  return parts.length > 0 ? parts.join(" / ") : null;
+}
+
+/** 生效 < 可启用时，告诉用户去哪儿把插件开起来（面板在上、勾选在搜索源里）。 */
+export function pluginEnableHint(stats: PluginStats): string | null {
+  if (stats.available === undefined || stats.effective === undefined) return null;
+  if (stats.effective >= stats.available) return null;
+  return `生效 ${stats.effective} < 可启用 ${stats.available}：可在上方「搜索源 → 内置参数 → 启用的插件」里勾选，改完需重启服务端。`;
+}
+
+/** 配置了但没编译进来：勾选列表里开不起来，必须 warn 出来。 */
+export function missingPluginsNotice(
+  embedded?: PansouHealthEmbedded,
+): string | null {
+  const missing = (embedded?.missing ?? []).filter(Boolean);
+  if (missing.length === 0) return null;
+  return `配置里有 ${missing.length} 个插件没编进当前二进制：${missing.join(", ")}。这些名字不会出现在生效列表里，重新编译内置 pansou 或从白名单里去掉。`;
+}
+
 /** 插件数：优先数注册名单，其次用服务端给的计数，都没有就写"未知"。 */
 export function pluginCountText(embedded?: PansouHealthEmbedded): string {
   const names = pluginNames(embedded);

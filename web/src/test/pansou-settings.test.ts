@@ -3,15 +3,22 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { AppConfig, PansouEmbeddedConfig } from "../lib/types";
 import { SettingsProvider } from "../features/settings/SettingsContext";
+import { PansouPluginsField } from "../features/settings/PansouPluginsField";
 import { SourceSection } from "../features/settings/SourceSection";
 import {
   channelsToText,
   EMBEDDED_RESTART_HINT,
+  LAST_PLUGIN_HINT,
   PANSOU_MODE_OPTIONS,
   parseNumberInput,
+  pluginCatalog,
+  pluginPayload,
   readPansou,
+  readPluginPick,
   resolvePansouMode,
   textToChannels,
+  togglePlugin,
+  writePlugins,
   writePansou,
 } from "../features/settings/pansouConfig";
 
@@ -237,5 +244,231 @@ describe("搜索源区块渲染", () => {
     // 远程档不该渲染内置参数输入框（模式说明里提到"内置参数不参与"是正常的）。
     expect(html).not.toContain("缓存上限 (MB)");
     expect(html).not.toContain("留空＝用服务端默认档");
+  });
+});
+
+/* ───────────────────── 启用的插件（白名单）勾选 ───────────────────── */
+
+/** 假装二进制里编译了 5 个插件。 */
+const CATALOG = ["quark4k", "quarksoo", "weibo", "didiuan", "hunhepan"];
+
+function renderPlugins(
+  props: ComponentProps<typeof PansouPluginsField>,
+): string {
+  return renderToStaticMarkup(createElement(PansouPluginsField, props));
+}
+
+function countMatches(html: string, pattern: RegExp): number {
+  return (html.match(pattern) ?? []).length;
+}
+
+describe("启用的插件：勾选语义", () => {
+  it("白名单为空（缺键或 []）＝全部启用，所以默认全选且跟随默认", () => {
+    for (const configured of [undefined, [] as string[]]) {
+      const pick = readPluginPick(CATALOG, configured);
+      expect(pick.selected).toEqual(CATALOG);
+      expect(pick.followingDefault).toBe(true);
+      expect(pick.unchecked).toBe(0);
+      expect(pick.preserved).toEqual([]);
+    }
+
+    const html = renderPlugins({
+      catalog: { names: CATALOG, source: "available", complete: true },
+      configured: undefined,
+      onCommit: () => {},
+    });
+    // 5 个复选框全部勾上。
+    expect(countMatches(html, /data-plugin="/g)).toBe(CATALOG.length);
+    expect(countMatches(html, /data-state="on"/g)).toBe(CATALOG.length);
+    expect(html).toContain("已选 5 / 5");
+    expect(html).toContain("跟随默认");
+    expect(html).toContain("启用的插件");
+  });
+
+  it("取消一个：payload 是剩下的勾选集合，写进 embedded.plugins", () => {
+    const toggle = togglePlugin(CATALOG, undefined, "weibo");
+    expect(toggle).toEqual({
+      kind: "update",
+      plugins: ["quark4k", "quarksoo", "didiuan", "hunhepan"],
+    });
+
+    // 落到配置上：mode 不变，数字等其它参数也不丢。
+    const base = configWith({
+      pansou: {
+        mode: "embedded",
+        embedded: { cache_max_size_mb: 64, channels: ["tg"] },
+      },
+    });
+    const committed =
+      toggle.kind === "update" ? writePlugins(base, toggle.plugins) : base;
+    expect(readPansou(committed).embedded.plugins).toEqual([
+      "quark4k",
+      "quarksoo",
+      "didiuan",
+      "hunhepan",
+    ]);
+    expect(readPansou(committed).embedded.cache_max_size_mb).toBe(64);
+    expect(readPansou(committed).embedded.channels).toEqual(["tg"]);
+    expect(readPansou(committed).mode).toBe("embedded");
+
+    // 已有白名单时只勾白名单里的：取消 weibo 后剩 quark4k。
+    expect(togglePlugin(CATALOG, ["quark4k", "weibo"], "weibo")).toEqual({
+      kind: "update",
+      plugins: ["quark4k"],
+    });
+  });
+
+  it("全部重新勾上＝删键（跟随默认），不是写全量数组", () => {
+    const almost = CATALOG.filter((name) => name !== "quark4k");
+    const toggle = togglePlugin(CATALOG, almost, "quark4k");
+    expect(toggle).toEqual({ kind: "update", plugins: undefined });
+
+    const base = configWith({
+      pansou: { mode: "embedded", embedded: { plugins: [...almost] } },
+    });
+    const committed = writePlugins(base, undefined);
+    expect("embedded" in committed.source.pansou).toBe(false);
+    // 别的 embedded 参数在时，只删 plugins 这一个键。
+    const withCache = writePlugins(
+      configWith({
+        pansou: {
+          mode: "embedded",
+          embedded: { cache_max_size_mb: 64, plugins: [...almost] },
+        },
+      }),
+      undefined,
+    );
+    expect(readPansou(withCache).embedded).toEqual({ cache_max_size_mb: 64 });
+    // 显式写 [] 与删键等价（服务端按"全部启用"处理）。
+    expect(readPansou(writePlugins(base, [])).embedded.plugins).toBeUndefined();
+  });
+
+  it("最后一个不许取消：拒绝改动并给出原因，界面把那个勾选框锁住", () => {
+    expect(togglePlugin(CATALOG, ["quark4k"], "quark4k")).toEqual({
+      kind: "hold",
+      reason: "last",
+    });
+    // 只剩一个候选时同理：取消它就是"一个都不启用"。
+    expect(togglePlugin(["quark4k"], undefined, "quark4k")).toEqual({
+      kind: "hold",
+      reason: "last",
+    });
+    // 清单里没有的名字不写进配置。
+    expect(togglePlugin(CATALOG, undefined, "not-compiled")).toEqual({
+      kind: "hold",
+      reason: "unknown",
+    });
+
+    const html = renderPlugins({
+      catalog: { names: ["quark4k"], source: "available", complete: true },
+      configured: ["quark4k"],
+      onCommit: () => {},
+    });
+    expect(html).toMatch(/<input[^>]*data-plugin="quark4k"[^>]*disabled/);
+    expect(html).toContain(LAST_PLUGIN_HINT);
+    expect(html).toContain("至少启用一个插件");
+  });
+
+  it("选一部分时保留配置里未编译的名字，别把用户配过的东西洗掉", () => {
+    const pick = readPluginPick(CATALOG, ["quark4k", "weibo", "legacy"]);
+    expect(pick.selected).toEqual(["quark4k", "weibo"]);
+    expect(pick.preserved).toEqual(["legacy"]);
+    expect(pluginPayload(CATALOG, pick.selected, pick.preserved)).toEqual([
+      "quark4k",
+      "weibo",
+      "legacy",
+    ]);
+    // 全勾就回到"跟随默认"：删键。
+    expect(pluginPayload(CATALOG, CATALOG, [])).toBeUndefined();
+  });
+});
+
+describe("启用的插件：清单来源与降级", () => {
+  it("优先用 available_plugins（完整清单），其次白名单、生效列表、本地配置", () => {
+    const available = pluginCatalog({
+      available_plugins: [...CATALOG, "pan123"],
+      whitelist: ["quark4k"],
+      plugins: ["quark4k"],
+    });
+    expect(available.source).toBe("available");
+    expect(available.complete).toBe(true);
+    expect(available.names).toEqual([...CATALOG, "pan123"]);
+
+    expect(pluginCatalog({ whitelist: ["a", "b"] })).toEqual({
+      names: ["a", "b"],
+      source: "whitelist",
+      complete: false,
+    });
+    expect(pluginCatalog({ plugins: ["a"] }).source).toBe("plugins");
+    // health 整个读不到：退到本地已保存的白名单，能显示就显示。
+    expect(pluginCatalog(null, ["a", "b"])).toEqual({
+      names: ["a", "b"],
+      source: "config",
+      complete: false,
+    });
+    // 什么都没有：不炸，交给界面写"读不到清单"。
+    expect(pluginCatalog(null, undefined)).toEqual({
+      names: [],
+      source: "none",
+      complete: false,
+    });
+  });
+
+  it("health 不可用：勾选区降级成一句提示，不报错也不渲染复选框", () => {
+    const html = renderPlugins({
+      catalog: pluginCatalog(null, undefined),
+      configured: undefined,
+      onCommit: () => {},
+    });
+    expect(html).toContain("启用的插件");
+    expect(html).toContain("读不到插件清单");
+    expect(html).not.toContain('type="checkbox"');
+
+    // 只有本地白名单时：能渲染勾选项，并说明清单可能不全。
+    const partial = renderPlugins({
+      catalog: pluginCatalog(null, ["quark4k", "quarksoo"]),
+      configured: ["quark4k", "quarksoo"],
+      onCommit: () => {},
+    });
+    expect(countMatches(partial, /data-state="on"/g)).toBe(2);
+    expect(partial).toContain("可能不完整");
+    expect(partial).toContain("已选 2 / 2");
+  });
+
+  it("missing 非空：warn 提示配置了但没编译进来", () => {
+    const html = renderPlugins({
+      catalog: { names: CATALOG, source: "available", complete: true },
+      configured: [...CATALOG, "didiuan"],
+      missing: ["didiuan"],
+      onCommit: () => {},
+    });
+    expect(html).toContain("有插件没编进当前二进制");
+    expect(html).toContain("didiuan");
+    expect(html).toContain("没编进当前二进制");
+    // 用 warn 色，而不是普通灰字。
+    expect(html).toMatch(/class="[^"]*bg-warn-soft/);
+
+    // 没有 missing 时不出现这条告警。
+    const clean = renderPlugins({
+      catalog: { names: CATALOG, source: "available", complete: true },
+      configured: undefined,
+      missing: [],
+      onCommit: () => {},
+    });
+    expect(clean).not.toContain("有插件没编进当前二进制");
+  });
+
+  it("搜索源里真的挂了这块，并复用「改完需重启」提示", () => {
+    const html = renderSource(
+      configWith({
+        pansou: { embedded: { plugins: ["quark4k", "quarksoo"] } },
+      }),
+    );
+    expect(html).toContain("启用的插件");
+    expect(html).toContain("已选 2 / 2");
+    // 服务端状态读不到时清单来自本地白名单。
+    expect(html).toContain("清单用的是已保存的白名单");
+    // 已有的重启提示还在（参数块里那条）。
+    expect(html).toContain("只在第一次初始化时生效");
   });
 });

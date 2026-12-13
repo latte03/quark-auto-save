@@ -244,15 +244,39 @@ func TestPansouConfigDefaultsMergeIntoLegacyConfig(t *testing.T) {
 		"background_tasks":               32,
 		"batch_timeout_seconds":          20,
 		"plugin_timeout_seconds":         10,
-		"async_response_timeout_seconds": 4,
+		"async_response_timeout_seconds": 8,
 	}
 	for key, value := range want {
 		if got := embedded[key]; got != value {
 			t.Fatalf("embedded.%s = %v, want %v (embedded=%v)", key, got, value, embedded)
 		}
 	}
+	// plugins 默认空数组 = 全部可启用（内置 21 个）：不许替用户预勾一堆名字，
+	// 否则以后加插件时老配置会被"冻"在旧名单上。
+	if plugins, ok := embedded["plugins"].([]any); !ok || len(plugins) != 0 {
+		t.Fatalf("embedded.plugins = %v, want []", embedded["plugins"])
+	}
 	if channels, ok := embedded["channels"].([]any); !ok || len(channels) != 0 {
 		t.Fatalf("embedded.channels = %v, want []", embedded["channels"])
+	}
+}
+
+// defaultSources() 的 embedded 默认档：plugins 空数组（= 全部可启用）与 8 秒异步窗口。
+// 这两个值同时被 buildPansouOptions 兜底、被 pansoubridge 内置默认兜底，三处必须一致。
+func TestDefaultPanSouEmbeddedDefaults(t *testing.T) {
+	pansou, ok := defaultSources()["pansou"].(map[string]any)
+	if !ok {
+		t.Fatal("defaultSources() 缺少 source.pansou")
+	}
+	embedded, ok := pansou["embedded"].(map[string]any)
+	if !ok {
+		t.Fatal("defaultSources() 缺少 source.pansou.embedded")
+	}
+	if plugins, ok := embedded["plugins"].([]any); !ok || len(plugins) != 0 {
+		t.Fatalf("embedded.plugins = %v, want []（空 = 全部可启用）", embedded["plugins"])
+	}
+	if got := embedded["async_response_timeout_seconds"]; got != 8 {
+		t.Fatalf("embedded.async_response_timeout_seconds = %v, want 8", got)
 	}
 }
 
@@ -272,7 +296,7 @@ func TestPansouEmbeddedDefaultsWhenConfigOmitsThem(t *testing.T) {
 	if got.AsyncMaxBackgroundWorkers != 8 || got.AsyncMaxBackgroundTasks != 32 {
 		t.Fatalf("background pool = %d/%d", got.AsyncMaxBackgroundWorkers, got.AsyncMaxBackgroundTasks)
 	}
-	if got.AsyncResponseTimeout != 4*time.Second || got.PluginBatchTimeout != 20*time.Second || got.PluginTimeout != 10*time.Second {
+	if got.AsyncResponseTimeout != 8*time.Second || got.PluginBatchTimeout != 20*time.Second || got.PluginTimeout != 10*time.Second {
 		t.Fatalf("timeouts = %v/%v/%v", got.AsyncResponseTimeout, got.PluginBatchTimeout, got.PluginTimeout)
 	}
 	if len(got.Channels) != 0 || got.ProxyURL != "" {
@@ -1056,6 +1080,57 @@ func TestHealthEmbeddedReportsBridgeInfoAndWarnsOnEnvProxy(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("warnings = %v, want 环境变量告警", warnings)
+	}
+}
+
+// 部分白名单：available_plugins 仍是编译全集（21），plugins 是本次生效的交集，
+// whitelist 原样回显，missing 列出白名单里没编进二进制的名字。UI 画"能开哪些源"
+// 只能读 available_plugins——读 plugins 会把"关掉了"误画成"这台机器没有"。
+func TestHealthEmbeddedExposesAvailablePluginsAndWhitelist(t *testing.T) {
+	available := append([]string(nil), pansoubridge.DefaultPlugins...)
+	installFakePansou(t, &fakePansou{healthInfo: pansoubridge.HealthInfo{
+		Initialized:            true,
+		AvailablePlugins:       available,
+		ImportedCount:          len(available),
+		Whitelist:              []string{"quark4k", "weibo", "didiuan"},
+		Plugins:                []string{"quark4k", "weibo"},
+		Missing:                []string{"didiuan"},
+		CacheMaxSizeMB:         64,
+		OutboundMaxConcurrency: 8,
+	}})
+	_, ts := newTestServerWithConfig(t, pansouRuntimeConfig(`{"enable": true, "mode": "embedded"}`))
+	client := loginClient(t, ts.URL)
+
+	status, payload := getAPI(t, client, ts.URL, nil, "/api/pansou/health")
+	if status != http.StatusOK {
+		t.Fatalf("health = %d", status)
+	}
+	embedded, ok := dataOf(t, payload)["embedded"].(map[string]any)
+	if !ok {
+		t.Fatalf("embedded = %v", dataOf(t, payload)["embedded"])
+	}
+	if got := embedded["available_plugins"]; got == nil {
+		t.Fatalf("embedded.available_plugins 缺失: %v", embedded)
+	}
+	availableJSON, _ := embedded["available_plugins"].([]any)
+	if len(availableJSON) != len(pansoubridge.DefaultPlugins) || len(availableJSON) != 21 {
+		t.Fatalf("available_plugins = %v（%d 个），want %d 个",
+			embedded["available_plugins"], len(availableJSON), len(pansoubridge.DefaultPlugins))
+	}
+	if got := embedded["imported_count"]; got != float64(len(pansoubridge.DefaultPlugins)) {
+		t.Fatalf("imported_count = %v", got)
+	}
+	if got := embedded["plugins"].([]any); len(got) != 2 || got[0] != "quark4k" || got[1] != "weibo" {
+		t.Fatalf("plugins = %v, want 本次生效的交集 [quark4k weibo]", got)
+	}
+	// whitelist 必须原样回显（含拼错的名字），不排序也不裁剪。
+	whitelist, _ := embedded["whitelist"].([]any)
+	if len(whitelist) != 3 || whitelist[0] != "quark4k" || whitelist[1] != "weibo" || whitelist[2] != "didiuan" {
+		t.Fatalf("whitelist = %v, want [quark4k weibo didiuan]", embedded["whitelist"])
+	}
+	missing, _ := embedded["missing"].([]any)
+	if len(missing) != 1 || missing[0] != "didiuan" {
+		t.Fatalf("missing = %v, want [didiuan]", embedded["missing"])
 	}
 }
 

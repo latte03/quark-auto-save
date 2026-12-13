@@ -11,9 +11,13 @@ import {
   healthWarnings,
   isEmbeddedReady,
   isEmptyHealth,
+  missingPluginsNotice,
   modeLabel,
   outboundText,
+  pluginCountsText,
+  pluginEnableHint,
   pluginCountText,
+  pluginStats,
   proxySourceNotice,
   proxySourceText,
   remoteNotice,
@@ -277,5 +281,98 @@ describe("内置 PanSou 状态面板", () => {
     expect(html).toContain("内置初始化失败（mode=embedded 不降级）");
     expect(html).toContain("不会回退远程实例");
     expect(html).toMatch(/class="[^"]*bg-danger-soft/);
+  });
+});
+
+/* ─────────────────── 可启用 / 生效 / 未编译 计数 ─────────────────── */
+
+/** 假装二进制里编译了 21 个插件（task-22 的 available_plugins）。 */
+const AVAILABLE = Array.from({ length: 21 }, (_, index) => `plugin${index + 1}`);
+
+describe("插件计数", () => {
+  it("三档计数：可启用 / 生效 / 未编译，字段缺失就不编数字", () => {
+    expect(
+      pluginStats({
+        available_plugins: AVAILABLE,
+        plugins: ["plugin1", "plugin2"],
+        missing: ["didiuan"],
+      }),
+    ).toEqual({ available: 21, effective: 2, missing: 1 });
+
+    // 老后端没有 available_plugins：白名单长度当"能启用"的下界。
+    expect(pluginStats({ whitelist: ["a", "b", "c"], plugins: ["a", "b"] })).toEqual({
+      available: 3,
+      effective: 2,
+      missing: undefined,
+    });
+    // 白名单为空＝全部启用，不能拿 0 当"可启用 0 个"。
+    expect(pluginStats({ whitelist: [], plugins: ["a"] }).available).toBeUndefined();
+    expect(pluginStats({ available_plugins: [], whitelist: [] }).available).toBeUndefined();
+    // 只有计数也能用。
+    expect(pluginStats({ plugin_count: 9 }).effective).toBe(9);
+    expect(pluginStats(undefined)).toEqual({});
+    expect(pluginCountsText({})).toBeNull();
+    expect(
+      pluginCountsText({ available: 21, effective: 2, missing: 1 }),
+    ).toBe("可启用 21 / 生效 2 / 未编译 1");
+  });
+
+  it("生效数 < 可启用数时提示可在上方勾选，相等/未知时不提示", () => {
+    const hint = pluginEnableHint({ available: 21, effective: 2 });
+    expect(hint).toContain("生效 2 < 可启用 21");
+    expect(hint).toContain("可在上方");
+    expect(hint).toContain("启用的插件");
+    expect(hint).toContain("重启服务端");
+
+    expect(pluginEnableHint({ available: 21, effective: 21 })).toBeNull();
+    expect(pluginEnableHint({ available: 21 })).toBeNull();
+    expect(pluginEnableHint({})).toBeNull();
+  });
+
+  it("missing 非空时讲清「配置了但没编译进来」，空列表不给告警", () => {
+    const notice = missingPluginsNotice({ missing: ["didiuan", "hunhepan"] });
+    expect(notice).toContain("2 个插件没编进当前二进制");
+    expect(notice).toContain("didiuan");
+    expect(notice).toContain("hunhepan");
+    expect(missingPluginsNotice({ missing: [] })).toBeNull();
+    expect(missingPluginsNotice(undefined)).toBeNull();
+  });
+
+  it("面板上显示「可启用 21 / 生效 2 / 未编译 1」与勾选提示", () => {
+    const html = render({
+      mode: "embedded",
+      effective_mode: "embedded",
+      embedded: {
+        initialized: true,
+        available_plugins: AVAILABLE,
+        plugins: ["plugin1", "plugin2"],
+        whitelist: ["plugin1", "plugin2", "didiuan"],
+        missing: ["didiuan"],
+        proxy_source: "direct",
+      },
+    });
+    expect(html).toContain("可启用 21 / 生效 2 / 未编译 1");
+    expect(html).toContain("可在上方");
+    expect(html).toContain("启用的插件");
+    // 原有的白名单 / 未注册两行照旧。
+    expect(html).toContain("插件白名单");
+    expect(html).toContain("未注册");
+  });
+
+  it("生效数已经等于可启用数：只显示计数，不再催去勾选", () => {
+    const html = render({
+      mode: "embedded",
+      effective_mode: "embedded",
+      embedded: {
+        initialized: true,
+        available_plugins: ["plugin1", "plugin2"],
+        plugins: ["plugin1", "plugin2"],
+        whitelist: [],
+        missing: [],
+        proxy_source: "direct",
+      },
+    });
+    expect(html).toContain("可启用 2 / 生效 2 / 未编译 0");
+    expect(html).not.toContain("可在上方");
   });
 });

@@ -56,7 +56,10 @@ const (
 	defaultPansouBackgroundTasks   = 32
 	defaultPansouBatchTimeout      = 20 * time.Second
 	defaultPansouPluginTimeout     = 10 * time.Second
-	defaultPansouAsyncTimeout      = 4 * time.Second
+	// defaultPansouAsyncTimeout 与 pansoubridge 的 defaultAsyncResponseTimeout、
+	// defaultSources() 里的 embedded 默认值是同一个数：21 个插件共用 8 路出口，
+	// 上游独立部署默认的 4 秒窗口收不齐，先拿回已回来的、其余后台补缓存。
+	defaultPansouAsyncTimeout = 8 * time.Second
 	// pansouHealthProbeTimeout 是 remote 健康探测的墙钟上限（docs/qas-next.md §3.7：3s）。
 	pansouHealthProbeTimeout = 3 * time.Second
 	// maxLinkCheckItems 与 pansou 的 /api/check/links 上限一致（api/limits.go:256）。
@@ -749,6 +752,11 @@ func (s *Server) handlePansouHealth(w http.ResponseWriter, r *http.Request) {
 
 // embeddedHealthView 把 bridge 的 HealthInfo 翻成 snake_case JSON（bridge 的类型
 // 没有 json tag，直接塞进响应会露出 Go 字段名），并收集需要告警的项。
+//
+// 三个插件字段的语义别混：available_plugins 是编译进本二进制的全集（排序，UI 画
+// "能开哪些源"要用它）；plugins 是本次生效的交集（白名单 ∩ 全集）；whitelist 是
+// 配置原样（空 = 全部可启用）。拿 plugins 画可选项会把"用户关掉了"误画成
+// "这台机器没有"。
 func embeddedHealthView(info pansoubridge.HealthInfo) (map[string]any, []string) {
 	view := map[string]any{
 		"initialized":                    info.Initialized,
@@ -758,6 +766,7 @@ func embeddedHealthView(info pansoubridge.HealthInfo) (map[string]any, []string)
 		"whitelist":                      stringSlice(info.Whitelist),
 		"plugins":                        stringSlice(info.Plugins),
 		"missing":                        stringSlice(info.Missing),
+		"available_plugins":              stringSlice(info.AvailablePlugins),
 		"imported_count":                 info.ImportedCount,
 		"channels":                       stringSlice(info.Channels),
 		"outbound_max_concurrency":       info.OutboundMaxConcurrency,

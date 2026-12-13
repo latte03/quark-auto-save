@@ -44,17 +44,17 @@ func pansouUsage() {
 	fmt.Print(`内置 pansou（third_party/pansou + pansoubridge）诊断命令
 
 子命令:
-  health   初始化一次并打印插件数/白名单/缓存目录/出口并发/认证状态
+  health   初始化一次并打印可启用/本次生效的插件、白名单、缓存目录、出口并发、认证状态
   search   跑一次搜索（走进程内 bridge，不经过 HTTP）
 
 公共参数:
   -appdata DIR   数据目录（默认 QAS_APPDATA / TRIM_PKGVAR / 用户缓存目录/qas-pansou）；
                  缓存落在 <appdata>/pansou-cache
-  -plugins LIST  插件白名单，逗号分隔（默认内置 8 个夸克相关插件）
+  -plugins LIST  插件白名单，逗号分隔（默认内置 21 个；空 = 全部可启用）
   -conc N        出口并发总闸（默认 8）
   -cache-mb N    两级磁盘缓存上限，单位 MB（默认 64）
   -proxy URL     出口代理（默认直连，不继承环境里的 HTTP(S)_PROXY）
-  -async D       插件异步窗口（默认 4s；超过就返回"处理中"并后台补缓存）
+  -async D       插件异步窗口（默认 8s；超过就返回"处理中"并后台补缓存）
   -batch D       插件批任务软截止（默认由 pansou 自行推导）
   -plugin-timeout D  单插件处理超时（pansou 默认 10s；冷启动想拿全结果就抬到 15~20s）
 
@@ -86,11 +86,11 @@ type pansouOptions struct {
 
 func (o *pansouOptions) bind(fs *flag.FlagSet) {
 	fs.StringVar(&o.appdata, "appdata", "", "数据目录（缓存落在 <appdata>/pansou-cache）")
-	fs.StringVar(&o.plugins, "plugins", "", "插件白名单，逗号分隔（默认内置 8 个）")
+	fs.StringVar(&o.plugins, "plugins", "", "插件白名单，逗号分隔（默认内置 21 个；空 = 全部可启用）")
 	fs.IntVar(&o.conc, "conc", 0, "出口并发总闸（默认 8）")
 	fs.IntVar(&o.cacheMB, "cache-mb", 0, "缓存上限 MB（默认 64）")
 	fs.StringVar(&o.proxy, "proxy", "", "出口代理 URL（默认直连）")
-	fs.DurationVar(&o.async, "async", 0, "插件异步窗口（默认 4s）")
+	fs.DurationVar(&o.async, "async", 0, "插件异步窗口（默认 8s）")
 	fs.DurationVar(&o.batchTime, "batch", 0, "插件批任务软截止（默认由 pansou 推导）")
 	fs.DurationVar(&o.pluginTO, "plugin-timeout", 0, "单插件处理超时（默认 pansou 的 10s）")
 }
@@ -149,48 +149,71 @@ func cmdPansouHealth(args []string) {
 	}
 
 	info := pansoubridge.Health()
-	fmt.Println("内置 pansou 健康检查")
-	fmt.Printf("  状态        %s\n", "已初始化")
-	fmt.Printf("  appdata     %s\n", info.Appdata)
-	fmt.Printf("  缓存目录    %s（上限 %d MB）\n", info.CachePath, info.CacheMaxSizeMB)
-	fmt.Printf("  插件        %d 个生效 / 白名单 %d 个 / 二进制导入 %d 个\n",
-		len(info.Plugins), len(info.Whitelist), info.ImportedCount)
-	fmt.Printf("              %s\n", strings.Join(info.Plugins, "  "))
-	if len(info.Missing) > 0 {
-		fmt.Printf("  缺失        %s（白名单里有，但这次编译没导入）\n", strings.Join(info.Missing, "  "))
+	printPansouHealth(os.Stdout, info)
+}
+
+// printPansouHealth 是 health 的全部排版（与 Init 解耦，便于单测）。
+//
+// "可启用 / 本次生效 / 未编译"三个数必须同时出现：只看"生效"分不清"这台机器上
+// 没有这个源"和"用户把它关了"；只看"可启用"又不知道裁剪是否生效。
+func printPansouHealth(w io.Writer, info pansoubridge.HealthInfo) {
+	available := info.AvailablePlugins
+	fmt.Fprintln(w, "内置 pansou 健康检查")
+	fmt.Fprintf(w, "  状态        %s\n", "已初始化")
+	fmt.Fprintf(w, "  appdata     %s\n", info.Appdata)
+	fmt.Fprintf(w, "  缓存目录    %s（上限 %d MB）\n", info.CachePath, info.CacheMaxSizeMB)
+	fmt.Fprintf(w, "  插件        可启用 %d 个 / 本次生效 %d 个 / 未编译 %d 个\n",
+		len(available), len(info.Plugins), len(info.Missing))
+	if len(available) == 0 {
+		fmt.Fprintf(w, "  可启用      无（二进制里一个插件都没导入，检查 plugins.go 的导入集合）\n")
 	} else {
-		fmt.Printf("  缺失        无\n")
+		fmt.Fprintf(w, "  可启用      %s\n", strings.Join(available, "  "))
+	}
+	if len(info.Whitelist) == 0 {
+		fmt.Fprintf(w, "  白名单      空（= 全部可启用）\n")
+	} else {
+		fmt.Fprintf(w, "  白名单      %s\n", strings.Join(info.Whitelist, "  "))
+	}
+	if len(info.Plugins) == 0 {
+		fmt.Fprintf(w, "  生效        无 ← 异常：白名单与可启用集合没有交集\n")
+	} else {
+		fmt.Fprintf(w, "  生效        %s\n", strings.Join(info.Plugins, "  "))
+	}
+	if len(info.Missing) > 0 {
+		fmt.Fprintf(w, "  缺失        %s（白名单里有，但这次编译没导入）\n", strings.Join(info.Missing, "  "))
+	} else {
+		fmt.Fprintf(w, "  缺失        无\n")
 	}
 	if len(info.Channels) == 0 {
-		fmt.Printf("  TG 频道     无（内置模式只用插件，不打 t.me）\n")
+		fmt.Fprintf(w, "  TG 频道     无（内置模式只用插件，不打 t.me）\n")
 	} else {
-		fmt.Printf("  TG 频道     %s\n", strings.Join(info.Channels, "  "))
+		fmt.Fprintf(w, "  TG 频道     %s\n", strings.Join(info.Channels, "  "))
 	}
-	fmt.Printf("  出口并发    %d（后台工作池 %d / 任务上限 %d）\n",
+	fmt.Fprintf(w, "  出口并发    %d（后台工作池 %d / 任务上限 %d）\n",
 		info.OutboundMaxConcurrency, info.AsyncMaxBackgroundWorkers, info.AsyncMaxBackgroundTasks)
 	if info.AuthEnabled {
-		fmt.Printf("  认证        开启 ← 异常：内置模式必须关闭\n")
+		fmt.Fprintf(w, "  认证        开启 ← 异常：内置模式必须关闭\n")
 	} else {
-		fmt.Printf("  认证        关闭（不挂 pansou 自己的 HTTP/JWT 面）\n")
+		fmt.Fprintf(w, "  认证        关闭（不挂 pansou 自己的 HTTP/JWT 面）\n")
 	}
 	switch info.ProxySource {
 	case pansoubridge.ProxySourceDirect:
-		fmt.Printf("  代理        直连（显式，不看 HTTP_PROXY/HTTPS_PROXY/NO_PROXY/ALL_PROXY）\n")
+		fmt.Fprintf(w, "  代理        直连（显式，不看 HTTP_PROXY/HTTPS_PROXY/NO_PROXY/ALL_PROXY）\n")
 	case pansoubridge.ProxySourceOptions:
-		fmt.Printf("  代理        %s（-proxy 指定）\n", info.ProxyURL)
+		fmt.Fprintf(w, "  代理        %s（-proxy 指定）\n", info.ProxyURL)
 	case pansoubridge.ProxySourceEnv:
-		fmt.Printf("  代理        %s ← 来源环境变量，异常：内置模式应显式直连\n", info.ProxyURL)
+		fmt.Fprintf(w, "  代理        %s ← 来源环境变量，异常：内置模式应显式直连\n", info.ProxyURL)
 	default:
-		fmt.Printf("  代理        %s（来源未知：读 selector 失败）\n", info.ProxyURL)
+		fmt.Fprintf(w, "  代理        %s（来源未知：读 selector 失败）\n", info.ProxyURL)
 	}
 	if info.AsyncResponseTimeout > 0 {
-		fmt.Printf("  异步窗口    %s（超时返回“处理中”并后台补缓存）\n", info.AsyncResponseTimeout)
+		fmt.Fprintf(w, "  异步窗口    %s（超时返回“处理中”并后台补缓存）\n", info.AsyncResponseTimeout)
 	}
 	if info.PluginBatchTimeout > 0 {
-		fmt.Printf("  批次截止    %s\n", info.PluginBatchTimeout)
+		fmt.Fprintf(w, "  批次截止    %s\n", info.PluginBatchTimeout)
 	}
 	if info.PluginTimeout > 0 {
-		fmt.Printf("  单插件超时  %s\n", info.PluginTimeout)
+		fmt.Fprintf(w, "  单插件超时  %s\n", info.PluginTimeout)
 	}
 }
 
