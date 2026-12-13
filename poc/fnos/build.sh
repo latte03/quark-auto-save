@@ -13,6 +13,14 @@ set -euo pipefail
 #   QAS_NAS_FNPACK=fnpack                  远端 fnpack 可执行文件
 #   FNPACK=/path/to/fnpack                 本机 fnpack（默认取 PATH 里的 fnpack）
 #   PYTHON=/path/to/python                 修权限位用的解释器（默认 python3/python）
+#
+# 签名（fnOS 1.3+ 上架/手动安装需要）：
+#   QAS_SIGN_DIR=/path/to/.fnos-signing    签名材料目录（默认 $HOME/.fnos-signing）
+#   QAS_SIGN_KEY / QAS_SIGN_CERT           单独指定私钥/证书路径（优先于 SIGN_DIR）
+#   QAS_SIGN=0                             跳过签名（--nosign，仅本地调试；上架会被拒）
+#
+# 私钥只留在本机：不要提交、不要放进 .fpk、不要上传到 NAS。打包时用
+# --key/--cert 显式指定，不依赖 `fnpack cert import` 的全局状态。
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
@@ -26,6 +34,43 @@ trap 'rm -rf "$work"' EXIT
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) windows_host=1 ;;
   *) windows_host=0 ;;
+esac
+
+# ---------- 签名 ----------
+# 默认必须签名：签名材料缺失就直接失败，避免把"未签名包"当成可安装包发出去。
+# QAS_SIGN=0 是唯一显式跳过签名的入口（仅本地调试，上架会被开发者中心拒收）。
+sign_mode="${QAS_SIGN:-1}"
+sign_dir="${QAS_SIGN_DIR:-$HOME/.fnos-signing}"
+sign_key="${QAS_SIGN_KEY:-$sign_dir/developer.key}"
+sign_cert="${QAS_SIGN_CERT:-$sign_dir/developer.crt}"
+sign_args=()
+
+case "$sign_mode" in
+  0|off|no|false|nosign)
+    sign_args=(--nosign)
+    echo "⚠ 签名：跳过（QAS_SIGN=$sign_mode，--nosign，仅本地调试）" >&2
+    ;;
+  *)
+    if [ ! -f "$sign_key" ]; then
+      echo "✗ 找不到签名私钥：$sign_key" >&2
+      echo "  把签名材料放到 \$HOME/.fnos-signing/，或用 QAS_SIGN_DIR / QAS_SIGN_KEY 指定；" >&2
+      echo "  只想打一个本地调试包时用 QAS_SIGN=0。" >&2
+      exit 1
+    fi
+    if [ ! -f "$sign_cert" ]; then
+      echo "✗ 找不到签名证书：$sign_cert" >&2
+      exit 1
+    fi
+    if [ "$windows_host" = "1" ]; then
+      # fix_modes 会重写外层 tar 头，签名会因此失效；Windows 上打包本就靠这条兜底，
+      # 两者不能同时开。要签名请在 WSL/Linux/CI 里打。
+      echo "✗ Windows(MSYS) 上不支持签名打包：权限位修正会重写 tar 头，签名随之失效。" >&2
+      echo "  请在 WSL 里执行：QAS_SIGN_DIR=/mnt/c/Users/<你>/.fnos-signing bash poc/fnos/build.sh" >&2
+      exit 1
+    fi
+    sign_args=(--key "$sign_key" --cert "$sign_cert")
+    echo "→ 签名：$sign_cert（private key: $sign_key）"
+    ;;
 esac
 
 # 前端产物不在 git 里（web/dist 被忽略），出包前重建，免得包里悄悄是旧界面。
@@ -89,11 +134,13 @@ if [ "${QAS_FPK_NAS:-}" = "1" ]; then
   nas="${QAS_NAS_HOST:-nas}"
   remote_fnpack="${QAS_NAS_FNPACK:-fnpack}"
   echo "→ 上传构建目录到 $nas 组装（权限位真实保留）"
+  # 私钥不上 NAS：这条路径只用于"权限位真实的调试包"，一律 --nosign。
+  echo "⚠ 签名：NAS 组装路径不签名（私钥不外传）；要签名包请在本机/WSL 用 QAS_SIGN_DIR 打包" >&2
   tarball="$work/pkg.tgz"
   tar -czf "$tarball" -C "$stage" .
   remote="$(ssh "$nas" 'mktemp -d /tmp/qas-fpk.XXXXXX')"
   scp -q "$tarball" "$nas:$remote/pkg.tgz"
-  ssh "$nas" "set -e; cd '$remote'; tar -xzf pkg.tgz; rm -f pkg.tgz; chmod +x cmd/* app/qas; $remote_fnpack build --directory ."
+  ssh "$nas" "set -e; cd '$remote'; tar -xzf pkg.tgz; rm -f pkg.tgz; chmod +x cmd/* app/qas; $remote_fnpack build --directory . --nosign"
   scp -q "$nas:$remote/qas.fpk" "$target"
   echo "→ 权限位核对"
   ssh "$nas" "cd '$remote' && tar -tvf qas.fpk | sed -n '1,4p'"
@@ -102,7 +149,7 @@ if [ "${QAS_FPK_NAS:-}" = "1" ]; then
   exit 0
 fi
 
-(cd "$stage" && "$fnpack" build --directory .)
+(cd "$stage" && "$fnpack" build --directory . "${sign_args[@]}")
 cp "$stage/qas.fpk" "$target"
 
 if [ "$windows_host" = "1" ] || [ "${QAS_FPK_FIX:-}" = "1" ]; then

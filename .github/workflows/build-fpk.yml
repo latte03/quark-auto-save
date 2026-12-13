@@ -38,9 +38,10 @@ jobs:
 
       - name: Install fnpack
         env:
-          # 1.2.3 is required: older fnpack output is rejected by current fnOS.
-          FNPACK_URL: https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-amd64
-          FNPACK_SHA256: 54b97fa7b70968c4d05c79840f5daeff508957d0bb2062fdb0376d00d9615c93
+          # 1.3.3: adds package signing (cert / --nosign). Older builds are
+          # rejected by current fnOS and cannot produce signed packages.
+          FNPACK_URL: https://static2.fnnas.com/fnpack/fnpack-1.3.3-linux-amd64
+          FNPACK_SHA256: 1464d6aa9b995ebecb263c5ec60f0f4a7cbf45e0ce887836755fd65abd647d1e
         run: |
           curl -fsSL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/fnpack" "$FNPACK_URL"
           echo "$FNPACK_SHA256  $RUNNER_TEMP/fnpack" | sha256sum -c -
@@ -53,6 +54,10 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           # Frontend was built in the step above; build.sh would rebuild it.
           QAS_SKIP_WEB: "1"
+          # CI 没有签名材料（私钥只留在开发机），显式打未签名包：fnpack 会打印
+          # "Do not distribute"，产物仅供调试。正式/上架包在本机或 WSL 里签：
+          #   QAS_SIGN_DIR=/mnt/c/Users/<你>/.fnos-signing bash poc/fnos/build.sh
+          QAS_SIGN: "0"
         run: |
           ./poc/fnos/build.sh
           version="$(sed -n 's/^version=//p' poc/fnos/manifest)"
