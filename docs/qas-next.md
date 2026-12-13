@@ -63,6 +63,8 @@
 | 内置 pansou 初始化 | `qas pansou health`：0.03s、**RSS 15.0 MB**、8 插件、缓存落 appdata、代理直连 |
 | 冷搜索 | `pansou search -kw 黑镜 -batch 15s`：**4.0s**、RSS 24.4 MB（增量 < 150 MB 要求）；**首次可能 0 条**——pansou 的异步窗口一到就返回，后台继续抓并写缓存，第二次 3.8s 命中缓存出结果。嫌首搜空可把 `embedded.async_response_timeout_seconds` 调到 8–10 |
 | 真 ffprobe | `qas probe -dir /vol2/…/沧元图`：**37 个文件 / 2.4s**，码率 14 783–21 606 kbps（中位 16 817）、3840×1776 HEVC、无 HDR；`below=15000` 能精确挑出低码率那一集 |
+| 控制台联调（临时数据目录起 `qas serve`） | 登录 200；`/api/downloads` 与 `?detail=1` 200；`/api/tasks`、`/api/status`、`/api/pansou/health` 200；`/api/media/index` 无索引 404；`/api/local/batch` 缺 confirm 400、`/api/files/batch` 非法 op 400、`/api/share/tree` 缺 url 400、`/api/links/check` 空 items 400 — 新端点全部按预期接线 |
+| 内置 pansou 启动路径 | config 里 `source.pansou.enable=true` + `mode=auto` → 启动日志 `内置 pansou：已就绪（插件 8，缓存 64 MB，出口 8）`；`/api/pansou/health` 返回 `effective_mode=embedded` 与完整 embedded 明细；`/api/links/check` 对真实夸克链接返回 200 |
 | 未覆盖 | 应用中心里的**安装/升级**未执行（需你在 NAS 上操作）；`/api/search` 与 `verify` 只在本地 fake + 一次性真实网络验证过，未在装好的控制台里点一遍 |
 
 ---
