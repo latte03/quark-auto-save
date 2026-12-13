@@ -21,4 +21,7 @@ func (s *Server) registerExtraRoutes(mux *http.ServeMux) {
 	// P3-M3: link checking + built-in pansou health (see handlers_links.go).
 	mux.HandleFunc("POST /api/links/check", s.auth(s.handleLinksCheck))
 	mux.HandleFunc("GET /api/pansou/health", s.auth(s.handlePansouHealth))
+	// P2-2: read-only media index written by `qas probe -dir` (see handlers_media.go).
+	// 只读：这里不触发 probe、不写索引。
+	mux.HandleFunc("GET /api/media/index", s.auth(s.handleMediaIndex))
 }
