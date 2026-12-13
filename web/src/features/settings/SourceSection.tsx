@@ -19,6 +19,7 @@ import {
   channelsToText,
   EMBEDDED_CHANNELS_HINT,
   EMBEDDED_FIELDS,
+  EMBEDDED_RESTART_HINT,
   PANSOU_MODE_OPTIONS,
   parseNumberInput,
   readPansou,
@@ -357,7 +358,7 @@ export function SourceSection() {
                 </p>
               )}
               <p className="mt-1 text-[12px] leading-4 text-subtle">
-                按顺序尝试，服务器地址视为第一个实例；这份名单由服务端配置维护。
+                只用这些远程实例，不会启用内置 pansou；按顺序尝试，服务器地址视为第一个实例。
               </p>
             </div>
           ) : (
@@ -366,6 +367,9 @@ export function SourceSection() {
                 <span className="text-[12px] font-medium text-ink">内置参数</span>
                 <span className="text-[12px] text-subtle">留空＝用服务端默认档</span>
               </div>
+              <p className="text-[12px] leading-4 text-warn">
+                {EMBEDDED_RESTART_HINT}
+              </p>
               <div className="grid gap-2 sm:grid-cols-2">
                 {EMBEDDED_FIELDS.map((field) => (
                   <PansouNumberField

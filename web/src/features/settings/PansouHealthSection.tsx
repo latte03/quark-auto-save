@@ -13,6 +13,7 @@ import {
   authLabel,
   batchTimeoutText,
   cacheMaxText,
+  failedNotice,
   healthWarnings,
   isEmptyHealth,
   isEmbeddedReady,
@@ -98,7 +99,9 @@ export function PansouHealthPanel({
         ? readyLabels.false
         : readyLabels.unknown;
   const proxyNotice = proxySourceNotice(embedded?.proxy_source);
-  const remote = remoteNotice(health.remote);
+  // 显式内置失败时，即使服务端顺手带了 remote 段，也绝不提示"远程可用"。
+  const failed = failedNotice(health);
+  const remote = failed ? null : remoteNotice(health.remote);
   const names = pluginNames(embedded);
   const whitelist = embedded?.whitelist ?? [];
   const missing = embedded?.missing ?? [];
@@ -116,11 +119,15 @@ export function PansouHealthPanel({
       <div className="flex flex-wrap items-center gap-2">
         <Badge variant="info">模式 {modeLabel(health.mode)}</Badge>
         {health.effective_mode && health.effective_mode !== health.mode ? (
-          <Badge variant="neutral">实际 {modeLabel(health.effective_mode)}</Badge>
+          <Badge variant={failed ? "danger" : "neutral"}>
+            实际 {modeLabel(health.effective_mode)}
+          </Badge>
         ) : null}
         {embedded ? (
           <>
-            <Badge variant={readyLabel.variant}>内置实例{readyLabel.text}</Badge>
+            <Badge variant={failed ? "danger" : readyLabel.variant}>
+              内置实例{failed ? "失败" : readyLabel.text}
+            </Badge>
             <span className="font-mono text-[12px] text-subtle">
               插件 {pluginCountText(embedded)}
             </span>
@@ -150,7 +157,13 @@ export function PansouHealthPanel({
         />
       ) : null}
 
-      {health.embedded_error ? (
+      {failed ? (
+        <AlertStrip
+          tone="danger"
+          title={failed.title}
+          description={failed.description}
+        />
+      ) : health.embedded_error ? (
         <AlertStrip
           tone="danger"
           title="内置 pansou 初始化失败"
@@ -213,7 +226,7 @@ export function PansouHealthPanel({
         ) : null}
         {proxy ? <Row label="出口代理" value={proxy} /> : null}
         {auth ? <Row label="自带认证" value={auth} /> : null}
-        {health.remote?.server ?? health.remote?.servers?.[0] ? (
+        {!failed && (health.remote?.server ?? health.remote?.servers?.[0]) ? (
           <Row
             label="远程实例"
             value={[health.remote?.server, ...(health.remote?.servers ?? [])]
@@ -222,7 +235,7 @@ export function PansouHealthPanel({
               .join(", ")}
           />
         ) : null}
-        {typeof health.remote?.status === "number" ? (
+        {!failed && typeof health.remote?.status === "number" ? (
           <Row
             label="上游状态"
             value={`HTTP ${health.remote.status}${
@@ -232,7 +245,7 @@ export function PansouHealthPanel({
             }`}
           />
         ) : null}
-        {!embedded && !health.remote && !health.message ? (
+        {!failed && !embedded && !health.remote && !health.message ? (
           <p className="text-[12px] text-subtle">
             服务端只返回了模式，没有更多状态可展示。
           </p>

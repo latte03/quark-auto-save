@@ -6,6 +6,8 @@ import { SettingsProvider } from "../features/settings/SettingsContext";
 import { SourceSection } from "../features/settings/SourceSection";
 import {
   channelsToText,
+  EMBEDDED_RESTART_HINT,
+  PANSOU_MODE_OPTIONS,
   parseNumberInput,
   readPansou,
   resolvePansouMode,
@@ -73,6 +75,19 @@ function renderSource(config: AppConfig): string {
 }
 
 describe("pansou mode 回显", () => {
+  it("三档说明与后端语义一致：自动优先内置、内置不降级、远程只用远程", () => {
+    const [auto, embedded, remote] = PANSOU_MODE_OPTIONS;
+    expect(auto.hint).toContain("优先用内置");
+    expect(auto.hint).toContain("回退到远程");
+    expect(embedded.hint).toContain("只在 QAS 进程内搜");
+    expect(embedded.hint).toContain("不会偷偷切到远程");
+    expect(remote.hint).toContain("只用远程");
+    expect(remote.hint).toContain("内置参数不参与");
+    // 内置参数是 Init 时读一次的。
+    expect(EMBEDDED_RESTART_HINT).toContain("第一次初始化时生效");
+    expect(EMBEDDED_RESTART_HINT).toContain("重启服务端");
+  });
+
   it("老配置没有 mode 键时显示「自动」，不认识的值也归到自动", () => {
     expect(readPansou(configWith()).mode).toBe("auto");
     expect(readPansou(configWith({ pansou: { mode: "" } })).mode).toBe("auto");
@@ -183,10 +198,12 @@ describe("embedded 参数", () => {
 describe("搜索源区块渲染", () => {
   it("缺 mode 的老配置：模式显示自动、内置参数可见且留空", () => {
     const html = renderSource(configWith());
-    expect(html).toContain("自动（跟随服务端）");
+    expect(html).toContain("自动（优先内置）");
     expect(html).toContain("内置参数");
     expect(html).toContain("缓存上限 (MB)");
     expect(html).toContain('placeholder="默认"');
+    // 参数只在第一次初始化时生效，界面上必须写出来。
+    expect(html).toContain("只在第一次初始化时生效");
   });
 
   it("内置模式回显已保存的参数值", () => {
@@ -198,7 +215,8 @@ describe("搜索源区块渲染", () => {
         },
       }),
     );
-    expect(html).toContain("内置（需服务端支持）");
+    expect(html).toContain("内置（只用内置）");
+    expect(html).toContain("不会偷偷切到远程");
     expect(html).toMatch(/<input[^>]*value="256"/);
     expect(html).toMatch(/<input[^>]*value="12"/);
   });
@@ -212,9 +230,12 @@ describe("搜索源区块渲染", () => {
         },
       }),
     );
-    expect(html).toContain("远程（HTTP 适配器）");
+    expect(html).toContain("远程（只用远程）");
     expect(html).toContain("远程实例");
     expect(html).toContain("http://10.0.0.3:8888");
-    expect(html).not.toContain("内置参数");
+    expect(html).toContain("只用这些远程实例");
+    // 远程档不该渲染内置参数输入框（模式说明里提到"内置参数不参与"是正常的）。
+    expect(html).not.toContain("缓存上限 (MB)");
+    expect(html).not.toContain("留空＝用服务端默认档");
   });
 });
