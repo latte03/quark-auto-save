@@ -30,6 +30,10 @@ type Server struct {
 	logger    *log.Logger
 	http      *http.Client
 	opts      Options
+	// dataDir 是运行数据目录（downloads.json / runs / pansou 缓存都落在它下面）。
+	dataDir string
+	// pansou 是内置 pansou 的初始化状态；调用面见 handlers_links.go。
+	pansou    pansouRuntime
 	mux       *http.ServeMux
 	mcp       *mcp.Server
 	newClient func(string) *quark.Client
@@ -69,6 +73,7 @@ func New(opts Options) (*Server, error) {
 	if dataDir == "" {
 		dataDir = filepath.Dir(opts.ConfigPath)
 	}
+	server.dataDir = dataDir
 	server.downloads = newDownloadQueue(logger)
 	// 事件告警：队列是进程级的，恢复自 downloads.json 的批次（下一行）可能在任何
 	// 任务运行之前就 prepare 失败（存储空间还没挂载），所以先挂上告警配置；
@@ -99,6 +104,9 @@ func New(opts Options) (*Server, error) {
 	if err := server.scheduler.Reload(); err != nil {
 		logger.Printf("调度器加载失败: %v", err)
 	}
+	// 内置 pansou：按 search.pansou.mode 决定是否 Init。失败只降级 + warn，
+	// 绝不会让控制台起不来（真正初始化/降级的细节见 handlers_links.go）。
+	server.startPansou(store.Snapshot().Sources.PanSou)
 	if notice.GeneratedPassword != "" {
 		logger.Printf("已生成 WebUI 登录密码: %s（用户 %s，可在设置中查看）", notice.GeneratedPassword, store.Snapshot().Username)
 	}

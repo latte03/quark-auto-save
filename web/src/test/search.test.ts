@@ -222,22 +222,96 @@ describe("搜索参数与降级提示", () => {
     });
   });
 
-  it("后端没做校验时提示「未启用校验」", () => {
+  it("verify_available=false 才提示「未启用校验」，缺字段时不替服务端下结论", () => {
     expect(
-      filterNotices({ onlyValid: true, filtered: null, verifyActive: false }),
+      filterNotices({
+        onlyValid: true,
+        serverFiltered: null,
+        verifyAvailable: false,
+        localRemoved: 0,
+      }),
     ).toEqual({
       filteredText: null,
       verifyNotice: "服务端未启用链接校验，当前结果未做有效性过滤",
     });
+    // 老后端没有 verify_available：不知道该不该提示，于是不提示。
+    expect(
+      filterNotices({
+        onlyValid: true,
+        serverFiltered: null,
+        verifyAvailable: null,
+        localRemoved: 0,
+      }),
+    ).toEqual({ filteredText: null, verifyNotice: null });
+    // 服务端会校验时也不提示。
+    expect(
+      filterNotices({
+        onlyValid: true,
+        serverFiltered: 0,
+        verifyAvailable: true,
+        localRemoved: 0,
+      }).verifyNotice,
+    ).toBeNull();
   });
 
-  it("后端给了过滤计数就直接显示", () => {
+  it("filtered>0 显示「服务端已过滤 N 条」，本地兜底单独计数", () => {
     expect(
-      filterNotices({ onlyValid: true, filtered: 3, verifyActive: true }),
-    ).toEqual({ filteredText: "已过滤 3 条失效链接", verifyNotice: null });
+      filterNotices({
+        onlyValid: true,
+        serverFiltered: 3,
+        verifyAvailable: true,
+        localRemoved: 0,
+      }).filteredText,
+    ).toBe("服务端已过滤 3 条失效链接");
     expect(
-      filterNotices({ onlyValid: false, filtered: 3, verifyActive: false }),
+      filterNotices({
+        onlyValid: true,
+        serverFiltered: null,
+        verifyAvailable: false,
+        localRemoved: 2,
+      }).filteredText,
+    ).toBe("已过滤 2 条失效链接");
+    expect(
+      filterNotices({
+        onlyValid: true,
+        serverFiltered: 0,
+        verifyAvailable: true,
+        localRemoved: 0,
+      }).filteredText,
+    ).toBeNull();
+    expect(
+      filterNotices({
+        onlyValid: false,
+        serverFiltered: 3,
+        verifyAvailable: false,
+        localRemoved: 0,
+      }),
     ).toEqual({ filteredText: null, verifyNotice: null });
+  });
+
+  it("服务端给了 verify_note 就用原话（例如只校验了前 N 条）", () => {
+    expect(
+      filterNotices({
+        onlyValid: true,
+        serverFiltered: 4,
+        verifyAvailable: true,
+        verifyNote: "只校验了前 100 条链接，其余未过滤",
+        localRemoved: 0,
+      }),
+    ).toEqual({
+      filteredText: "服务端已过滤 4 条失效链接",
+      verifyNotice: "只校验了前 100 条链接，其余未过滤",
+    });
+    // 原话优先于默认文案，但仍受「只显示有效链接」开关约束。
+    expect(
+      filterNotices({
+        onlyValid: false,
+        serverFiltered: null,
+        verifyAvailable: false,
+        verifyNote: "没有可用的校验器",
+        localRemoved: 0,
+      }).verifyNotice,
+    ).toBeNull();
   });
 
   it("本地兜底过滤只剔除 state=bad 的条目", () => {

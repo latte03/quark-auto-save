@@ -14,6 +14,7 @@ import { DownloadSection } from "./settings/DownloadSection";
 import { PluginsSection } from "./settings/PluginsSection";
 import { MagicSection } from "./settings/MagicSection";
 import { SourceSection } from "./settings/SourceSection";
+import { PansouHealthSection } from "./settings/PansouHealthSection";
 import { AccessSection } from "./settings/AccessSection";
 import type { SettingsSection } from "./settings/constants";
 
@@ -104,6 +105,7 @@ export function SettingsPage({
             <PluginsSection />
             <MagicSection />
             <SourceSection />
+            <PansouHealthSection />
             <AccessSection />
           </div>
         </div>

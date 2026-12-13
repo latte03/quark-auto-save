@@ -114,11 +114,14 @@ func ensureDefaults(cfg *quark.Config) (defaultsNotice, error) {
 		return notice, err
 	}
 
-	sources := defaultSources()
+	// Merge the stored section onto the defaults instead of decoding straight into
+	// it: the defaults carry the pansou mode/embedded keys, and a stored config
+	// written by an older build must keep (and gain) them rather than drop them.
+	var storedSources map[string]any
 	if value := cfg.Raw("source"); len(value) > 0 {
-		_ = json.Unmarshal(value, &sources)
+		_ = json.Unmarshal(value, &storedSources)
 	}
-	if err := cfg.SetKey("source", sources); err != nil {
+	if err := cfg.SetKey("source", mergeSources(defaultSources(), storedSources)); err != nil {
 		return notice, err
 	}
 
@@ -210,7 +213,32 @@ func defaultSources() map[string]any {
 		"cloudsaver": map[string]any{
 			"enable": false, "server": "", "username": "", "password": "", "token": "",
 		},
-		"pansou": map[string]any{"enable": false, "server": ""},
+		"pansou": map[string]any{
+			"enable": false,
+			"server": "",
+			// mode 空/未知都按 auto 处理，所以老配置（没有这个键）行为不变。
+			"mode":     source.PanSouModeAuto,
+			"embedded": defaultPanSouEmbedded(),
+		},
+	}
+}
+
+// defaultPanSouEmbedded 是内置 pansou 的默认档位，与 pansoubridge 的内置默认
+// 一致（docs/pansou-embed-spike.md §6）：NAS 上一次搜索不该把家里上行打满。
+// 这些键必须出现在 defaultSources() 里，UI 的「设置 → 搜索源」才有东西可渲染；
+// 老配置缺这些键时由 server 侧 buildPansouOptions 兜同样的默认值，不报错。
+func defaultPanSouEmbedded() map[string]any {
+	return map[string]any{
+		"plugins":                        []any{},
+		"channels":                       []any{},
+		"proxy_url":                      "",
+		"cache_max_size_mb":              64,
+		"outbound_concurrency":           8,
+		"background_workers":             8,
+		"background_tasks":               32,
+		"batch_timeout_seconds":          20,
+		"plugin_timeout_seconds":         10,
+		"async_response_timeout_seconds": 4,
 	}
 }
 
@@ -228,16 +256,29 @@ func mergeSources(base map[string]any, value any) map[string]any {
 			base[name] = raw
 			continue
 		}
-		merged := make(map[string]any, len(current)+len(patch))
-		for key, item := range current {
-			merged[key] = item
-		}
-		for key, item := range patch {
-			merged[key] = item
-		}
-		base[name] = merged
+		base[name] = mergeNested(current, patch)
 	}
 	return base
+}
+
+// mergeNested merges one level of nested objects as well: source.pansou.embedded
+// is an object, and a stored partial section must not wipe the defaults the UI
+// renders (or the runtime falls back to).
+func mergeNested(base, patch map[string]any) map[string]any {
+	merged := make(map[string]any, len(base)+len(patch))
+	for key, item := range base {
+		merged[key] = item
+	}
+	for key, item := range patch {
+		if nestedPatch, ok := item.(map[string]any); ok {
+			if nestedBase, ok := merged[key].(map[string]any); ok {
+				merged[key] = mergeNested(nestedBase, nestedPatch)
+				continue
+			}
+		}
+		merged[key] = item
+	}
+	return merged
 }
 
 func randomPassword() string {

@@ -142,8 +142,18 @@ export type SearchResponse = {
   filtered?: number;
   /** 服务端是否真的执行了链接校验。 */
   verify?: boolean;
+  /**
+   * 服务端自报"是否支持校验"：false = 这个版本没接线，界面就别再声称已校验。
+   * 缺键表示服务端没实现这个字段（老版本），前端不做任何推断。
+   */
+  verify_available?: boolean;
+  /**
+   * 校验退化时的服务端说明（没有可用校验器 / 只校验了前 N 条）。
+   * 它不走 `messages`，因为客户端会把 messages 当错误展示。
+   */
+  verify_note?: string;
   /** 搜索源运行模式，只用于展示，前端行为不依赖它。 */
-  mode?: "embedded" | "remote";
+  mode?: PansouMode | "";
 };
 
 export type ShareFile = {
@@ -174,11 +184,33 @@ export type SourceConfig = {
   pansou: {
     enable: boolean;
     server: string;
-    /** 运行模式：内置（embedded）/ 远程（remote）。空值表示跟随服务端。 */
-    mode?: "embedded" | "remote" | "";
+    /** 多个远程实例，server 视为第一个；只在远程模式下显示。 */
+    servers?: string[];
+    /** 运行模式：自动 / 内置 / 远程。缺键（老配置）＝自动。 */
+    mode?: PansouMode | "";
+    /** 内置模式的参数；留空的项由服务端用自己的默认档。 */
+    embedded?: PansouEmbeddedConfig;
     /** 服务端下发的提示行（内置模式缺能力、插件被裁剪之类）。 */
     notices?: string[] | string;
   };
+};
+
+export type PansouMode = "auto" | "embedded" | "remote";
+
+/**
+ * 内置 pansou 的可调参数。字段名与后端契约一致（`search.pansou.embedded.*`
+ * / `source.pansou.embedded.*` 两种落位都兼容，见 features/settings/pansouConfig.ts）。
+ * 缺省即"用服务端默认"。
+ */
+export type PansouEmbeddedConfig = {
+  cache_max_size_mb?: number;
+  outbound_concurrency?: number;
+  background_workers?: number;
+  background_tasks?: number;
+  batch_timeout_seconds?: number;
+  plugin_timeout_seconds?: number;
+  async_response_timeout_seconds?: number;
+  channels?: string[];
 };
 
 export type LocalDownload = {

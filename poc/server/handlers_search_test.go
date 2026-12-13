@@ -50,7 +50,10 @@ func newPanSouProbe(t *testing.T) (*panSouProbe, *httptest.Server) {
 }
 
 // searchConfigWithPanSou builds a config whose only search source is the given
-// PanSou instance.
+// remote PanSou instance.
+//
+// mode 必须显式写 remote：auto（缺键）是"内置优先"，这一组用例钉的是远程 HTTP
+// 适配器的契约，不能让它们在内置 bridge 可用时悄悄换后端。
 func searchConfigWithPanSou(server string) string {
 	return `{
   "webui": {"username": "admin", "password": "test-pass"},
@@ -58,7 +61,7 @@ func searchConfigWithPanSou(server string) string {
   "tasklist": [],
   "source": {
     "cloudsaver": {"enable": false, "server": "", "username": "", "password": "", "token": ""},
-    "pansou": {"enable": true, "server": "` + server + `"}
+    "pansou": {"enable": true, "mode": "remote", "server": "` + server + `"}
   }
 }`
 }
@@ -67,9 +70,14 @@ type searchEnvelope struct {
 	Success bool   `json:"success"`
 	Message string `json:"message"`
 	Data    struct {
-		Keyword  string           `json:"keyword"`
-		Results  []map[string]any `json:"results"`
-		Messages []string         `json:"messages"`
+		Keyword         string           `json:"keyword"`
+		Results         []map[string]any `json:"results"`
+		Messages        []string         `json:"messages"`
+		Filtered        *int             `json:"filtered"`
+		Verify          *bool            `json:"verify"`
+		VerifyAvailable *bool            `json:"verify_available"`
+		VerifyNote      *string          `json:"verify_note"`
+		Mode            string           `json:"mode"`
 	} `json:"data"`
 }
 
@@ -164,11 +172,14 @@ func TestSearchForwardsOptionalParamsToPanSou(t *testing.T) {
 	}
 }
 
-// verify 本波次只接收、不参与过滤。此用例断言「传 verify=1 不报错、结果不变」。
-// P3-M3 让 verify 真正过滤失效链接后，这里必须改成断言过滤生效
-// （并把 verify 纳入 source 的缓存 key），届时本用例会失败作为提醒。
-func TestSearchVerifyIsAcceptedButDoesNotFilterYet(t *testing.T) {
-	const keyword = "黑镜-verify"
+// 无校验器时（没配 Cookie、内置 pansou 也没运行）verify=1 只应"什么都不做"：
+// 结果原样返回，但必须自报 verify_available=false，让前端别声称已校验。
+//
+// 这与"有校验器时真的过滤"是两件事：过滤生效的用例在 pansou_runtime_test.go
+// （TestVerifyDropsBadQuarkLinksViaGetStoken / TestVerifyUsesBridgeCheckForNonQuarkLinks /
+// TestVerifyNetworkFailureFallsBackToUnfiltered）。
+func TestSearchVerifyWithoutCheckerLeavesResultsUntouched(t *testing.T) {
+	const keyword = "黑镜-verify-无校验器"
 	probe, panSou := newPanSouProbe(t)
 	_, ts := newTestServerWithConfig(t, searchConfigWithPanSou(panSou.URL))
 	client := loginClient(t, ts.URL)
@@ -179,18 +190,27 @@ func TestSearchVerifyIsAcceptedButDoesNotFilterYet(t *testing.T) {
 		t.Fatalf("plain status = %d, want 200", plainStatus)
 	}
 	if verifyStatus != http.StatusOK {
-		t.Fatalf("verify=1 status = %d, want 200（本波次只接收、不报错）", verifyStatus)
+		t.Fatalf("verify=1 status = %d, want 200（没有校验器也不许报错）", verifyStatus)
 	}
 	if len(verified.Data.Results) != len(plain.Data.Results) {
-		t.Fatalf("verify=1 filtered results: %d vs %d；P3-M3 接线后请把本用例改成「过滤生效」并更新 source 缓存 key",
+		t.Fatalf("无校验器时不该改动结果：%d vs %d",
 			len(verified.Data.Results), len(plain.Data.Results))
 	}
-	if len(verified.Data.Messages) != 0 {
-		t.Fatalf("verify=1 messages = %v", verified.Data.Messages)
+	if verified.Data.VerifyAvailable == nil || *verified.Data.VerifyAvailable {
+		t.Fatalf("verify_available = %v, want false（没校验器就别声称已校验）", verified.Data.VerifyAvailable)
 	}
-	// verify 目前不进缓存 key，第二次请求应直接命中缓存、不再打上游。
+	if verified.Data.Filtered == nil || *verified.Data.Filtered != 0 {
+		t.Fatalf("filtered = %v, want 0", verified.Data.Filtered)
+	}
+	if verified.Data.Verify != nil && *verified.Data.Verify {
+		t.Fatalf("verify = true, want false（本次没有执行校验）")
+	}
+	if len(verified.Data.Messages) != 0 {
+		t.Fatalf("verify=1 messages = %v（退化提示只走 verify_note）", verified.Data.Messages)
+	}
+	// verify 不进缓存键（过滤在缓存之后），第二次请求应命中缓存、不再打上游。
 	if _, calls := probe.snapshot(t); calls != 1 {
-		t.Fatalf("upstream calls = %d, want 1（verify 当前不影响结果也不进缓存 key）", calls)
+		t.Fatalf("upstream calls = %d, want 1（verify 不影响上游请求，也不进缓存键）", calls)
 	}
 }
 

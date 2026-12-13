@@ -18,4 +18,7 @@ func (s *Server) registerExtraRoutes(mux *http.ServeMux) {
 	// P2-1: upgrade sugar — rerun a task's episodes from another share as a
 	// temporary task (never stored), then leave the task table alone.
 	mux.HandleFunc("POST /api/tasks/{index}/upgrade", s.auth(s.handleTaskUpgrade))
+	// P3-M3: link checking + built-in pansou health (see handlers_links.go).
+	mux.HandleFunc("POST /api/links/check", s.auth(s.handleLinksCheck))
+	mux.HandleFunc("GET /api/pansou/health", s.auth(s.handlePansouHealth))
 }

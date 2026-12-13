@@ -35,10 +35,14 @@ export type SearchRunnerState = {
   /** 单独的错误文案：页面要区分「0 结果」与「上游 502」。 */
   error: string;
   searching: boolean;
-  /** 被过滤掉的失效链接数；null 表示说不清（服务端没给、本地也没剔除）。 */
+  /** 服务端自报丢掉的条数（`filtered`）；null 表示它没给这个字段。 */
   filtered: number | null;
-  /** 服务端是否真的执行了校验；false 时界面提示「未启用校验」。 */
-  verifyActive: boolean;
+  /** 服务端自报是否支持校验（`verify_available`）；null = 老后端没这个字段。 */
+  verifyAvailable: boolean | null;
+  /** 服务端关于校验退化的原话（`verify_note`）；null = 没给。 */
+  verifyNote: string | null;
+  /** 本地按 `state` 兜底剔除的条数（服务端没做校验时仍然生效）。 */
+  localRemoved: number;
 };
 
 const INITIAL: SearchRunnerState = {
@@ -47,7 +51,9 @@ const INITIAL: SearchRunnerState = {
   error: "",
   searching: false,
   filtered: null,
-  verifyActive: false,
+  verifyAvailable: null,
+  verifyNote: null,
+  localRemoved: 0,
 };
 
 /**
@@ -79,19 +85,20 @@ export function useSearchRunner() {
         result.results ?? [],
         options.verify === true,
       );
-      const filtered =
-        typeof result.filtered === "number"
-          ? result.filtered
-          : removedCount > 0
-            ? removedCount
-            : null;
+      // 只认服务端自己报的字段：缺字段时不要拿本地剔除数冒充"服务端过滤"。
       setState({
         hits: kept,
         messages: result.messages ?? [],
         error: "",
         searching: false,
-        filtered,
-        verifyActive: result.verify === true,
+        filtered:
+          typeof result.filtered === "number" ? result.filtered : null,
+        verifyAvailable:
+          typeof result.verify_available === "boolean"
+            ? result.verify_available
+            : null,
+        verifyNote: result.verify_note?.trim() ? result.verify_note.trim() : null,
+        localRemoved: removedCount,
       });
     } catch (cause) {
       if (seq.current !== current) return;
@@ -102,7 +109,9 @@ export function useSearchRunner() {
         error: message,
         searching: false,
         filtered: null,
-        verifyActive: false,
+        verifyAvailable: null,
+        verifyNote: null,
+        localRemoved: 0,
       });
     }
   }, []);
@@ -197,8 +206,10 @@ export function useSearchPage(searchReady: boolean) {
 
   const notices = filterNotices({
     onlyValid: filters.onlyValid,
-    filtered: runner.filtered,
-    verifyActive: runner.verifyActive,
+    serverFiltered: runner.filtered,
+    verifyAvailable: runner.verifyAvailable,
+    verifyNote: runner.verifyNote,
+    localRemoved: runner.localRemoved,
   });
 
   return {

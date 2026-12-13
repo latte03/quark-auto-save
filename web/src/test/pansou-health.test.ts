@@ -1,0 +1,232 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import type { PansouHealth } from "../lib/api";
+import { PansouHealthPanel } from "../features/settings/PansouHealthSection";
+import {
+  authLabel,
+  batchTimeoutText,
+  cacheMaxText,
+  healthWarnings,
+  isEmbeddedReady,
+  isEmptyHealth,
+  modeLabel,
+  outboundText,
+  pluginCountText,
+  proxySourceNotice,
+  proxySourceText,
+  remoteNotice,
+  secondsText,
+} from "../features/settings/pansouHealth";
+
+function render(
+  health: PansouHealth | null,
+  extra: Partial<{
+    loading: boolean;
+    error: string;
+    unavailable: boolean;
+  }> = {},
+): string {
+  return renderToStaticMarkup(
+    createElement(PansouHealthPanel, {
+      health,
+      loading: extra.loading ?? false,
+      error: extra.error ?? "",
+      unavailable: extra.unavailable ?? false,
+    }),
+  );
+}
+
+const readyEmbedded: PansouHealth = {
+  mode: "embedded",
+  effective_mode: "embedded",
+  reachable: true,
+  embedded: {
+    initialized: true,
+    plugins: ["quark4k", "quarksoo", "weibo"],
+    whitelist: ["quark4k", "quarksoo", "weibo", "didiuan"],
+    missing: ["didiuan"],
+    cache_path: "/vol1/@appdata/qas/pansou-cache",
+    cache_max_size_mb: 64,
+    outbound_max_concurrency: 8,
+    background_workers: 8,
+    background_tasks: 32,
+    plugin_batch_timeout_seconds: 20,
+    plugin_timeout_seconds: 18,
+    async_response_timeout_seconds: 30,
+    proxy_source: "direct",
+    auth_enabled: false,
+  },
+};
+
+describe("health 帮助函数", () => {
+  it("就绪状态两套字段名都认", () => {
+    expect(isEmbeddedReady({ ready: true })).toBe(true);
+    expect(isEmbeddedReady({ initialized: false })).toBe(false);
+    expect(isEmbeddedReady({})).toBeUndefined();
+    expect(isEmbeddedReady(undefined)).toBeUndefined();
+  });
+
+  it("插件数、缓存上限、出口并发都有兜底", () => {
+    expect(pluginCountText({ plugins: ["a", "b"] })).toBe("2 个");
+    expect(pluginCountText({ plugin_count: 5 })).toBe("5 个");
+    expect(pluginCountText({})).toBe("未知");
+    expect(cacheMaxText({ cache_max_mb: 64 })).toBe("64 MB");
+    expect(cacheMaxText({ cache_max_size_mb: 32 })).toBe("32 MB");
+    expect(cacheMaxText({})).toBeNull();
+    expect(outboundText({ outbound_concurrency: 8 })).toBe("8");
+    expect(outboundText({ outbound_max_concurrency: 16 })).toBe("16");
+    expect(secondsText(undefined)).toBeNull();
+    expect(secondsText(20)).toBe("20 秒");
+    // 后端最终字段名（plugin_batch_timeout_seconds）与契约名都要认。
+    expect(batchTimeoutText({ plugin_batch_timeout_seconds: 20 })).toBe("20 秒");
+    expect(batchTimeoutText({ batch_timeout_seconds: 25 })).toBe("25 秒");
+    expect(modeLabel("embedded")).toBe("内置");
+    expect(modeLabel("nope")).toBe("未知");
+  });
+
+  it("自带认证：auth_enabled 与 auth_disabled 两套写法都读", () => {
+    expect(authLabel({ embedded: { auth_enabled: false } })).toContain("已关闭");
+    expect(authLabel({ auth_disabled: true })).toContain("已关闭");
+    expect(authLabel({ embedded: { auth_enabled: true } })).toContain("未关闭");
+    expect(authLabel({})).toBeNull();
+  });
+
+  it("服务端 warnings 原样展示，但 env 代理那条只保留更醒目的专门告警", () => {
+    const envProxyHealth: PansouHealth = {
+      embedded: { proxy_source: "env" },
+      warnings: [
+        "出口代理来自环境变量（内置模式默认显式直连）http://127.0.0.1:7890",
+        "白名单里这些插件没有编进二进制：didiuan",
+      ],
+    };
+    expect(healthWarnings(envProxyHealth)).toEqual([
+      "白名单里这些插件没有编进二进制：didiuan",
+    ]);
+    // 没有 env 告警时全部保留。
+    expect(healthWarnings({ warnings: ["a", "b"] })).toEqual(["a", "b"]);
+    expect(healthWarnings({})).toEqual([]);
+  });
+
+  it("proxy_source=env 是危险级，direct/options 不告警", () => {
+    const danger = proxySourceNotice("env");
+    expect(danger?.tone).toBe("danger");
+    expect(danger?.description).toContain("嵌入补丁");
+    expect(proxySourceNotice("unknown")?.tone).toBe("warn");
+    expect(proxySourceNotice("direct")).toBeNull();
+    expect(proxySourceNotice("options")).toBeNull();
+    expect(proxySourceText("direct")).toContain("直连");
+    expect(proxySourceText("options", "http://127.0.0.1:7890")).toContain(
+      "http://127.0.0.1:7890",
+    );
+  });
+
+  it("remote 不可达给出错误原文，可达时不告警", () => {
+    expect(remoteNotice(undefined)).toBeNull();
+    expect(remoteNotice({ reachable: true })?.tone).toBe("ok");
+    const down = remoteNotice({ reachable: false, error: "connection refused" });
+    expect(down?.tone).toBe("danger");
+    expect(down?.description).toBe("connection refused");
+    expect(remoteNotice({ reachable: false })?.description).toContain("连不上");
+  });
+
+  it("空 health 不当作有内容", () => {
+    expect(isEmptyHealth(null)).toBe(true);
+    expect(isEmptyHealth({})).toBe(true);
+    expect(isEmptyHealth({ mode: "auto" })).toBe(false);
+  });
+});
+
+describe("内置 PanSou 状态面板", () => {
+  it("内置就绪：显示就绪、插件数、缓存路径与出口并发", () => {
+    const html = render(readyEmbedded);
+    expect(html).toContain("内置实例就绪");
+    expect(html).toContain("插件 3 个");
+    expect(html).toContain("出口并发 8");
+    expect(html).toContain("缓存路径");
+    expect(html).toContain("/vol1/@appdata/qas/pansou-cache");
+    expect(html).toContain("单次批超时");
+    expect(html).toContain("20 秒");
+    expect(html).toContain("didiuan");
+    expect(html).toContain("后台补跑");
+    expect(html).toContain("8 线程 / 32 队列");
+    expect(html).toContain("自带认证");
+    expect(html).toContain("已关闭");
+    // 直连是正常状态，不该出现代理告警。
+    expect(html).not.toContain("嵌入补丁可能失效");
+    // 配置模式与实际模式一致时不重复显示。
+    expect(html).not.toContain("实际 内置");
+  });
+
+  it("proxy_source=env：醒目告警，讲明补丁可能被上游升级冲掉", () => {
+    const html = render({
+      ...readyEmbedded,
+      embedded: { ...readyEmbedded.embedded, proxy_source: "env" },
+    });
+    expect(html).toContain("出口代理来自进程环境变量");
+    expect(html).toContain("被上游升级覆盖");
+    // 用危险色（AlertStrip danger = bg-danger-soft）而不是普通提示。
+    expect(html).toMatch(/class="[^"]*bg-danger-soft/);
+    expect(html).not.toContain("内置实例未就绪");
+  });
+
+  it("remote 不可达：显示错误原文与危险色", () => {
+    const html = render({
+      mode: "remote",
+      effective_mode: "remote",
+      remote: {
+        reachable: false,
+        server: "http://10.0.0.2:8888",
+        error: "connection refused",
+      },
+    });
+    expect(html).toContain("远程 PanSou 不可达");
+    expect(html).toContain("connection refused");
+    expect(html).toContain("远程实例");
+    expect(html).toContain("http://10.0.0.2:8888");
+    expect(html).toMatch(/class="[^"]*bg-danger-soft/);
+  });
+
+  it("auto 落到内置时同时显示配置模式与实际模式", () => {
+    const html = render({ ...readyEmbedded, mode: "auto", effective_mode: "embedded" });
+    expect(html).toContain("模式 自动");
+    expect(html).toContain("实际 内置");
+  });
+
+  it("初始化失败、服务端 warnings 与 message 都各自降级显示", () => {
+    const failed = render({
+      mode: "auto",
+      effective_mode: "embedded",
+      embedded_error: "pansoubridge: 已初始化，Init 只能生效一次",
+      warnings: ["内置 pansou 尚未初始化"],
+    });
+    expect(failed).toContain("内置 pansou 初始化失败");
+    expect(failed).toContain("Init 只能生效一次");
+    expect(failed).toContain("内置 pansou 尚未初始化");
+
+    const none = render({
+      mode: "auto",
+      effective_mode: "auto",
+      message: "没有可用的 PanSou：到「设置 → 搜索源」启用内置",
+    });
+    expect(none).toContain("没有可用的 PanSou");
+  });
+
+  it("字段缺失/接口未落地/请求失败都不崩，各自降级", () => {
+    // 老后端返回空对象
+    expect(render({})).toContain("服务端返回了空状态");
+    // 接口还没有
+    expect(render(null, { unavailable: true })).toContain(
+      "服务端暂未提供内置 PanSou 状态接口",
+    );
+    // 请求失败
+    expect(render(null, { error: "网络断开" })).toContain("读取内置 PanSou 状态失败");
+    expect(render(null, { error: "网络断开" })).toContain("网络断开");
+    // 只有 mode
+    const sparse = render({ mode: "auto" });
+    expect(sparse).toContain("模式 自动");
+    expect(sparse).toContain("服务端只返回了模式");
+    // 正在读取
+    expect(render(null, { loading: true })).toContain("正在读取");
+  });
+});
