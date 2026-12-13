@@ -54,6 +54,16 @@
 | P3 内置 pansou | ✅ M1–M4 已合入（M5 打包待做） | vendor 上游 `221665fb`（284 文件/3.3 MB）+ 8 条补丁；`poc/pansoubridge`（Init/Search/Check/Health，幂等、env 隔离、代理显式化）；`qas pansou health\|search`；运行时接线：`source.pansou.mode`+`embedded{}`、启动 Init 与降级、embedded 搜索、`verify` 过滤（夸克走自己的 `GetStoken`、其它走 Check）、`POST /api/links/check`、`GET /api/pansou/health`；MCP `check_links`/`pansou_health`/`search_shares` 扩参（32 工具）；设置页三档模式 + 内置状态面板 + 盘搜页提示 | 二进制 +3.2 MiB（12.24 MiB）；auto=**内置优先**（残留远程配置也会走内置，回退只在 Init 失败时）；`embedded.*` 只在首次 Init 生效，改参数要重启；pansou 的 stdout 日志会混进 serve 日志；`GetStoken` 无 ctx，`verify=1` 最坏十几秒；`/api/links/check` 的 `proxy_url` 只接收不生效；运行期切回 remote 后已 Init 的 bridge 驻留（单例限制） |
 | P2-2 probe 索引 | ✅ 已合入 | `qas probe -dir`（`--out/--match/--jobs/--newer/--json`，缺 ffprobe 退出码 2、先查再遍历）+ `GET /api/media/index?path=&below=&sort=&limit=`（只读、白名单目录、404 提示先 probe）；索引落 `<appdata>/media-index/<root-hash>.json`（写临时再 rename），CLI 与 API 共用 `poc/media` 的同一路径函数 | `qas probe` 现在按有无 `-dir` 分流（老用法是分享校验）；未设 `QAS_APPDATA`/`TRIM_PKGVAR` 时 CLI 落用户缓存目录、`serve -data` 的 API 找不到（fnOS 恒有 `TRIM_PKGVAR`，dev 需显式）；`--newer` 只认 mtime；probe 失败条目保留并计入 total；码率缺省按 size*8/duration 估算；真 ffprobe 待 NAS 联调验证 |
 
+### 0.4 实机验证（NAS，2026-12-13）
+
+| 项 | 结果 |
+| --- | --- |
+| fpk 体积 | `dist/qas_0.4.4_x86.fpk` = **5.67 MiB**（0.4.3 是 4.18 MiB），远低于 60 MiB 上限 |
+| 内置 pansou 初始化 | `qas pansou health`：0.03s、**RSS 15.0 MB**、8 插件、缓存落 appdata、代理直连 |
+| 冷搜索 | `pansou search -kw 黑镜 -batch 15s`：**4.0s**、RSS 24.4 MB（增量 < 150 MB 要求）；**首次可能 0 条**——pansou 的异步窗口一到就返回，后台继续抓并写缓存，第二次 3.8s 命中缓存出结果。嫌首搜空可把 `embedded.async_response_timeout_seconds` 调到 8–10 |
+| 真 ffprobe | `qas probe -dir /vol2/…/沧元图`：**37 个文件 / 2.4s**，码率 14 783–21 606 kbps（中位 16 817）、3840×1776 HEVC、无 HDR；`below=15000` 能精确挑出低码率那一集 |
+| 未覆盖 | 应用中心里的**安装/升级**未执行（需你在 NAS 上操作）；`/api/search` 与 `verify` 只在本地 fake + 一次性真实网络验证过，未在装好的控制台里点一遍 |
+
 ---
 
 ## P0 · 下载队列（4 条，约 3 人日）
