@@ -140,7 +140,7 @@ if [ "${QAS_FPK_NAS:-}" = "1" ]; then
   tar -czf "$tarball" -C "$stage" .
   remote="$(ssh "$nas" 'mktemp -d /tmp/qas-fpk.XXXXXX')"
   scp -q "$tarball" "$nas:$remote/pkg.tgz"
-  ssh "$nas" "set -e; cd '$remote'; tar -xzf pkg.tgz; rm -f pkg.tgz; chmod +x cmd/* app/qas; $remote_fnpack build --directory . --nosign"
+  ssh "$nas" "set -e; cd '$remote'; tar -xzf pkg.tgz; rm -f pkg.tgz; chmod +x cmd/* app/qas; $remote_fnpack build --directory . --nosign; mv *.fpk qas.fpk"
   scp -q "$nas:$remote/qas.fpk" "$target"
   echo "→ 权限位核对"
   ssh "$nas" "cd '$remote' && tar -tvf qas.fpk | sed -n '1,4p'"
@@ -150,7 +150,14 @@ if [ "${QAS_FPK_NAS:-}" = "1" ]; then
 fi
 
 (cd "$stage" && "$fnpack" build --directory . "${sign_args[@]}")
-cp "$stage/qas.fpk" "$target"
+# fnpack names the output after manifest appname (qas-console.fpk), so look it
+# up instead of assuming the old qas.fpk name.
+built="$(ls -1 "$stage"/*.fpk 2>/dev/null | head -n 1)"
+if [ -z "$built" ]; then
+  echo "✗ 打包后找不到 .fpk 产物（$stage）" >&2
+  exit 1
+fi
+cp "$built" "$target"
 
 if [ "$windows_host" = "1" ] || [ "${QAS_FPK_FIX:-}" = "1" ]; then
   if [ "${QAS_FPK_FIX:-}" = "0" ]; then

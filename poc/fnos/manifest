@@ -1,5 +1,5 @@
-appname=qas
-version=0.5.2
+appname=qas-console
+version=0.5.3
 display_name=QAS 控制台
 desc=自托管夸克自动转存控制台（Go + React）。
 source=thirdparty
@@ -10,9 +10,9 @@ os_min_version=1.2.0
 
 micro_app=true
 desktop_uidir=ui
-desktop_applaunchname=qas.main
+desktop_applaunchname=qas-console.main
 
 service_port=8710
 checkport=true
 ctl_stop=true
-changelog=修复设置页左侧导航在滚动时被顶部悬浮工具条遮挡（sticky 偏移改为与顶栏高度对齐）；内置 PanSou 插件扩充到 21 个（新增 melost、yingso、yunso、ikantv、haitunsou、meitizy、erxiaopan、aipan、duoduo、jutoushe、xiaoyu、kkv、susu），设置页可逐个启停；异步返回窗口默认 8s；沿用 0.5.0 的内置搜索/链接校验、下载队列去重+持久化+优先级、verify/refresh、云端与本地批量文件、分享探查、episodes/upgrade、事件告警、qas probe 媒体索引与签名出包。
+changelog=应用包名改为 qas-console（为提交飞牛开发者中心上架）；异步返回窗口默认 8s；沿用 0.5.2 的修复与能力：设置页导航遮挡修复、内置 PanSou 插件 21 个且可逐个启停、内置搜索与链接校验、下载队列去重+持久化+优先级、verify/refresh、云端与本地批量文件、分享探查、episodes/upgrade、事件告警、qas probe 媒体索引与签名出包。
