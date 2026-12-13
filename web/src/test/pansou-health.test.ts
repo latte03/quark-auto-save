@@ -7,6 +7,7 @@ import {
   authLabel,
   batchTimeoutText,
   cacheMaxText,
+  failedNotice,
   healthWarnings,
   isEmbeddedReady,
   isEmptyHealth,
@@ -82,7 +83,24 @@ describe("health 帮助函数", () => {
     expect(batchTimeoutText({ plugin_batch_timeout_seconds: 20 })).toBe("20 秒");
     expect(batchTimeoutText({ batch_timeout_seconds: 25 })).toBe("25 秒");
     expect(modeLabel("embedded")).toBe("内置");
+    expect(modeLabel("failed")).toBe("失败");
     expect(modeLabel("nope")).toBe("未知");
+  });
+
+  it("failedNotice 只在 effective_mode=failed 时给出，且带可执行建议", () => {
+    expect(failedNotice({ effective_mode: "embedded" })).toBeNull();
+    expect(failedNotice({})).toBeNull();
+    const failed = failedNotice({
+      effective_mode: "failed",
+      embedded_error: "pansoubridge: Init 失败：缓存目录不可写",
+    });
+    expect(failed?.tone).toBe("danger");
+    expect(failed?.title).toContain("不降级");
+    expect(failed?.description).toBe("pansoubridge: Init 失败：缓存目录不可写");
+    // 没有 embedded_error 时给下一步建议，而不是空白红条。
+    expect(failedNotice({ effective_mode: "failed" })?.description).toContain(
+      "不会回退远程实例",
+    );
   });
 
   it("自带认证：auth_enabled 与 auth_disabled 两套写法都读", () => {
@@ -228,5 +246,36 @@ describe("内置 PanSou 状态面板", () => {
     expect(sparse).toContain("服务端只返回了模式");
     // 正在读取
     expect(render(null, { loading: true })).toContain("正在读取");
+  });
+
+  it("effective_mode=failed：红条 + embedded_error 原文，且绝不说远程可用", () => {
+    const html = render({
+      mode: "embedded",
+      effective_mode: "failed",
+      reachable: false,
+      embedded_error: "pansoubridge: Init 失败：pansou 全局配置只能初始化一次",
+      embedded: {
+        initialized: false,
+        cache_path: "/vol1/@appdata/qas/pansou-cache",
+        plugin_batch_timeout_seconds: 20,
+      },
+      // 极端情况：服务端顺手带了 remote 段，UI 也不该提示"远程可用 / 已是远程"。
+      remote: { reachable: true, server: "http://10.0.0.2:8888" },
+    });
+    expect(html).toContain("内置初始化失败（mode=embedded 不降级）");
+    expect(html).toContain("pansou 全局配置只能初始化一次");
+    expect(html).toContain("实际 失败");
+    expect(html).toMatch(/class="[^"]*bg-danger-soft/);
+    expect(html).not.toContain("远程 PanSou 可用");
+    expect(html).not.toContain("远程 PanSou 不可达");
+    expect(html).not.toContain("远程实例");
+    expect(html).not.toContain("服务端只返回了模式");
+  });
+
+  it("failed 且没有 embedded_error 时仍给出红条与下一步建议", () => {
+    const html = render({ mode: "embedded", effective_mode: "failed" });
+    expect(html).toContain("内置初始化失败（mode=embedded 不降级）");
+    expect(html).toContain("不会回退远程实例");
+    expect(html).toMatch(/class="[^"]*bg-danger-soft/);
   });
 });

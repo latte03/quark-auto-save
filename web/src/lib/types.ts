@@ -152,8 +152,11 @@ export type SearchResponse = {
    * 它不走 `messages`，因为客户端会把 messages 当错误展示。
    */
   verify_note?: string;
-  /** 搜索源运行模式，只用于展示，前端行为不依赖它。 */
-  mode?: PansouMode | "";
+  /**
+   * 这次搜索实际走的后端：embedded / remote，空串 = 没有可用后端
+   * （`/api/search` 不会返回 failed，那种情况直接报 400）。
+   */
+  mode?: "embedded" | "remote" | "";
 };
 
 export type ShareFile = {

@@ -71,9 +71,26 @@ export function modeLabel(mode?: string): string {
       return "远程";
     case "auto":
       return "自动";
+    // mode=embedded 但 Init 失败：内置起不来，而且按新语义不会换源。
+    case "failed":
+      return "失败";
     default:
       return "未知";
   }
+}
+
+/** `effective_mode === "failed"`：显式内置失败，必须红条报错，且不能提示"已回退远程"。 */
+export function failedNotice(
+  health?: PansouHealth | null,
+): ProxyNote | null {
+  if (health?.effective_mode !== "failed") return null;
+  return {
+    tone: "danger",
+    title: "内置初始化失败（mode=embedded 不降级）",
+    description:
+      health.embedded_error ||
+      "内置 pansou 起不来，而且当前是「只用内置」模式，不会回退远程实例。请按日志修复内置配置，或把运行模式改成自动 / 远程。",
+  };
 }
 
 /**

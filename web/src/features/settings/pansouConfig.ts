@@ -4,7 +4,10 @@ import type {
   PansouMode,
 } from "../../lib/types";
 
-/** 三选一的模式；`auto` 里服务端自己决定用内置还是远程。 */
+/**
+ * 三选一的模式（语义见 `poc/server/handlers_links.go` 的 resolvePansouMode）：
+ * auto 是**内置优先**、内置起不来才回退远程；显式 embedded 失败就直接报错。
+ */
 export const PANSOU_MODE_OPTIONS: {
   value: PansouMode;
   label: string;
@@ -12,20 +15,24 @@ export const PANSOU_MODE_OPTIONS: {
 }[] = [
   {
     value: "auto",
-    label: "自动（跟随服务端）",
-    hint: "由服务端按自己的配置决定内置还是远程，前端不参与。",
+    label: "自动（优先内置）",
+    hint: "优先用内置 pansou；内置起不来时回退到远程实例（前提是填了 server / servers）。",
   },
   {
     value: "embedded",
-    label: "内置（需服务端支持）",
-    hint: "在 QAS 进程内直接搜索，省掉一个容器；服务端没内置能力时会回退远程。",
+    label: "内置（只用内置）",
+    hint: "只在 QAS 进程内搜；初始化失败会直接报错，不会偷偷切到远程实例。",
   },
   {
     value: "remote",
-    label: "远程（HTTP 适配器）",
-    hint: "沿用独立部署的 PanSou 服务地址。",
+    label: "远程（只用远程）",
+    hint: "只用远程 PanSou 实例（可填多个 servers），内置参数不参与、也不会被启动。",
   },
 ];
+
+/** 内置参数是 Init 时读一次的，改完必须重启才生效。 */
+export const EMBEDDED_RESTART_HINT =
+  "这些参数只在第一次初始化时生效，改完需要重启服务端。";
 
 export type EmbeddedNumberKey =
   | "cache_max_size_mb"

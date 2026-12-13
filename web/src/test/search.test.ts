@@ -254,6 +254,21 @@ describe("搜索参数与降级提示", () => {
     ).toBeNull();
   });
 
+  it("内置模式下没有校验器时，按服务端 verify_note 原话提示", () => {
+    // 后端在 mode=embedded 但没 Cookie / 内置未就绪时给的原话。
+    const note =
+      "没有可用的校验器（未配置夸克 Cookie，内置 pansou 也未就绪），本次结果未过滤";
+    expect(
+      filterNotices({
+        onlyValid: true,
+        serverFiltered: null,
+        verifyAvailable: false,
+        verifyNote: note,
+        localRemoved: 0,
+      }),
+    ).toEqual({ filteredText: null, verifyNotice: note });
+  });
+
   it("filtered>0 显示「服务端已过滤 N 条」，本地兜底单独计数", () => {
     expect(
       filterNotices({
