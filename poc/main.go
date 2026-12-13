@@ -29,6 +29,8 @@ func main() {
 		cmdServe(os.Args[2:])
 	case "dump":
 		cmdDump(os.Args[2:])
+	case "pansou":
+		cmdPansou(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -51,6 +53,7 @@ func usage() {
   notify-test 用 push_config 发送一条测试通知
   serve    启动 Web 控制台（REST + SSE + MCP HTTP 端点，托管前端构建产物）
   dump     把真实任务的分享与目标目录抓成离线夹具（只读）
+  pansou   内置 pansou 诊断：health（插件/缓存/并发）、search -kw 关键词（真实搜索）
 
 示例:
   go run . ls -cookie-file ~/Downloads/quark-cookie.txt -path /
@@ -62,6 +65,8 @@ func usage() {
   go run . notify-test -config ../config/quark_config.json
   go run . serve -config ../config/quark_config.json -addr 127.0.0.1:8710
   go run . dump -tasks 1,2 -out quark/testdata/real_tasks.json
+  go run . pansou health
+  go run . pansou search -kw '沧元图' -deep
 
 插件可用 PLUGIN_FLAGS 环境变量排除，例如 PLUGIN_FLAGS=-alist,-aria2。
 只读命令不需要 -write；save/rename/run 产生的文件不会被删除。
