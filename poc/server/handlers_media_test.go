@@ -149,6 +149,14 @@ func TestMediaIndexMissingIndex(t *testing.T) {
 	if !strings.Contains(message, "qas probe") {
 		t.Fatalf("404 文案要提示先跑 qas probe，got %q", message)
 	}
+	// probe 与服务端用错数据目录时，"我明明刚跑过 probe" 的唯一线索就在这条
+	// 文案里：必须同时给出服务端的数据目录与 -appdata 的用法。
+	if !strings.Contains(message, "-appdata") {
+		t.Fatalf("404 文案要说明用 -appdata 对齐数据目录，got %q", message)
+	}
+	if !strings.Contains(message, "media-index") {
+		t.Fatalf("404 文案要给出索引文件路径，got %q", message)
+	}
 }
 
 func TestMediaIndexRejectsPathOutsideWhitelist(t *testing.T) {

@@ -133,6 +133,12 @@ type Runner struct {
 	// endpoint reports them so a dry-run caller sees which episodes get
 	// replaced.
 	Replacements []string
+	// droppedTopDirs 是分享顶层那些没匹配上 pattern 的子目录。任务 0 文件时
+	// 用它提示"文件在子目录里"，省得用户以为分享是空的。
+	droppedTopDirs []SharePath
+	// matchedLeaves 是本任务在分享顶层匹配到的文件条目数（不含目录），用来
+	// 区分"顶层只有子目录"和"文件都转存过了所以没有新增"。
+	matchedLeaves int
 }
 
 func NewRunner(api API, rules []Rule) *Runner {
@@ -217,6 +223,8 @@ func (r *Runner) UpdateSavepathFID(tasks []*Task) error {
 func (r *Runner) DoSaveTask(task *Task) (*Tree, error) {
 	r.episodes, r.episodeKept, r.episodeDropped = EpisodeFilter{}, 0, 0
 	r.Replacements = nil
+	r.droppedTopDirs = nil
+	r.matchedLeaves = 0
 	if task.ShareURLBan != "" {
 		r.logf("《%s》：%s", task.TaskName, task.ShareURLBan)
 		return nil, nil
@@ -260,8 +268,49 @@ func (r *Runner) DoSaveTask(task *Task) (*Tree, error) {
 		r.notify(fmt.Sprintf("✅《%s》添加追更：\n%s", task.TaskName, strings.TrimRight(buf.String(), "\n")))
 		return tree, nil
 	}
+	if hint := r.subdirHint(task); hint != "" {
+		r.logf("%s", hint)
+	}
 	r.logf("任务结束：没有新的转存任务")
 	return nil, nil
+}
+
+// subdirHint 在"顶层只有子目录、一个文件都没匹配到"时给一条可执行的提示。
+//
+// 分享把每一季/每一版放进子目录很常见（`第 1 季 - xxx/`），而 pattern 只匹配
+// 文件名，于是整条任务静默 0 文件。这里把子目录名和 fid 直接写进日志：分享链接
+// 带上 `#/list/share/<fid>-<名字>`、或把任务 startfid 指过去就能转存。
+//
+// 已经配了 update_subdir 的任务另说：那说明用户本来就想按子目录追更，0 文件的
+// 原因多半是那条正则没匹配上，提示改成检查正则。
+func (r *Runner) subdirHint(task *Task) string {
+	if len(r.droppedTopDirs) == 0 || r.matchedLeaves > 0 {
+		return ""
+	}
+	names := make([]string, 0, 3)
+	for _, dir := range r.droppedTopDirs {
+		if len(names) == 3 {
+			break
+		}
+		names = append(names, dir.Name)
+	}
+	more := ""
+	if len(r.droppedTopDirs) > len(names) {
+		more = fmt.Sprintf(" 等 %d 个", len(r.droppedTopDirs))
+	}
+	listed := strings.Join(names, "、") + more
+	if strings.TrimSpace(task.UpdateSubdir) != "" {
+		return fmt.Sprintf(
+			"提示：分享顶层的子目录（%s）没有被 update_subdir=%q 匹配上，本次 0 个文件可转存；"+
+				"检查这条正则，或改用分享链接带子目录（#/list/share/<fid>-<名字>）",
+			listed, task.UpdateSubdir)
+	}
+	first := r.droppedTopDirs[0]
+	return fmt.Sprintf(
+		"提示：分享顶层只有子目录（%s），本次 0 个文件可转存；文件在子目录里，"+
+			"请把分享链接带上子目录（https://pan.quark.cn/s/<id>#/list/share/%s-%s）"+
+			"或把任务 startfid 指到该子目录，再跑一次",
+		listed, first.FID, first.Name)
 }
 
 func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath string) (*Tree, error) {
@@ -345,6 +394,13 @@ func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath 
 		matched, err := magic.Match(searchPattern, shareFile.FileName)
 		if err != nil {
 			return nil, fmt.Errorf("pattern %q: %w", searchPattern, err)
+		}
+		if !matched && shareFile.Dir && subdirPath == "" {
+			// 顶层没匹配上的目录：转存时会整棵跳过，记下来给"0 文件"提示用。
+			r.droppedTopDirs = append(r.droppedTopDirs, SharePath{FID: shareFile.FID, Name: shareFile.FileName})
+		}
+		if matched && !shareFile.Dir {
+			r.matchedLeaves++
 		}
 		if matched {
 			existing := magic.Exists(shareFile.FileName, dirNames, task.IgnoreExtension && !shareFile.Dir)

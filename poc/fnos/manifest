@@ -1,5 +1,5 @@
 appname=qas-console
-version=0.5.3
+version=0.5.4
 display_name=QAS 控制台
 desc=自托管夸克自动转存控制台（Go + React）。
 source=thirdparty
@@ -15,4 +15,4 @@ desktop_applaunchname=qas-console.main
 service_port=8710
 checkport=true
 ctl_stop=true
-changelog=应用包名改为 qas-console（为提交飞牛开发者中心上架）；异步返回窗口默认 8s；沿用 0.5.2 的修复与能力：设置页导航遮挡修复、内置 PanSou 插件 21 个且可逐个启停、内置搜索与链接校验、下载队列去重+持久化+优先级、verify/refresh、云端与本地批量文件、分享探查、episodes/upgrade、事件告警、qas probe 媒体索引与签名出包。
+changelog=三处「看着像 bug」的提示修好了：qas probe 打印数据目录与来源（TRIM_PKGVAR 指向别的应用时会警告并给出 -appdata 用法），/api/media/index 的 404 一并给出服务端数据目录与索引路径；鉴权失败拆成 503（正在初始化）+ 401（没带凭据 / 凭据无效）两种状态，不再一律回「未登录」；转存 0 文件且分享顶层只有子目录时，运行日志提示改用 #/list/share/<fid>-<名字> 或任务 startfid。沿用 0.5.3 的包名 qas-console 与全部能力。

@@ -190,6 +190,9 @@
 
 `qas probe --dir <path> [--out <json>]`：遍历目录，`ffprobe -v quiet -print_format json -show_streams -show_format`，落 `{path, size, duration, width, height, codec, bitrate, hdr}`。ffprobe 不存在时命令直接报"未安装 ffprobe"并退出 2，不猜。
 `GET /api/media/index?path=<dir>&max_bitrate=` 读索引返回每集质量与"低于阈值"标记。索引刷新按 mtime，不自动后台跑。
+
+数据目录必须与 serve 一致：probe 现在把 `数据目录 <dir>（来源 -appdata/QAS_APPDATA/TRIM_PKGVAR/serve -data）` 打在摘要前，`-json` 时走 stderr 并在 payload 里带 `appdata` / `appdata_from`；`TRIM_PKGVAR` 指向别的应用目录时会额外警告并给出 `-appdata <serve 的 -data 目录>` 的修法。`/api/media/index` 的 404 同样把服务端数据目录、`-appdata` 用法与索引文件路径一次写全（见 `docs/troubleshooting.md`）。
+
 **明确**：不要在下载完成回调里 probe 4K 文件（I/O 会拖住队列）。**量**：M
 
 ### P2-3 搜索适配器接口化（不含内置 pansou）
