@@ -52,6 +52,11 @@ const SettingsPage = lazy(() =>
     default: module.SettingsPage,
   })),
 );
+const SearchPage = lazy(() =>
+  import("./features/SearchPage").then((module) => ({
+    default: module.SearchPage,
+  })),
+);
 const TaskSheet = lazy(() =>
   import("./features/TaskSheet").then((module) => ({
     default: module.TaskSheet,
@@ -64,7 +69,7 @@ const RunLogDialog = lazy(() =>
 );
 
 import { ApiError, getConfig, getSession, getTasks, login } from "./lib/api";
-import type { Page, Task } from "./lib/types";
+import type { Page, Task, TaskSeed } from "./lib/types";
 
 export default function App() {
   const { toast, notify, dismiss } = useToastQueue();
@@ -110,6 +115,8 @@ export default function App() {
     open: boolean;
     task: Task | null;
     autoSearch?: boolean;
+    /** 盘搜结果的预填：只有 shareurl / taskname。 */
+    seed?: TaskSeed;
   }>({ open: false, task: null });
   const [deleteTarget, setDeleteTarget] = useState<Task | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -242,6 +249,9 @@ export default function App() {
   const repairTask = (task: Task) =>
     setTaskSheet({ open: true, task, autoSearch: true });
   const openNewTask = () => setTaskSheet({ open: true, task: null });
+  // 盘搜「新建任务」：打开的就是这个 TaskSheet，只带 shareurl / taskname 预填。
+  const openTaskFromSearch = (seed: TaskSeed) =>
+    setTaskSheet({ open: true, task: null, seed });
   const handleDelete = (task: Task) => setDeleteTarget(task);
 
   const handleSave = async (
@@ -430,6 +440,14 @@ export default function App() {
 
                     {page === "files" ? <FilesPage /> : null}
 
+                    {page === "search" ? (
+                      <SearchPage
+                        searchReady={searchReady}
+                        onNewTask={openTaskFromSearch}
+                        onOpenSettings={() => navigateHash("settings")}
+                      />
+                    ) : null}
+
                     {page === "runs" ? (
                       <RunsPage
                         running={runs.running}
@@ -466,9 +484,16 @@ export default function App() {
           <TaskSheet
             open={taskSheet.open}
             onOpenChange={(open) =>
-              setTaskSheet({ open, task: open ? taskSheet.task : null })
+              // 关掉面板就丢掉预填，下次「新建任务」仍是干净的空表单。
+              setTaskSheet((prev) => ({
+                open,
+                task: open ? prev.task : null,
+                autoSearch: open ? prev.autoSearch : undefined,
+                seed: open ? prev.seed : undefined,
+              }))
             }
             task={taskSheet.task}
+            seed={taskSheet.seed}
             magicRegex={config?.magic_regex ?? []}
             pluginDefaults={taskStore.pluginDefaults}
             searchReady={searchReady}

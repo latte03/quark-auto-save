@@ -4,11 +4,30 @@ import { searchShares } from "../../lib/api";
 import { Button } from "../../components/ui/button";
 import { Field, FieldLabel } from "../../components/ui/field";
 import { Input } from "../../components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "../../components/ui/select";
 import { SwitchField } from "../../components/SwitchField";
 import { PageSection } from "../../components/PageSection";
 import { useToast } from "../../components/ToastProvider";
 import { useAsyncAction } from "./useAsyncAction";
 import { useSettings } from "./SettingsContext";
+
+const PansouModeOptions = [
+  { value: "auto", label: "自动（跟随服务端）" },
+  { value: "embedded", label: "内置（需服务端支持）" },
+  { value: "remote", label: "远程（remote）" },
+] as const;
+
+/** 服务端可能把提示下发成数组，也可能只给一条字符串。 */
+function pansouNotices(value: string[] | string | undefined): string[] {
+  if (!value) return [];
+  return Array.isArray(value) ? value : [value];
+}
 
 function SourceTextField({
   label,
@@ -42,6 +61,13 @@ export function SourceSection() {
   const { config, updateSource, detection } = useSettings();
   const notify = useToast();
   const [testing, runTest] = useAsyncAction();
+  const modeId = useId();
+  const pansouMode =
+    config.source.pansou.mode === "embedded" ||
+    config.source.pansou.mode === "remote"
+      ? config.source.pansou.mode
+      : "auto";
+  const notices = pansouNotices(config.source.pansou.notices);
 
   const testSearch = () =>
     runTest(async () => {
@@ -142,12 +168,47 @@ export function SourceSection() {
               updateSource("pansou", "enable", checked)
             }
           />
-          <SourceTextField
-            label="服务器"
-            mono
-            value={config.source.pansou.server}
-            onChange={(next) => updateSource("pansou", "server", next)}
-          />
+          <div className="grid gap-2 md:grid-cols-2">
+            <SourceTextField
+              label="服务器"
+              mono
+              value={config.source.pansou.server}
+              onChange={(next) => updateSource("pansou", "server", next)}
+            />
+            <Field>
+              <FieldLabel htmlFor={modeId}>运行模式</FieldLabel>
+              <Select
+                value={pansouMode}
+                items={PansouModeOptions}
+                onValueChange={(value) =>
+                  // 空串表示「跟随服务端」，不改变后端 config 结构。
+                  updateSource("pansou", "mode", value === "auto" ? "" : value)
+                }
+              >
+                <SelectTrigger id={modeId} className="h-8" aria-label="PanSou 运行模式">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {PansouModeOptions.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          </div>
+          <p className="mt-1 text-[12px] leading-4 text-muted-ink">
+            「内置」在 QAS 进程内直接搜索，省掉一个容器；「远程」沿用今天的
+            HTTP 适配器。服务端不支持内置时会回退到远程。
+          </p>
+          {notices.length > 0 ? (
+            <div className="mt-2 space-y-1 rounded border border-line bg-panel px-2.5 py-1.5 text-[12px] text-muted-ink">
+              {notices.map((notice, index) => (
+                <div key={`${index}-${notice}`}>{notice}</div>
+              ))}
+            </div>
+          ) : null}
         </div>
       </div>
     </PageSection>

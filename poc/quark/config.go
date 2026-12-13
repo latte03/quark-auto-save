@@ -31,6 +31,22 @@ type TaskDownload struct {
 	Overwrite bool   `json:"overwrite,omitempty"`
 }
 
+// Verify modes for Task.Verify. An existing local file is enough by default
+// ("name"); "size" also compares the cloud size, so a truncated download or a
+// re-uploaded episode is not mistaken for a finished one.
+const (
+	VerifyName = "name"
+	VerifySize = "size"
+)
+
+// Refresh modes for Task.Refresh. "missing" is the behaviour that predates
+// P0-4: only files without a local copy are fetched. "update" replaces a local
+// file whose size no longer matches the cloud copy.
+const (
+	RefreshMissing = "missing"
+	RefreshUpdate  = "update"
+)
+
 type Task struct {
 	TaskName               string
 	ShareURL               string
@@ -49,17 +65,31 @@ type Task struct {
 	UpdateSubdir           string
 	UpdateSubdirResaveMode bool
 	IgnoreExtension        bool
+	// Verify and Refresh judge an existing local copy before it is fetched
+	// again. Empty means the defaults (name / missing) and is never written
+	// back, so a config.json that never had these keys keeps its exact bytes.
+	Verify  string
+	Refresh string
+	// Episodes limits which episodes are transferred, e.g. "11,17,18,24-51".
+	// Empty means "everything the pattern matches", the behaviour that
+	// predates P2-1, and is never written back.
+	Episodes string
+	// Resave replaces a destination file that already has the final name: the
+	// old copy is deleted, then the leaf is transferred again. Off by default
+	// and never written back unless it is on, so every existing task keeps
+	// skipping files it already has.
+	Resave bool
 	// DownloadOnly turns the task into a cloud-to-NAS sync: SavePath is the
 	// cloud source directory and no share transfer happens.
 	DownloadOnly bool
 	// Disabled pauses a task: it leaves the scheduler and "run everything",
 	// but can still be run by hand.
-	Disabled    bool
-	ShareURLBan string
-	LocalDownload          *TaskDownload
-	Addition               json.RawMessage
-	raw                    map[string]json.RawMessage
-	order                  []string
+	Disabled      bool
+	ShareURLBan   string
+	LocalDownload *TaskDownload
+	Addition      json.RawMessage
+	raw           map[string]json.RawMessage
+	order         []string
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -367,6 +397,10 @@ func (t *Task) UnmarshalJSON(data []byte) error {
 	t.OnceDoneAt = stringField(m, "once_done_at")
 	t.IgnoreExtension = boolField(m, "ignore_extension")
 	t.UpdateSubdirResaveMode = boolField(m, "update_subdir_resave_mode")
+	t.Verify = stringField(m, "verify")
+	t.Refresh = stringField(m, "refresh")
+	t.Episodes = stringField(m, "episodes")
+	t.Resave = boolField(m, "resave")
 	t.DownloadOnly = boolField(m, "download_only")
 	t.Disabled = boolField(m, "disabled")
 	t.Addition = m["addition"]
@@ -411,6 +445,12 @@ func (t *Task) MarshalJSON() ([]byte, error) {
 	setBool(m, "update_subdir_resave_mode", t.UpdateSubdirResaveMode)
 	setBool(m, "download_only", t.DownloadOnly)
 	setBool(m, "disabled", t.Disabled)
+	// setString writes nothing while the value is empty and the key was never
+	// in the file, which keeps old configs byte-identical.
+	setString(m, "verify", t.Verify)
+	setString(m, "refresh", t.Refresh)
+	setString(m, "episodes", t.Episodes)
+	setBool(m, "resave", t.Resave)
 	// Empty values are dropped so switching back to the scheduled mode does
 	// not leave stale keys in the config.
 	if t.Mode != "" {
@@ -482,11 +522,48 @@ func (t *Task) HasRunWeek() bool { return t.runWeekSet }
 // IsOnce marks tasks that run a single time and never join the scheduler.
 func (t *Task) IsOnce() bool { return t.Mode == "once" }
 
+// VerifyMode returns the verification mode in effect. A missing or unknown
+// value means "name", so every config written before P0-4 keeps its meaning.
+func (t *Task) VerifyMode() string {
+	if t.Verify == VerifySize {
+		return VerifySize
+	}
+	return VerifyName
+}
+
+// RefreshMode returns the refresh mode in effect; unknown values mean
+// "missing", the behaviour that predates P0-4.
+func (t *Task) RefreshMode() string {
+	if t.Refresh == RefreshUpdate {
+		return RefreshUpdate
+	}
+	return RefreshMissing
+}
+
+// ComparesSize reports whether this task compares file sizes at all. With the
+// defaults an existing name is enough and no size is read.
+func (t *Task) ComparesSize() bool {
+	return t.VerifyMode() == VerifySize || t.RefreshMode() == RefreshUpdate
+}
+
 // NormalizeMode drops unknown values so only "once" changes the schedule.
 func (t *Task) NormalizeMode() {
 	if t.Mode != "once" {
 		t.Mode = ""
 	}
+}
+
+// ClearSchedule drops every scheduling field, so a task copied from a template
+// runs right now instead of inheriting the template's weekday or end date.
+// It is used by the upgrade endpoint, which builds a temporary task for an
+// immediate manual run: an expired enddate must not skip it.
+func (t *Task) ClearSchedule() {
+	t.RemoveFields("enddate", "runweek", "runtime")
+	t.EndDate = ""
+	t.RunWeek = nil
+	t.runWeekSet = false
+	t.RunTime = nil
+	t.runTimeSet = false
 }
 
 // OnceFinished reports a one-shot task that already completed a real run.

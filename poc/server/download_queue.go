@@ -4,12 +4,16 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"qas-poc/notify"
 	"qas-poc/quark"
 )
 
@@ -17,6 +21,23 @@ type downloadItem struct {
 	RelPath string
 	FID     string
 	Size    int64
+}
+
+// Per-file states of the detailed view. "pending" is the state of an item the
+// worker has not finished yet, including one that was interrupted by a pause.
+const (
+	itemPending = "pending"
+	itemDone    = "done"
+	itemSkipped = "skipped"
+	itemFailed  = "failed"
+)
+
+// downloadItemView is one file of a batch, only returned in the detailed view.
+type downloadItemView struct {
+	Rel   string `json:"rel"`
+	FID   string `json:"fid"`
+	Size  int64  `json:"size"`
+	State string `json:"state"`
 }
 
 // downloadJob is one task's local download batch; it moves through
@@ -64,6 +85,15 @@ type downloadJob struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
 	pendingItems []downloadItem
+
+	// itemStates remembers how each file of the batch ended, so the detailed
+	// view can show it; guarded by mu.
+	itemStates map[string]string
+	// queuedAt orders batches in the persisted queue file.
+	queuedAt time.Time
+	// restored marks a batch the previous process left in downloads.json, so a
+	// failure at startup can say that it left the restore queue.
+	restored bool
 }
 
 type downloadJobView struct {
@@ -78,9 +108,14 @@ type downloadJobView struct {
 	Bytes      int64  `json:"bytes"`
 	TotalBytes int64  `json:"total_bytes"`
 	Speed      int64  `json:"speed"`
+	ETASeconds int64  `json:"eta_seconds,omitempty"`
+	QueuePos   int    `json:"queue_pos,omitempty"`
 	Message    string `json:"message,omitempty"`
 	StartedAt  string `json:"started_at,omitempty"`
 	FinishedAt string `json:"finished_at,omitempty"`
+	// Items is filled only for GET /api/downloads?detail=1; the plain list view
+	// keeps its old shape so existing clients do not grow a large payload.
+	Items []downloadItemView `json:"items,omitempty"`
 }
 
 type downloadQueue struct {
@@ -90,6 +125,25 @@ type downloadQueue struct {
 	queue  chan *downloadJob
 	logger *log.Logger
 	http   *http.Client
+
+	// inflight holds the dedup key (see fileKey) of every file a transfer is
+	// writing right now, whichever batch owns it; guarded by mu. Without it a
+	// second batch could start on the same target between the moment a batch
+	// became terminal and the moment its last goroutine returns.
+	inflight map[string]struct{}
+	// persistence state, see download_persist.go; guarded by mu where noted.
+	persistPath  string
+	persistWake  chan struct{}
+	persistStop  chan struct{}
+	persistDone  chan struct{}
+	persistDirty atomic.Bool
+	clientFor    func() *quark.Client
+
+	// alerts pushes the event-granularity notifications of a finished batch.
+	// alerts.go binds it at startup and run_exec re-binds it before every run, so
+	// a batch that ends after the run summary was pushed still reports; nil means
+	// "no event alerts".
+	alerts *notify.Emitter
 }
 
 func newDownloadQueue(logger *log.Logger) *downloadQueue {
@@ -110,23 +164,273 @@ func newDownloadQueue(logger *log.Logger) *downloadQueue {
 
 func (q *downloadQueue) Enqueue(job *downloadJob) string {
 	q.mu.Lock()
+	items := job.Items
+	original := len(items)
+	var blocked []blockedFile
+	if len(items) > 0 {
+		// Two batches writing the same target truncate each other's .part file
+		// and rename a broken file into place, so an entry another batch has not
+		// finished yet is dropped here - before it can reach the disk.
+		items, blocked = q.filterAvailableLocked(job.Root, items)
+		if len(items) == 0 {
+			q.mu.Unlock()
+			q.logBlocked(job.TaskName, blocked, original, 0)
+			return ""
+		}
+		job.mu.Lock()
+		job.Items = items
+		job.TotalBytes = batchBytes(items)
+		job.mu.Unlock()
+	}
 	// A second run of the same task while its batch is still waiting would
 	// otherwise show up as its own job and race the first one for the same
 	// files; fold the new items into the queued batch instead.
 	if existing := q.queuedJobForLocked(job); existing != nil {
+		// Absorbing under q.mu keeps two concurrent enqueues from adding the
+		// same file to the same batch: the filter above only sees Items that
+		// are already committed.
+		existing.absorb(items)
 		q.mu.Unlock()
-		existing.absorb(job.Items)
+		q.logBlocked(job.TaskName, blocked, original, len(items))
+		q.persistSoon()
 		return existing.ID
 	}
 	job.ID = fmt.Sprintf("dl-%d", time.Now().UnixNano())
+	job.mu.Lock()
 	job.status = "queued"
+	job.queuedAt = time.Now()
 	job.pendingItems = append([]downloadItem(nil), job.Items...)
+	job.mu.Unlock()
 	q.jobs[job.ID] = job
 	q.order = append(q.order, job.ID)
 	q.mu.Unlock()
+	q.logBlocked(job.TaskName, blocked, original, len(items))
 	job.inQueue.Store(true)
+	q.persistSoon()
 	q.queue <- job
 	return job.ID
+}
+
+// itemFinished reports whether a file of a batch was already dealt with, so
+// another batch may take it over: "done" and "skipped" mean the file is on disk,
+// "failed" means this batch will not retry it.
+func itemFinished(state string) bool {
+	switch state {
+	case itemDone, itemSkipped, itemFailed:
+		return true
+	}
+	return false
+}
+
+// blockedFile is one entry Enqueue refused, remembered together with the batch
+// that is still working on it so the log line can name it.
+type blockedFile struct {
+	rel   string
+	owner string
+	state string
+}
+
+// logBlocked explains every dropped entry. A user who queued twelve episodes
+// and got nine downloads must be able to tell from the log what happened to the
+// other three and which batch is responsible.
+func (q *downloadQueue) logBlocked(taskName string, blocked []blockedFile, original, accepted int) {
+	if len(blocked) == 0 {
+		return
+	}
+	for _, entry := range blocked {
+		if entry.owner == "" {
+			q.logf("⚠ 跳过 %s：同名文件正在其它批次中传输", entry.rel)
+			continue
+		}
+		q.logf("⚠ 跳过 %s：已由批次 %s 处理（状态 %s）", entry.rel, entry.owner, entry.state)
+	}
+	q.logf("⤵ 下载批次 %s：%d 个文件中 %d 个已在其它批次中，本次实际使用 %d 个",
+		taskName, original, len(blocked), accepted)
+}
+
+// fileKey is the dedup identity of a queued file: its absolute target path, so
+// two batches that reach the same file through different task roots collide.
+// It mirrors the path transfer() writes to, so "same key" really means "same
+// .part file".
+func fileKey(root, rel string) (string, bool) {
+	clean, ok := safeRelPath(rel)
+	if !ok {
+		return "", false
+	}
+	return filepath.Clean(filepath.Join(filepath.Clean(root), clean)), true
+}
+
+// activeClaim is the batch that still owes a file, as reported by the skip log.
+type activeClaim struct {
+	jobID string
+	state string
+}
+
+// activeClaimsLocked maps the files unfinished batches still have to transfer
+// onto their owner. Files a batch already finished are left out on purpose: an
+// overwrite batch (refresh=update) is allowed to take such a file over, and
+// dropping it forever would make "重下这一集" impossible.
+// The caller holds q.mu.
+func (q *downloadQueue) activeClaimsLocked() map[string]activeClaim {
+	claims := map[string]activeClaim{}
+	for _, id := range q.order {
+		job, ok := q.jobs[id]
+		if !ok {
+			continue
+		}
+		switch job.currentStatus() {
+		case "done", "failed", "canceled":
+			continue
+		}
+		job.mu.Lock()
+		root := job.Root
+		for _, item := range job.Items {
+			state := job.itemStates[item.RelPath]
+			if itemFinished(state) {
+				continue
+			}
+			key, ok := fileKey(root, item.RelPath)
+			if !ok {
+				continue
+			}
+			if _, taken := claims[key]; !taken {
+				claims[key] = activeClaim{jobID: job.ID, state: itemPending}
+			}
+		}
+		job.mu.Unlock()
+	}
+	return claims
+}
+
+// filterAvailableLocked drops the entries another batch still owes or is writing
+// right now, and reports them with their owner. The caller holds q.mu.
+func (q *downloadQueue) filterAvailableLocked(root string, items []downloadItem) ([]downloadItem, []blockedFile) {
+	claims := q.activeClaimsLocked()
+	kept := make([]downloadItem, 0, len(items))
+	var blocked []blockedFile
+	for _, item := range items {
+		key, ok := fileKey(root, item.RelPath)
+		if !ok {
+			// An unusable path is rejected by transfer with its own message.
+			kept = append(kept, item)
+			continue
+		}
+		if claim, busy := claims[key]; busy {
+			blocked = append(blocked, blockedFile{rel: item.RelPath, owner: claim.jobID, state: claim.state})
+			continue
+		}
+		if _, busy := q.inflight[key]; busy {
+			// A reservation can outlive the status of its batch for a moment (a
+			// failing batch keeps the last transfers running), so the owner is
+			// looked up instead of being reported as anonymous.
+			owner, state := q.ownerOfLocked(key)
+			blocked = append(blocked, blockedFile{rel: item.RelPath, owner: owner, state: state})
+			continue
+		}
+		kept = append(kept, item)
+	}
+	return kept, blocked
+}
+
+// ownerOfLocked names the batch that still owes the file behind key and reports
+// the state it is in. The caller holds q.mu.
+func (q *downloadQueue) ownerOfLocked(key string) (string, string) {
+	for _, id := range q.order {
+		job, ok := q.jobs[id]
+		if !ok {
+			continue
+		}
+		job.mu.Lock()
+		root := job.Root
+		for _, item := range job.Items {
+			itemKey, ok := fileKey(root, item.RelPath)
+			if !ok || itemKey != key {
+				continue
+			}
+			state := job.itemStates[item.RelPath]
+			if itemFinished(state) {
+				continue
+			}
+			job.mu.Unlock()
+			return job.ID, itemPending
+		}
+		job.mu.Unlock()
+	}
+	return "", ""
+}
+
+// ownerOfFile is the unguarded entry point for the transfer loop's own skip log.
+func (q *downloadQueue) ownerOfFile(root, rel string) (string, string) {
+	key, ok := fileKey(root, rel)
+	if !ok {
+		return "", ""
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.ownerOfLocked(key)
+}
+
+// claimFile reserves a file for one transfer and reports false when another
+// batch is writing it right now. The check at take time closes the window
+// between "was filtered when queued" and "worker starts it".
+func (q *downloadQueue) claimFile(root, rel string) (string, bool) {
+	key, ok := fileKey(root, rel)
+	if !ok {
+		// An unusable path is rejected by transfer with its own message.
+		return "", true
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.inflight == nil {
+		q.inflight = map[string]struct{}{}
+	}
+	if _, busy := q.inflight[key]; busy {
+		return "", false
+	}
+	q.inflight[key] = struct{}{}
+	return key, true
+}
+
+func (q *downloadQueue) releaseFile(key string) {
+	if key == "" {
+		return
+	}
+	q.mu.Lock()
+	delete(q.inflight, key)
+	q.mu.Unlock()
+}
+
+// releaseJobKeys forgets every reservation of one batch once the worker is done
+// with it, so a reservation that a failed transfer forgot cannot block a file
+// for the rest of the process.
+func (q *downloadQueue) releaseJobKeys(job *downloadJob) {
+	job.mu.Lock()
+	root := job.Root
+	items := make([]downloadItem, 0, len(job.Items)+len(job.pendingItems))
+	items = append(items, job.Items...)
+	items = append(items, job.pendingItems...)
+	job.mu.Unlock()
+
+	q.mu.Lock()
+	for _, item := range items {
+		if key, ok := fileKey(root, item.RelPath); ok {
+			delete(q.inflight, key)
+		}
+	}
+	q.mu.Unlock()
+}
+
+// batchBytes sums the sizes of a batch; a single unknown size makes the total
+// unknown, because the UI divides by it to show progress.
+func batchBytes(items []downloadItem) int64 {
+	var total int64
+	for _, item := range items {
+		if item.Size <= 0 {
+			return 0
+		}
+		total += item.Size
+	}
+	return total
 }
 
 // queuedJobForLocked returns the not-yet-started job of the same task and root
@@ -178,7 +482,6 @@ func (q *downloadQueue) get(id string) *downloadJob {
 // them. Queued, running and paused jobs stay.
 func (q *downloadQueue) ClearFinished() int {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	kept := q.order[:0]
 	removed := 0
 	for _, id := range q.order {
@@ -195,6 +498,10 @@ func (q *downloadQueue) ClearFinished() int {
 		}
 	}
 	q.order = kept
+	q.mu.Unlock()
+	if removed > 0 {
+		q.persistSoon()
+	}
 	return removed
 }
 
@@ -208,6 +515,7 @@ func (q *downloadQueue) Pause(id string) bool {
 	switch job.currentStatus() {
 	case "queued", "running":
 		job.pause()
+		q.persistSoon()
 		return true
 	}
 	return false
@@ -222,11 +530,13 @@ func (q *downloadQueue) Resume(id string) bool {
 	// cleared flag itself (see settle) and continues the same run, so only
 	// enqueue when no worker owns the job.
 	if job.clearPause() {
+		q.persistSoon()
 		return true
 	}
 	if job.inQueue.CompareAndSwap(false, true) {
 		q.queue <- job
 	}
+	q.persistSoon()
 	return true
 }
 
@@ -243,8 +553,9 @@ func (q *downloadQueue) Cancel(id string) bool {
 	job.cancelRun()
 	if status != "running" {
 		job.markFinished("canceled")
-		job.notifyFinish("canceled")
+		q.finishJob(job, "canceled")
 	}
+	q.persistSoon()
 	return true
 }
 
@@ -252,6 +563,10 @@ func (q *downloadQueue) worker() {
 	for job := range q.queue {
 		job.inQueue.Store(false)
 		q.run(job)
+		// Every transfer of the batch has returned by now, so the reservations
+		// it held can be released as a whole.
+		q.releaseJobKeys(job)
+		q.persistSoon()
 		q.mu.Lock()
 		kept := q.order[:0]
 		for _, id := range q.order {
@@ -279,15 +594,34 @@ func (q *downloadQueue) worker() {
 }
 
 func (q *downloadQueue) Snapshot() []downloadJobView {
+	return q.snapshot(false)
+}
+
+// SnapshotDetail is the ?detail=1 form: same jobs, plus the per-file states and
+// the same counters, so one page can expand a batch without a second request.
+func (q *downloadQueue) SnapshotDetail() []downloadJobView {
+	return q.snapshot(true)
+}
+
+func (q *downloadQueue) snapshot(detail bool) []downloadJobView {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	views := make([]downloadJobView, 0, len(q.order))
+	// queue_pos is the 1-based place among the batches that still have work,
+	// in the order the worker will pick them up.
+	position := 0
 	for _, id := range q.order {
 		job, ok := q.jobs[id]
 		if !ok {
 			continue
 		}
-		views = append(views, job.view())
+		view := job.viewWithItems(detail)
+		switch view.Status {
+		case "queued", "running", "paused":
+			position++
+			view.QueuePos = position
+		}
+		views = append(views, view)
 	}
 	for i, j := 0, len(views)-1; i < j; i, j = i+1, j-1 {
 		views[i], views[j] = views[j], views[i]
@@ -480,7 +814,112 @@ func (j *downloadJob) notifyFinish(status string) {
 	}
 }
 
-func (j *downloadJob) view() downloadJobView {
+// bindAlerts installs the event-alert configuration on the queue. The queue owns
+// the one emitter of the process: the first call (at startup, see alerts.go)
+// creates it, later calls (one per run) only refresh the configuration, so two
+// emitters can never push the same event and the dedup memory survives.
+func (q *downloadQueue) bindAlerts(sender *notify.Sender, cfg notify.Config) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.alerts == nil {
+		q.alerts = notify.NewEmitter(sender, cfg)
+		return
+	}
+	q.alerts.Rebind(cfg)
+}
+
+func (q *downloadQueue) alertEmitter() *notify.Emitter {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.alerts
+}
+
+// finishJob marks a batch terminal, runs its OnFinish callback and raises the
+// event alert of that outcome. It is the single exit for a terminal status, so
+// a cancel or a failure path cannot forget the alert.
+func (q *downloadQueue) finishJob(job *downloadJob, status string) {
+	job.notifyFinish(status)
+	q.raiseEvent(job, status)
+}
+
+// raiseEvent pushes the event alert of one terminal batch: download_done,
+// download_failed and - when the batch failed because the storage space is
+// below the reserved threshold - disk_low. A canceled batch pushes nothing: the
+// user stopped it on purpose.
+func (q *downloadQueue) raiseEvent(job *downloadJob, status string) {
+	emitter := q.alertEmitter()
+	if emitter == nil {
+		return
+	}
+	view := job.view()
+	switch status {
+	case "done":
+		emitter.Emit(context.Background(), notify.EventDownloadDone, job.ID, downloadDoneBody(view))
+	case "failed":
+		// disk_low is the actionable half of a full-storage failure; the batch
+		// also reports download_failed, so a user who only wants "the batch
+		// broke" can filter the two types apart.
+		if reason := diskLowReason(view.Message); reason != "" {
+			emitter.Emit(context.Background(), notify.EventDiskLow, job.ID, diskLowBody(view, reason))
+		}
+		emitter.Emit(context.Background(), notify.EventDownloadFailed, job.ID, downloadFailedBody(view))
+	}
+}
+
+// diskLowMarker is the opening of the message ensureFreeSpace returns
+// (download_fs.go). The event layer must not change the queue core, so the
+// space check stays where it is and its message is recognized here; the test
+// TestDiskLowReasonMatchesEnsureFreeSpace fails if that wording changes.
+const diskLowMarker = "可用空间不足"
+
+// diskLowReason reports the available-space message when a batch failed because
+// the storage space was below the reserved threshold.
+func diskLowReason(message string) string {
+	if strings.Contains(message, diskLowMarker) {
+		return message
+	}
+	return ""
+}
+
+// downloadDoneBody describes a finished batch. The counters come from the same
+// view the UI shows, so a push and the queue panel never disagree.
+func downloadDoneBody(view downloadJobView) string {
+	var body strings.Builder
+	fmt.Fprintf(&body, "任务：%s\n目录：%s\n完成 %d，跳过 %d", view.TaskName, view.Root, view.Done, view.Skipped)
+	if view.Failed > 0 {
+		fmt.Fprintf(&body, "，失败 %d", view.Failed)
+	}
+	if view.Bytes > 0 {
+		fmt.Fprintf(&body, "\n已下载：%s", formatBytes(view.Bytes))
+	}
+	return body.String()
+}
+
+// downloadFailedBody describes a failed batch together with its reason.
+func downloadFailedBody(view downloadJobView) string {
+	reason := view.Message
+	if reason == "" {
+		reason = "未知原因，详见运行日志"
+	}
+	var body strings.Builder
+	fmt.Fprintf(&body, "任务：%s\n目录：%s\n原因：%s", view.TaskName, view.Root, reason)
+	if view.Done > 0 || view.Failed > 0 {
+		fmt.Fprintf(&body, "\n完成 %d，失败 %d", view.Done, view.Failed)
+	}
+	return body.String()
+}
+
+// diskLowBody says what to do about a full storage space.
+func diskLowBody(view downloadJobView, reason string) string {
+	return fmt.Sprintf("任务：%s\n目录：%s\n%s\n请清理空间或调低「最小剩余空间」后重试", view.TaskName, view.Root, reason)
+}
+
+func (j *downloadJob) view() downloadJobView { return j.viewWithItems(false) }
+
+// viewWithItems builds the JSON view. detail adds the per-file states that
+// GET /api/downloads?detail=1 exposes; it is skipped for the plain list because
+// a big batch would otherwise repeat its whole file list on every poll.
+func (j *downloadJob) viewWithItems(detail bool) downloadJobView {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	view := downloadJobView{
@@ -501,6 +940,28 @@ func (j *downloadJob) view() downloadJobView {
 	if j.status == "running" && !j.lastRead.IsZero() && time.Since(j.lastRead) < 5*time.Second {
 		view.Speed = j.speed
 	}
+	// A remaining time derived from a speed that was not shown would be a guess,
+	// so it is only offered together with a trustworthy speed.
+	if view.Speed > 0 && view.TotalBytes > 0 {
+		if remaining := view.TotalBytes - view.Bytes; remaining > 0 {
+			view.ETASeconds = int64(math.Ceil(float64(remaining) / float64(view.Speed)))
+		}
+	}
+	if detail {
+		view.Items = make([]downloadItemView, 0, len(j.Items))
+		for _, item := range j.Items {
+			state := j.itemStates[item.RelPath]
+			if state == "" {
+				state = itemPending
+			}
+			view.Items = append(view.Items, downloadItemView{
+				Rel:   item.RelPath,
+				FID:   item.FID,
+				Size:  item.Size,
+				State: state,
+			})
+		}
+	}
 	if !j.started.IsZero() {
 		view.StartedAt = j.started.Format(time.RFC3339)
 	}
@@ -508,6 +969,43 @@ func (j *downloadJob) view() downloadJobView {
 		view.FinishedAt = j.finished.Format(time.RFC3339)
 	}
 	return view
+}
+
+// setItemState records how one file of the batch ended. It is called from the
+// execute loop, which is the only place that knows a transfer's outcome; the
+// transfer itself stays unaware of the view.
+func (j *downloadJob) setItemState(rel, state string) {
+	j.mu.Lock()
+	if j.itemStates == nil {
+		j.itemStates = map[string]string{}
+	}
+	j.itemStates[rel] = state
+	j.mu.Unlock()
+}
+
+// itemStateOf maps a transfer outcome onto the detailed view state.
+func itemStateOf(result transferResult) string {
+	switch result {
+	case transferDone:
+		return itemDone
+	case transferSkipped:
+		return itemSkipped
+	case transferFailed:
+		return itemFailed
+	}
+	// Interrupted: the item goes back to the queue and runs again on resume.
+	return itemPending
+}
+
+// logRestoredFailure tells the user that a batch the previous process left in
+// the queue is gone now: a finished batch is dropped from downloads.json, so the
+// only way back is a new task run. Without this line a storage space that is not
+// mounted yet at boot looks like a queue that silently vanished.
+func (q *downloadQueue) logRestoredFailure(job *downloadJob) {
+	if !job.restored {
+		return
+	}
+	q.logf("✗ 恢复的下载批次 %s 已从待恢复队列移除，需重新运行任务才会再次入队", job.TaskName)
 }
 
 // claimStart marks the job as owned by the worker and reports whether it must
@@ -536,7 +1034,7 @@ func (q *downloadQueue) run(job *downloadJob) {
 	}
 	if job.isCanceled() {
 		job.markFinished("canceled")
-		job.notifyFinish("canceled")
+		q.finishJob(job, "canceled")
 		return
 	}
 
@@ -547,8 +1045,24 @@ func (q *downloadQueue) run(job *downloadJob) {
 	if message := q.prepare(job); message != "" {
 		job.fail(message)
 		q.logf("✗ 下载 %s：%s", job.TaskName, message)
+		q.logRestoredFailure(job)
 		job.markFinished("failed")
-		job.notifyFinish("failed")
+		q.finishJob(job, "failed")
+		return
+	}
+	// A batch restored from downloads.json carries no cloud client: it is built
+	// from the cookie the console has now, or the batch fails visibly instead of
+	// panicking on a nil client in the transfer.
+	if job.Client == nil {
+		job.Client = q.resolveClient()
+	}
+	if job.Client == nil {
+		message := "未配置 Cookie，无法继续下载：请在设置里填写 Cookie 后重试"
+		job.fail(message)
+		q.logf("✗ 下载 %s：%s", job.TaskName, message)
+		q.logRestoredFailure(job)
+		job.markFinished("failed")
+		q.finishJob(job, "failed")
 		return
 	}
 
@@ -574,10 +1088,10 @@ func (q *downloadQueue) run(job *downloadJob) {
 			view := job.view()
 			q.logf("⬇ 下载结束 %s：完成 %d，跳过 %d，失败 %d，%s",
 				job.TaskName, view.Done, view.Skipped, view.Failed, formatBytes(view.Bytes))
-			job.notifyFinish("done")
+			q.finishJob(job, "done")
 			return
 		default:
-			job.notifyFinish(outcome)
+			q.finishJob(job, outcome)
 			return
 		}
 	}
@@ -608,6 +1122,18 @@ func (q *downloadQueue) prepare(job *downloadJob) string {
 	return ""
 }
 
+// resolveClient builds the cloud client for a restored batch from the cookie the
+// console has right now.
+func (q *downloadQueue) resolveClient() *quark.Client {
+	q.mu.Lock()
+	factory := q.clientFor
+	q.mu.Unlock()
+	if factory == nil {
+		return nil
+	}
+	return factory()
+}
+
 // execute drains the pending queue. Items interrupted by a pause are put back
 // so Resume retries them; the file's partial data makes that a continuation.
 func (q *downloadQueue) execute(job *downloadJob, ctx context.Context) {
@@ -636,9 +1162,24 @@ func (q *downloadQueue) execute(job *downloadJob, ctx context.Context) {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
+		// Re-check the file at take time: a batch queued a moment ago may have
+		// claimed this target in the meantime, and two writers on one .part
+		// file produce a broken final file.
+		key, claimed := q.claimFile(job.Root, item.RelPath)
+		if !claimed {
+			job.addSkipped()
+			job.setItemState(item.RelPath, itemSkipped)
+			if owner, state := q.ownerOfFile(job.Root, item.RelPath); owner != "" {
+				q.logf("⚠ 跳过 %s：已由批次 %s 处理（状态 %s）", item.RelPath, owner, state)
+			} else {
+				q.logf("⚠ 跳过 %s：同名文件正在其它批次中传输", item.RelPath)
+			}
+			continue
+		}
 		sem <- struct{}{}
 		if stopped() {
 			<-sem
+			q.releaseFile(key)
 			job.requeue(item)
 			break
 		}
@@ -648,7 +1189,10 @@ func (q *downloadQueue) execute(job *downloadJob, ctx context.Context) {
 			defer wait.Done()
 			defer job.inflight.Add(-1)
 			defer func() { <-sem }()
-			if result := q.transfer(job, ctx, entry); result == transferInterrupted &&
+			result := q.transfer(job, ctx, entry)
+			q.releaseFile(key)
+			job.setItemState(entry.RelPath, itemStateOf(result))
+			if result == transferInterrupted &&
 				!job.isCanceled() && !job.aborted.Load() {
 				// Paused transfers go back to the queue too: Resume continues
 				// them from the .part file instead of dropping the file.

@@ -211,6 +211,57 @@ func validateTask(task *quark.Task) error {
 			return fmt.Errorf("运行时间格式无效: %s（应为 HH:MM）", value)
 		}
 	}
+	if err := validateVerifyRefresh(task); err != nil {
+		return err
+	}
+	if strings.TrimSpace(task.Episodes) != "" {
+		// Bad segments are rejected here, at save time, with the offending
+		// segment quoted: a silently ignored "30-10" would save the wrong
+		// filter. Old config files still load; only the write path is strict.
+		if _, err := quark.ParseEpisodes(task.Episodes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// verifyValues and refreshValues are what a save may store. The accessors
+// (VerifyMode / RefreshMode) keep normalizing unknown values silently so a
+// config written before P0-4 still loads; this check only guards the API.
+var (
+	verifyValues  = []string{quark.VerifyName, quark.VerifySize}
+	refreshValues = []string{quark.RefreshMissing, quark.RefreshUpdate}
+)
+
+// quotedList renders the accepted values as `"name" / "size"`, so an error is
+// literally copy-pasteable into the config.
+func quotedList(values []string) string {
+	quoted := make([]string, len(values))
+	for index, value := range values {
+		quoted[index] = `"` + value + `"`
+	}
+	return strings.Join(quoted, " / ")
+}
+
+// validateVerifyRefresh rejects unknown verify/refresh values on POST/PUT.
+// "hash" gets its own wording: it is refused by design (a share listing carries
+// no md5/sha, so hashing means downloading the episode again).
+func validateVerifyRefresh(task *quark.Task) error {
+	verify := strings.TrimSpace(task.Verify)
+	switch verify {
+	case "", quark.VerifyName, quark.VerifySize:
+	default:
+		if verify == "hash" {
+			return fmt.Errorf("verify 不支持 \"hash\"：分享列表没有 md5/sha，校验等于重新下载（见 P0-4），请改用 %s", quotedList(verifyValues))
+		}
+		return fmt.Errorf("verify 只支持 %s（当前为 %q）", quotedList(verifyValues), verify)
+	}
+	refresh := strings.TrimSpace(task.Refresh)
+	switch refresh {
+	case "", quark.RefreshMissing, quark.RefreshUpdate:
+	default:
+		return fmt.Errorf("refresh 只支持 %s（当前为 %q）", quotedList(refreshValues), refresh)
+	}
 	return nil
 }
 

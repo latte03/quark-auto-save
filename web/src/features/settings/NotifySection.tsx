@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { Bell, Loader2, Plus, Trash2 } from "lucide-react";
+import { Bell, Check, Loader2, Plus, Trash2 } from "lucide-react";
 import { testNotify } from "../../lib/api";
+import { cn } from "../../lib/utils";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import {
@@ -13,6 +14,14 @@ import {
 import { PageSection } from "../../components/PageSection";
 import { useToast } from "../../components/ToastProvider";
 import { isSecret, pushLabels } from "./constants";
+import {
+  applyEvents,
+  canUncheckEvent,
+  channelEntries,
+  EVENTS_KEY,
+  NOTIFY_EVENTS,
+  selectedEvents,
+} from "./notifyEvents";
 import { useAsyncAction } from "./useAsyncAction";
 import { useSettings } from "./SettingsContext";
 
@@ -22,6 +31,21 @@ export function NotifySection() {
   const [newChannel, setNewChannel] = useState("");
   const [testing, runTest] = useAsyncAction();
   const [notifyLog, setNotifyLog] = useState("");
+  // events 不是推送渠道：渠道列表单独算，事件订阅单独一块控件。
+  const channels = channelEntries(config.push_config);
+  const events = selectedEvents(config.push_config[EVENTS_KEY]);
+  const allEventsOn = events.length === NOTIFY_EVENTS.length;
+
+  const toggleEvent = (key: string) => {
+    const next = events.includes(key)
+      ? events.filter((item) => item !== key)
+      : [...events, key];
+    if (next.length === 0) return;
+    setConfig((prev) => ({
+      ...prev,
+      push_config: applyEvents(prev.push_config, next),
+    }));
+  };
 
   const handleTest = () =>
     runTest(async () => {
@@ -48,12 +72,12 @@ export function NotifySection() {
       id="settings-notify"
       className="overflow-visible"
       title="通知"
-      description="任务结束、签到结果与失效提醒统一汇总；支持多渠道并行推送。"
+      description="任务结束、签到结果与失效提醒统一汇总；支持多渠道并行推送，并按事件订阅。"
       action={
         <Button
           variant="secondary"
           size="sm"
-          disabled={testing || Object.keys(config.push_config).length === 0}
+          disabled={testing || channels.length === 0}
           onClick={() => void handleTest()}
         >
           {testing ? (
@@ -65,9 +89,56 @@ export function NotifySection() {
         </Button>
       }
     >
-      {Object.keys(config.push_config).length > 0 ? (
+      {/* 事件订阅：与渠道列表平级但独立的一块，全选＝跟随默认（不写死名单）。 */}
+      <div className="mb-2 rounded-md bg-line-soft/50 p-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[12px] font-medium text-ink">事件</span>
+          <span className="text-[12px] text-subtle">这些告警会推送到渠道</span>
+          {allEventsOn ? (
+            <span className="ml-auto font-mono text-[11px] text-subtle">
+              跟随默认
+            </span>
+          ) : null}
+        </div>
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          {NOTIFY_EVENTS.map((option) => {
+            const active = events.includes(option.value);
+            const locked = !canUncheckEvent(events, option.value);
+            return (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={active}
+                disabled={locked}
+                title={
+                  locked
+                    ? "至少要留一项：空名单在服务端等于「全开」"
+                    : `${option.value}`
+                }
+                onClick={() => toggleEvent(option.value)}
+                className={cn(
+                  "flex h-7 items-center gap-1 rounded-md px-2 text-[12px] transition-[background-color,color] duration-150 ease-out",
+                  active
+                    ? "bg-brand-soft font-medium text-brand-ink"
+                    : "text-muted-ink hover:bg-line-soft hover:text-ink",
+                  locked && "cursor-not-allowed opacity-60",
+                )}
+              >
+                {active ? <Check className="h-3 w-3" /> : null}
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+        <p className="mt-1.5 text-[12px] leading-4 text-muted-ink">
+          全选表示「跟随默认」：保存时不会写死事件名单，以后后端新增的事件会自动订阅。
+          至少要留一项——空名单在服务端等于全开。
+        </p>
+      </div>
+
+      {channels.length > 0 ? (
         <div className="space-y-1 rounded-md bg-line-soft/50 p-2">
-          {Object.entries(config.push_config).map(([key, value]) => (
+          {channels.map(([key, value]) => (
             <div key={key} className="flex items-center gap-3 px-1.5 py-1.5">
               <span className="w-[132px] shrink-0 text-[12px] font-medium text-ink">
                 {pushLabels[key] ?? key}

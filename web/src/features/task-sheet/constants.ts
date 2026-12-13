@@ -20,6 +20,17 @@ export const emptyTask: Task = {
 export const sectionTitle =
   "text-[13px] font-semibold uppercase tracking-[0.06em] text-ink";
 
+/** 面板文案集中在这里，编辑器与测试引用同一份，避免两处措辞漂移。 */
+export const episodesLabel = "只处理这些集";
+export const episodesPlaceholder = "例：11,17,18,24-51";
+export const episodesHint =
+  "留空＝全部集；无集号的文件会被剔除。支持单个集号与 24-51 这样的区间，逗号（中英文都行）分隔。格式由服务端保存时校验，写错会被拒绝并指出哪一段。";
+export const resaveLabel = "同名重存";
+export const resaveDescription =
+  "目标目录已有同名文件时，先删除再重存（不可撤销）。关闭时不重存，跳过已有同名文件。";
+export const resaveWarning =
+  "已开启：每次运行都会先删掉目标目录里的同名文件再重新转存，删掉的旧文件无法恢复。";
+
 export const pluginFieldLabels: Record<string, string> = {
   try_match: "按任务名匹配媒体库",
   media_id: "媒体库 ID",

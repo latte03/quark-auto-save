@@ -18,6 +18,31 @@ import (
 // up by listing the parent directory and matching the name, which is also how
 // the upstream Python client did it.
 func resolveFID(client *quark.Client, path, fid string) (string, error) {
+	return resolveFIDWith(clientLookup{client: client}, path, fid)
+}
+
+// fileLookup is the two upstream reads a path resolution needs. Single-file
+// handlers pass clientLookup (one call per lookup, exactly as before); the
+// batch endpoint injects a per-request cache so 200 files in one directory cost
+// one path_list plus one listing instead of 400 calls against the rate limit.
+type fileLookup interface {
+	pathFIDs(paths []string) ([]quark.PathFID, error)
+	lsDir(fid string) ([]quark.ShareFile, error)
+}
+
+type clientLookup struct{ client *quark.Client }
+
+func (l clientLookup) pathFIDs(paths []string) ([]quark.PathFID, error) {
+	return l.client.GetFids(paths)
+}
+
+func (l clientLookup) lsDir(fid string) ([]quark.ShareFile, error) {
+	return l.client.LsDir(fid)
+}
+
+// resolveFIDWith is resolveFID against an injectable lookup. The steps, error
+// messages and precedence are the single-file behaviour, unchanged.
+func resolveFIDWith(lookup fileLookup, path, fid string) (string, error) {
 	if value := strings.TrimSpace(fid); value != "" {
 		if value == "0" {
 			return "", errors.New("不能操作根目录")
@@ -38,7 +63,7 @@ func resolveFID(client *quark.Client, path, fid string) (string, error) {
 	parent, name := splitCloudPath(path)
 	parentFID := "0"
 	if parent != "/" {
-		items, err := client.GetFids([]string{parent})
+		items, err := lookup.pathFIDs([]string{parent})
 		if err != nil {
 			return "", err
 		}
@@ -53,7 +78,7 @@ func resolveFID(client *quark.Client, path, fid string) (string, error) {
 		}
 	}
 
-	entries, err := client.LsDir(parentFID)
+	entries, err := lookup.lsDir(parentFID)
 	if err != nil {
 		return "", err
 	}
@@ -126,6 +151,23 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// validateRenameName returns the user-facing message for an unusable name, or
+// "" when it may be sent to the API. The batch endpoint reuses it so one file
+// and a hundred files obey exactly the same rules.
+func validateRenameName(name string) string {
+	switch {
+	case name == "":
+		return "新名称不能为空"
+	case name == "." || name == "..":
+		return "新名称无效"
+	case strings.ContainsAny(name, "/\\"):
+		return "新名称不能包含路径分隔符"
+	case len([]byte(name)) > 255:
+		return "新名称过长"
+	}
+	return ""
+}
+
 func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Path string `json:"path"`
@@ -137,18 +179,8 @@ func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(request.Name)
-	switch {
-	case name == "":
-		writeError(w, http.StatusBadRequest, "新名称不能为空")
-		return
-	case name == "." || name == "..":
-		writeError(w, http.StatusBadRequest, "新名称无效")
-		return
-	case strings.ContainsAny(name, "/\\"):
-		writeError(w, http.StatusBadRequest, "新名称不能包含路径分隔符")
-		return
-	case len([]byte(name)) > 255:
-		writeError(w, http.StatusBadRequest, "新名称过长")
+	if message := validateRenameName(name); message != "" {
+		writeError(w, http.StatusBadRequest, message)
 		return
 	}
 	if !s.guardIdle(w) {

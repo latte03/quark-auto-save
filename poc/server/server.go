@@ -60,8 +60,8 @@ func New(opts Options) (*Server, error) {
 		opts:      opts,
 		newClient: quark.New,
 	}
-	server.downloads = newDownloadQueue(logger)
-	server.qr = newQRLogin(client, logger)
+	// The queue file lives next to the run logs, so the batches of the previous
+	// process can be restored before the console starts serving requests.
 	dataDir := opts.DataDir
 	if dataDir == "" {
 		dataDir = os.Getenv("TRIM_PKGVAR")
@@ -69,6 +69,20 @@ func New(opts Options) (*Server, error) {
 	if dataDir == "" {
 		dataDir = filepath.Dir(opts.ConfigPath)
 	}
+	server.downloads = newDownloadQueue(logger)
+	// 事件告警：队列是进程级的，恢复自 downloads.json 的批次（下一行）可能在任何
+	// 任务运行之前就 prepare 失败（存储空间还没挂载），所以先挂上告警配置；
+	// run_exec 之后按当次配置重挂，只刷新同一个 emitter，不会出现两份各推一次。
+	server.attachEventAlerts()
+	server.downloads.attachPersistence(filepath.Join(dataDir, downloadsFileName), func() *quark.Client {
+		// A restored batch has no client of its own; the console builds one from
+		// whatever cookie is configured now.
+		if cookies := server.store.Snapshot().Cookies; len(cookies) > 0 {
+			return server.clientFor(cookies[0])
+		}
+		return nil
+	})
+	server.qr = newQRLogin(client, logger)
 	server.runLogs = newRunLogStore(filepath.Join(dataDir, "runs"))
 	server.taskStats = newTaskStatsStore(filepath.Join(dataDir, "task_stats.json"))
 	server.runs.Logger = logger
@@ -153,6 +167,10 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST /api/share/detail", s.auth(s.handleShareDetail))
 	mux.HandleFunc("POST /api/rename/preview", s.auth(s.handleRenamePreview))
 	mux.HandleFunc("GET /api/search", s.auth(s.handleSearch))
+
+	// Routes added by other workstreams live in routes_extra.go so two agents
+	// never edit this file's route table at the same time.
+	s.registerExtraRoutes(mux)
 
 	mux.HandleFunc("/", s.handleStatic)
 	s.mux = mux

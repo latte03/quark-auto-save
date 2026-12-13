@@ -3,7 +3,14 @@ import type { Page } from "../lib/types";
 
 export type Route = { page: Page; runId: string | null };
 
-const PAGES: Page[] = ["overview", "tasks", "files", "runs", "settings"];
+export const PAGES: Page[] = [
+  "overview",
+  "tasks",
+  "search",
+  "files",
+  "runs",
+  "settings",
+];
 
 function parseHash(): Route {
   if (typeof window === "undefined") return { page: "overview", runId: null };

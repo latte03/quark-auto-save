@@ -22,6 +22,7 @@ import {
 const workspaceItems: { page: Page; label: string }[] = [
   { page: "overview", label: "总览" },
   { page: "tasks", label: "任务" },
+  { page: "search", label: "盘搜" },
   { page: "files", label: "文件" },
   { page: "runs", label: "运行记录" },
 ];

@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,12 +17,27 @@ type fakeAPI struct {
 	deletes   []map[string]any
 	taskPosts int
 	patches   []map[string]any
+	// queue and cloud batch/exploration payloads, recorded to prove which path
+	// and which query the tools actually hit.
+	downloadQueries []string
+	downloadOps     []string
+	batchBodies     []map[string]any
+	sharePosts      []fakePost
+}
+
+type fakePost struct {
+	path string
+	body map[string]any
 }
 
 func (f *fakeAPI) handler(t *testing.T) http.HandlerFunc {
 	t.Helper()
 	write := func(w http.ResponseWriter, data any) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": data})
+	}
+	writeError := func(w http.ResponseWriter, status int, message string) {
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": message})
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -76,6 +92,73 @@ func (f *fakeAPI) handler(t *testing.T) http.HandlerFunc {
 			f.patches = append(f.patches, body)
 			f.mu.Unlock()
 			write(w, map[string]any{"cookie": []string{"__pus=SECRET"}, "api_token": "SECRETTOKEN", "crontab": body["crontab"]})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/downloads":
+			f.mu.Lock()
+			f.downloadQueries = append(f.downloadQueries, r.URL.RawQuery)
+			f.mu.Unlock()
+			view := map[string]any{
+				"id": "dl-1", "task_name": "剧A", "status": "running",
+				"total": 2, "done": 1, "eta_seconds": 42, "queue_pos": 1,
+			}
+			if detailRequested := r.URL.Query().Get("detail"); detailRequested == "1" {
+				view["items"] = []map[string]any{
+					{"rel": "a.mp4", "fid": "f1", "size": 100, "state": "done"},
+					{"rel": "b.mp4", "fid": "f2", "size": 200, "state": "pending"},
+				}
+			}
+			write(w, map[string]any{"jobs": []map[string]any{view}})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/downloads/"):
+			action := strings.TrimPrefix(r.URL.Path, "/api/downloads/")
+			f.mu.Lock()
+			f.downloadOps = append(f.downloadOps, action)
+			f.mu.Unlock()
+			if action == "clear" {
+				write(w, map[string]any{"removed": 2})
+				return
+			}
+			// Unknown batch or a state that does not support the verb: the real
+			// console answers 404 with this exact wording.
+			if action != "dl-1/pause" && action != "dl-1/resume" && action != "dl-1/cancel" {
+				writeError(w, http.StatusNotFound, "下载任务不存在或当前状态不支持该操作")
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/files/batch":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.mu.Lock()
+			f.batchBodies = append(f.batchBodies, body)
+			f.mu.Unlock()
+			if body["op"] == "delete" && body["confirm"] != true {
+				writeError(w, http.StatusBadRequest, "删除需要显式确认")
+				return
+			}
+			write(w, map[string]any{
+				"op": body["op"], "total": 1, "succeeded": 1, "failed": 0,
+				"results": []map[string]any{{"index": 0, "path": "/a.mp4", "ok": true}},
+			})
+		case r.Method == http.MethodPost && (r.URL.Path == "/api/share/tree" || r.URL.Path == "/api/share/summary"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.mu.Lock()
+			f.sharePosts = append(f.sharePosts, fakePost{path: r.URL.Path, body: body})
+			f.mu.Unlock()
+			if body["pdir_fid"] != "" && body["startfid"] != "" && body["pdir_fid"] != body["startfid"] {
+				writeError(w, http.StatusBadRequest, "pdir_fid 与 startfid 冲突，请只保留一个位置来源")
+				return
+			}
+			if r.URL.Path == "/api/share/tree" {
+				write(w, map[string]any{
+					"title": "剧A", "fid": "d1", "depth": body["depth"], "nodes": 3, "truncated": false,
+					"tree": map[string]any{"name": "剧A", "fid": "d1", "is_dir": true},
+				})
+				return
+			}
+			write(w, map[string]any{
+				"title": "剧A", "file_count": 3, "episode_count": 2, "missing_episodes": []int{2},
+				"size_distribution": map[string]any{"min": 100, "median": 150, "max": 200, "total": 300},
+				"has_archive":       true, "truncated": false,
+			})
 		default:
 			t.Errorf("unexpected API call %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -440,5 +523,341 @@ func TestHandlerClientUsesInProcessMux(t *testing.T) {
 	status := resultText(t, callTool(t, server, "get_status", nil))
 	if !strings.Contains(status, "task_count") {
 		t.Fatalf("status = %s", status)
+	}
+}
+
+// ---------- download queue / batch / share exploration tools ----------
+
+func toolCatalog(t *testing.T, server *Server) map[string]map[string]any {
+	t.Helper()
+	response := server.Handle(context.Background(), rpcRequest{ID: json.RawMessage(`1`), Method: "tools/list"})
+	result, _ := response.Result.(map[string]any)
+	tools, _ := result["tools"].([]map[string]any)
+	catalog := make(map[string]map[string]any, len(tools))
+	for _, tool := range tools {
+		catalog[tool["name"].(string)] = tool
+	}
+	return catalog
+}
+
+func schemaOf(t *testing.T, catalog map[string]map[string]any, name string) map[string]any {
+	t.Helper()
+	tool := catalog[name]
+	if tool == nil {
+		t.Fatalf("missing tool %s", name)
+	}
+	schema, ok := tool["inputSchema"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s inputSchema = %#v", name, tool["inputSchema"])
+	}
+	return schema
+}
+
+func schemaProperty(t *testing.T, schema map[string]any, key string) map[string]any {
+	t.Helper()
+	props, _ := schema["properties"].(map[string]any)
+	prop, ok := props[key].(map[string]any)
+	if !ok {
+		t.Fatalf("property %q missing from %#v", key, props)
+	}
+	return prop
+}
+
+func hasRequired(schema map[string]any, key string) bool {
+	switch typed := schema["required"].(type) {
+	case []string:
+		for _, item := range typed {
+			if item == key {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range typed {
+			if fmt.Sprint(item) == key {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestToolsListExposesDownloadBatchAndShareTools(t *testing.T) {
+	server, _, _ := newTestServer(t, false)
+	catalog := toolCatalog(t, server)
+	// 22 existing tools + the 8 this workstream adds.
+	if len(catalog) != 30 {
+		t.Fatalf("tool count = %d, want 30", len(catalog))
+	}
+	for _, name := range []string{
+		"get_status", "list_tasks", "run_tasks", "delete_file", "add_task", "notify_test",
+		"list_downloads", "pause_download", "resume_download", "cancel_download", "clear_downloads",
+		"batch_files", "share_tree", "share_summary",
+	} {
+		if catalog[name] == nil {
+			t.Fatalf("missing tool %s", name)
+		}
+	}
+	for _, tool := range catalog {
+		if description, _ := tool["description"].(string); description == "" {
+			t.Fatalf("tool %v has no description", tool["name"])
+		}
+	}
+
+	downloads := schemaOf(t, catalog, "list_downloads")
+	if hasRequired(downloads, "detail") {
+		t.Fatalf("list_downloads must not require detail")
+	}
+	if kind := schemaProperty(t, downloads, "detail")["type"]; kind != "boolean" {
+		t.Fatalf("list_downloads detail type = %v", kind)
+	}
+
+	for _, name := range []string{"pause_download", "resume_download", "cancel_download"} {
+		schema := schemaOf(t, catalog, name)
+		if !hasRequired(schema, "id") {
+			t.Fatalf("%s must require id: %#v", name, schema)
+		}
+		if kind := schemaProperty(t, schema, "id")["type"]; kind != "string" {
+			t.Fatalf("%s id type = %v", name, kind)
+		}
+	}
+
+	batch := schemaOf(t, catalog, "batch_files")
+	for _, key := range []string{"op", "items"} {
+		if !hasRequired(batch, key) {
+			t.Fatalf("batch_files must require %s: %#v", key, batch)
+		}
+	}
+	opSchema := schemaProperty(t, batch, "op")
+	enum, _ := opSchema["enum"].([]string)
+	if len(enum) != 4 || enum[0] != "delete" || enum[3] != "copy" {
+		t.Fatalf("batch_files op enum = %#v", opSchema["enum"])
+	}
+	if kind := schemaProperty(t, batch, "items")["type"]; kind != "array" {
+		t.Fatalf("batch_files items type = %v", kind)
+	}
+	for _, key := range []string{"name", "target_dir", "target_fid", "confirm"} {
+		if prop := schemaProperty(t, batch, key); prop == nil {
+			t.Fatalf("batch_files missing %s", key)
+		}
+	}
+
+	tree := schemaOf(t, catalog, "share_tree")
+	if !hasRequired(tree, "shareurl") {
+		t.Fatalf("share_tree must require shareurl: %#v", tree)
+	}
+	if kind := schemaProperty(t, tree, "depth")["type"]; kind != "integer" {
+		t.Fatalf("share_tree depth type = %v", kind)
+	}
+	summary := schemaOf(t, catalog, "share_summary")
+	if !hasRequired(summary, "shareurl") {
+		t.Fatalf("share_summary must require shareurl: %#v", summary)
+	}
+	summaryProps, _ := summary["properties"].(map[string]any)
+	if _, ok := summaryProps["depth"]; ok {
+		t.Fatalf("share_summary must not take depth: %#v", summaryProps)
+	}
+
+	// Only the queue controls and batch writes are hidden in read-only mode;
+	// the two share walkers stay available because they never mutate anything.
+	readOnlyServer, _, _ := newTestServer(t, true)
+	readOnlyCatalog := toolCatalog(t, readOnlyServer)
+	for _, name := range []string{"pause_download", "resume_download", "cancel_download", "clear_downloads", "batch_files"} {
+		if readOnlyCatalog[name] != nil {
+			t.Fatalf("read-only list contains %s", name)
+		}
+	}
+	for _, name := range []string{"list_downloads", "share_tree", "share_summary"} {
+		if readOnlyCatalog[name] == nil {
+			t.Fatalf("read-only list missing %s", name)
+		}
+	}
+}
+
+func TestListDownloadsDetailSwitch(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	plain := resultText(t, callTool(t, server, "list_downloads", map[string]any{}))
+	if !strings.Contains(plain, "dl-1") || !strings.Contains(plain, "eta_seconds") {
+		t.Fatalf("plain view = %s", plain)
+	}
+	if strings.Contains(plain, `"items"`) {
+		t.Fatalf("plain view must not carry items: %s", plain)
+	}
+	detailed := resultText(t, callTool(t, server, "list_downloads", map[string]any{"detail": true}))
+	if !strings.Contains(detailed, `"state": "pending"`) {
+		t.Fatalf("detail view = %s", detailed)
+	}
+	if len(fake.downloadQueries) != 2 {
+		t.Fatalf("download queries = %#v", fake.downloadQueries)
+	}
+	if fake.downloadQueries[0] != "" {
+		t.Fatalf("plain query = %q, want none", fake.downloadQueries[0])
+	}
+	if fake.downloadQueries[1] != "detail=1" {
+		t.Fatalf("detail query = %q, want detail=1", fake.downloadQueries[1])
+	}
+}
+
+func TestDownloadControlsHitQueueRoutes(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	for _, name := range []string{"pause_download", "resume_download", "cancel_download"} {
+		result := callTool(t, server, name, map[string]any{"id": "dl-1"})
+		if result.IsError {
+			t.Fatalf("%s failed: %s", name, resultText(t, result))
+		}
+		if text := resultText(t, result); !strings.Contains(text, "dl-1") {
+			t.Fatalf("%s result = %s", name, text)
+		}
+	}
+	wantOps := []string{"dl-1/pause", "dl-1/resume", "dl-1/cancel"}
+	if fmt.Sprint(fake.downloadOps[:3]) != fmt.Sprint(wantOps) {
+		t.Fatalf("download ops = %#v", fake.downloadOps)
+	}
+
+	// An unknown id must surface the server's own wording, not a bare 404.
+	unknown := callTool(t, server, "pause_download", map[string]any{"id": "dl-404"})
+	if !unknown.IsError || !strings.Contains(resultText(t, unknown), "下载任务不存在") {
+		t.Fatalf("unknown id = %#v", unknown)
+	}
+	missing := callTool(t, server, "resume_download", map[string]any{})
+	if !missing.IsError || !strings.Contains(resultText(t, missing), "id 不能为空") {
+		t.Fatalf("missing id = %#v", missing)
+	}
+
+	cleared := resultText(t, callTool(t, server, "clear_downloads", nil))
+	if !strings.Contains(cleared, "removed") {
+		t.Fatalf("clear = %s", cleared)
+	}
+	if fake.downloadOps[len(fake.downloadOps)-1] != "clear" {
+		t.Fatalf("download ops = %#v", fake.downloadOps)
+	}
+}
+
+func TestBatchFilesRequiresConfirmAndForwardsPayload(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	blocked := callTool(t, server, "batch_files", map[string]any{
+		"op":    "delete",
+		"items": []any{map[string]any{"path": "/a.mp4"}},
+	})
+	if !blocked.IsError || !strings.Contains(resultText(t, blocked), "confirm") {
+		t.Fatalf("blocked = %#v", blocked)
+	}
+	if len(fake.batchBodies) != 0 {
+		t.Fatalf("delete was sent without confirm: %#v", fake.batchBodies)
+	}
+
+	confirmed := callTool(t, server, "batch_files", map[string]any{
+		"op":      "delete",
+		"items":   []any{map[string]any{"path": "/a.mp4"}, map[string]any{"fid": "f2"}},
+		"confirm": true,
+	})
+	if confirmed.IsError {
+		t.Fatal(resultText(t, confirmed))
+	}
+	if len(fake.batchBodies) != 1 {
+		t.Fatalf("batch bodies = %#v", fake.batchBodies)
+	}
+	body := fake.batchBodies[0]
+	if body["op"] != "delete" || body["confirm"] != true {
+		t.Fatalf("delete body = %#v", body)
+	}
+	items, _ := body["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("items = %#v", body["items"])
+	}
+	if first, _ := items[0].(map[string]any); first["path"] != "/a.mp4" {
+		t.Fatalf("items[0] = %#v", items[0])
+	}
+
+	rename := callTool(t, server, "batch_files", map[string]any{
+		"op":    "rename",
+		"items": []any{map[string]any{"path": "/a.mp4", "name": "b.mp4"}},
+		"name":  "统一名.mp4",
+	})
+	if rename.IsError {
+		t.Fatal(resultText(t, rename))
+	}
+	renameBody := fake.batchBodies[1]
+	if renameBody["name"] != "统一名.mp4" {
+		t.Fatalf("rename body = %#v", renameBody)
+	}
+	renameItems, _ := renameBody["items"].([]any)
+	item, _ := renameItems[0].(map[string]any)
+	if item["name"] != "b.mp4" {
+		t.Fatalf("per-item name = %#v", item)
+	}
+
+	moved := callTool(t, server, "batch_files", map[string]any{
+		"op":         "move",
+		"items":      []any{map[string]any{"path": "/a.mp4"}},
+		"target_dir": "/video/新目录",
+	})
+	if moved.IsError {
+		t.Fatal(resultText(t, moved))
+	}
+	if fake.batchBodies[2]["target_dir"] != "/video/新目录" {
+		t.Fatalf("move body = %#v", fake.batchBodies[2])
+	}
+
+	badOp := callTool(t, server, "batch_files", map[string]any{
+		"op": "chmod", "items": []any{map[string]any{"path": "/a.mp4"}},
+	})
+	if !badOp.IsError || !strings.Contains(resultText(t, badOp), "op 只支持") {
+		t.Fatalf("bad op = %#v", badOp)
+	}
+	emptyItems := callTool(t, server, "batch_files", map[string]any{"op": "delete", "confirm": true})
+	if !emptyItems.IsError || !strings.Contains(resultText(t, emptyItems), "items") {
+		t.Fatalf("empty items = %#v", emptyItems)
+	}
+	tooMany := make([]any, 201)
+	for index := range tooMany {
+		tooMany[index] = map[string]any{"path": fmt.Sprintf("/a%d.mp4", index)}
+	}
+	oversized := callTool(t, server, "batch_files", map[string]any{"op": "copy", "items": tooMany, "target_dir": "/x"})
+	if !oversized.IsError || !strings.Contains(resultText(t, oversized), "最多") {
+		t.Fatalf("oversized = %#v", oversized)
+	}
+	if len(fake.batchBodies) != 3 {
+		t.Fatalf("unexpected extra batch calls: %#v", fake.batchBodies)
+	}
+}
+
+func TestShareTreeAndSummaryForwardTarget(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	tree := resultText(t, callTool(t, server, "share_tree", map[string]any{
+		"shareurl": "https://pan.quark.cn/s/aaa",
+		"depth":    2,
+	}))
+	if !strings.Contains(tree, `"truncated": false`) {
+		t.Fatalf("tree = %s", tree)
+	}
+	if len(fake.sharePosts) != 1 || fake.sharePosts[0].path != "/api/share/tree" {
+		t.Fatalf("share posts = %#v", fake.sharePosts)
+	}
+	if fmt.Sprint(fake.sharePosts[0].body["depth"]) != "2" {
+		t.Fatalf("depth = %#v", fake.sharePosts[0].body["depth"])
+	}
+
+	summary := resultText(t, callTool(t, server, "share_summary", map[string]any{
+		"shareurl": "https://pan.quark.cn/s/aaa",
+		"subpath":  "/剧集/Season 1",
+	}))
+	if !strings.Contains(summary, "episode_count") {
+		t.Fatalf("summary = %s", summary)
+	}
+	if fake.sharePosts[1].path != "/api/share/summary" || fake.sharePosts[1].body["subpath"] != "/剧集/Season 1" {
+		t.Fatalf("summary post = %#v", fake.sharePosts[1])
+	}
+
+	conflict := callTool(t, server, "share_tree", map[string]any{
+		"shareurl": "https://pan.quark.cn/s/aaa",
+		"pdir_fid": "d1",
+		"startfid": "d2",
+	})
+	if !conflict.IsError || !strings.Contains(resultText(t, conflict), "冲突") {
+		t.Fatalf("conflict = %#v", conflict)
+	}
+	noURL := callTool(t, server, "share_summary", map[string]any{"subpath": "/x"})
+	if !noURL.IsError || !strings.Contains(resultText(t, noURL), "shareurl") {
+		t.Fatalf("no shareurl = %#v", noURL)
 	}
 }

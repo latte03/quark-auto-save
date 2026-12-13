@@ -6,7 +6,7 @@ import {
   pauseDownload,
   resumeDownload,
 } from "../../lib/api";
-import type { DownloadJob } from "../../lib/types";
+import type { DownloadItem, DownloadJob } from "../../lib/types";
 import { useToast } from "../../components/ToastProvider";
 
 const ACTIVE_POLL_MS = 1000;
@@ -19,7 +19,12 @@ function isActive(job: DownloadJob) {
 export function useDownloadQueue() {
   const notify = useToast();
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
+  /** 仅 `?detail=1` 才有的逐文件明细，按 job id 缓存，轮询不会冲掉。 */
+  const [details, setDetails] = useState<Record<string, DownloadItem[]>>({});
+  const [detailBusy, setDetailBusy] = useState<Record<string, boolean>>({});
   const requestSeq = useRef(0);
+  // 展开过明细之后，轮询就带上 `?detail=1`，让逐文件状态跟着动。
+  const wantDetail = useRef(false);
 
   const activeJobs = jobs.filter(
     (job) =>
@@ -46,10 +51,19 @@ export function useDownloadQueue() {
   const load = useCallback(async () => {
     const requestId = ++requestSeq.current;
     try {
-      const result = await getDownloads();
+      const result = await getDownloads(wantDetail.current);
       if (requestId !== requestSeq.current) return null;
       const next = result.jobs ?? [];
       setJobs(next);
+      if (wantDetail.current) {
+        setDetails((prev) => {
+          const merged = { ...prev };
+          for (const job of next) {
+            if (job.items) merged[job.id] = job.items;
+          }
+          return merged;
+        });
+      }
       return next;
     } catch {
       return null;
@@ -97,6 +111,21 @@ export function useDownloadQueue() {
     }
   }, [load, notify]);
 
+  /**
+   * 第一次展开明细时按 `?detail=1` 取一次，之后由轮询续更。服务端还没实现
+   * 这个字段时拿不到 `items`，界面按「未提供明细」降级，不报错。
+   */
+  const loadDetail = useCallback(
+    async (id: string) => {
+      wantDetail.current = true;
+      setDetailBusy((prev) => ({ ...prev, [id]: true }));
+      await load();
+      setDetails((prev) => ({ ...prev, [id]: prev[id] ?? [] }));
+      setDetailBusy((prev) => ({ ...prev, [id]: false }));
+    },
+    [load],
+  );
+
   const pause = useCallback(
     (id: string) => control(pauseDownload, id),
     [control],
@@ -112,6 +141,9 @@ export function useDownloadQueue() {
 
   return {
     jobs,
+    details,
+    detailBusy,
+    loadDetail,
     activeJobs,
     finishedJobs,
     running,

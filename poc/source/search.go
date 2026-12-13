@@ -1,8 +1,15 @@
 // Package source ports the CloudSaver and PanSou share search clients.
+//
+// Since P2-3 every backend is a Provider; Search/SearchContext keep the old
+// signature so existing call sites do not change behaviour. Retry, single-flight
+// caching and multi-instance fallback live in this package and stay dependency
+// free (no singleflight/cache module).
 package source
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +17,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,16 +32,20 @@ type Result struct {
 }
 
 type CloudSaverConfig struct {
-	Enable   bool   `json:"enable"`
-	Server   string `json:"server"`
-	Username string `json:"username"`
-	Password string `json:"password"`
-	Token    string `json:"token"`
+	Enable bool   `json:"enable"`
+	Server string `json:"server"`
+	// Servers 是多个 CloudSaver 实例，按顺序尝试；server 视为 servers[0]。
+	Servers  []string `json:"servers,omitempty"`
+	Username string   `json:"username"`
+	Password string   `json:"password"`
+	Token    string   `json:"token"`
 }
 
 type PanSouConfig struct {
 	Enable bool   `json:"enable"`
 	Server string `json:"server"`
+	// Servers 是多个 PanSou 实例，按顺序尝试；server 视为 servers[0]。
+	Servers []string `json:"servers,omitempty"`
 }
 
 type Options struct {
@@ -42,65 +54,197 @@ type Options struct {
 	HTTP       *http.Client
 }
 
-func (o Options) client() *http.Client {
-	if o.HTTP != nil {
-		return o.HTTP
+// httpClient keeps the historical default (20s) when the caller passes nil.
+func httpClient(client *http.Client) *http.Client {
+	if client != nil {
+		return client
 	}
 	return &http.Client{Timeout: 20 * time.Second}
 }
 
+// Endpoints returns the ordered upstream list. The legacy server field counts as
+// servers[0], then every entry of servers keeps its position; blanks, duplicates
+// and a missing scheme are normalised away.
+func (c CloudSaverConfig) Endpoints() []string {
+	return normalizeEndpoints(append([]string{c.Server}, c.Servers...))
+}
+
+// Endpoints returns the ordered upstream list; see CloudSaverConfig.Endpoints.
+func (p PanSouConfig) Endpoints() []string {
+	return normalizeEndpoints(append([]string{p.Server}, p.Servers...))
+}
+
+func normalizeEndpoints(endpoints []string) []string {
+	seen := make(map[string]bool, len(endpoints))
+	out := make([]string, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		endpoint = strings.TrimSpace(endpoint)
+		if endpoint == "" {
+			continue
+		}
+		if !strings.Contains(endpoint, "://") {
+			endpoint = "http://" + endpoint
+		}
+		endpoint = strings.TrimRight(endpoint, "/")
+		if endpoint == "" || endpoint == "http:" || endpoint == "https:" || seen[endpoint] {
+			continue
+		}
+		seen[endpoint] = true
+		out = append(out, endpoint)
+	}
+	return out
+}
+
+const (
+	// maxRetries is how many times one endpoint is retried: the first call plus
+	// these retries (P2-3 要求「重试 3 次」).
+	maxRetries  = 3
+	maxAttempts = 1 + maxRetries
+	// retryBaseDelay/retryMaxDelay shape the exponential backoff.
+	retryBaseDelay = 100 * time.Millisecond
+	retryMaxDelay  = time.Second
+	// retryBudget caps the wall-clock time one endpoint may spend retrying, so a
+	// single /api/search never hangs for minutes on a flapping upstream.
+	retryBudget = 6 * time.Second
+	// cacheTTL keeps a successful (source, keyword, deep) answer warm.
+	cacheTTL = 5 * time.Minute
+)
+
+// QueryOptions carries the optional /api/search parameters. Every field is
+// optional and empty values reproduce the pre-P2-3 behaviour.
+type QueryOptions struct {
+	// Deep is the legacy deep flag. PanSou maps deep=1 onto refresh=true.
+	Deep bool
+	// Refresh forces the upstream to bypass its own cache.
+	Refresh bool
+	// Channels limits the upstream to TG channel sources.
+	Channels []string
+	// Plugins limits the upstream to the named plugins.
+	Plugins []string
+	// CloudTypes limits the upstream to these netdisk types; empty means quark,
+	// which is what the pre-P2-3 client always sent.
+	CloudTypes []string
+	// Verify 本波次只接收、不参与过滤：等 P3-M3 接入 pansou 校验后，
+	// 由 Provider 实现按校验状态丢弃失效链接。当前实现一律忽略它。
+	// 接线时务必同时把 verify 纳入 providerCacheKey（现在故意没进），否则
+	// 打开校验仍会命中未校验的旧缓存（反过来关掉过滤也会吃到已过滤结果）。
+	Verify bool
+}
+
+// QueryFromValues parses GET /api/search query parameters. All parameters are
+// optional; missing values keep today's behaviour (cloud_types defaults to quark
+// inside the PanSou provider).
+func QueryFromValues(values url.Values) QueryOptions {
+	return QueryOptions{
+		Deep:       boolValue(values.Get("deep")),
+		Refresh:    boolValue(values.Get("refresh")),
+		Verify:     boolValue(values.Get("verify")),
+		Channels:   listValue(values.Get("channels")),
+		Plugins:    listValue(values.Get("plugins")),
+		CloudTypes: listValue(values.Get("cloud_types")),
+	}
+}
+
+func boolValue(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func listValue(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// Provider is one share-search backend. Implementations must be safe for
+// concurrent use: /api/search may call the same provider from several requests.
+type Provider interface {
+	// Name identifies the provider in partial-failure messages and UI badges.
+	Name() string
+	// Search queries one keyword. The returned messages are non-fatal notes the
+	// UI can show; a non-nil error means this provider produced nothing usable.
+	Search(ctx context.Context, keyword string, query QueryOptions) ([]Result, []string, error)
+}
+
+// TokenReporter is implemented by providers that can refresh credentials while
+// searching (CloudSaver login). Search surfaces that token so the caller can
+// persist it.
+type TokenReporter interface {
+	Token() string
+}
+
+// endpointLister lets the cache key include the upstream list, so editing the
+// settings never serves answers fetched from the previous instance.
+type endpointLister interface {
+	Endpoints() []string
+}
+
+// providerOrder fixes the merge order: duplicate links always resolve to the
+// same source regardless of goroutine timing.
+var providerOrder = []string{"CloudSaver", "PanSou"}
+
 // Search queries every enabled source in parallel and merges the results.
 // It also returns partial-failure messages and a refreshed CloudSaver token.
 func Search(keyword string, deep bool, opts Options) ([]Result, []string, string) {
+	return SearchContext(context.Background(), keyword, QueryOptions{Deep: deep}, opts)
+}
+
+// SearchContext is Search with the caller's context and the extended per-request
+// options. Providers are queried in parallel; results merge in providerOrder.
+func SearchContext(ctx context.Context, keyword string, query QueryOptions, opts Options) ([]Result, []string, string) {
 	type outcome struct {
-		source  string
+		name    string
 		results []Result
+		notes   []string
 		message string
 		token   string
 	}
-	results := make(chan outcome, 2)
-	pending := 0
-	if opts.PanSou.Enable && opts.PanSou.Server != "" {
-		pending++
-		go func() {
-			items, err := searchPanSou(opts, keyword, deep)
-			message := ""
-			if err != nil {
-				message = "PanSou: " + err.Error()
-			}
-			results <- outcome{source: "PanSou", results: items, message: message}
-		}()
+	providers := providersFor(opts)
+	if len(providers) == 0 {
+		return nil, nil, ""
 	}
-	if opts.CloudSaver.Enable && opts.CloudSaver.Server != "" {
-		pending++
-		go func() {
-			items, token, err := searchCloudSaver(opts, keyword)
-			message := ""
+	collected := make(chan outcome, len(providers))
+	for _, provider := range providers {
+		go func(provider Provider) {
+			value, err := cachedSearch(ctx, provider, keyword, query)
+			item := outcome{name: provider.Name(), results: value.results, notes: value.messages, token: value.token}
 			if err != nil {
-				message = "CloudSaver: " + err.Error()
+				item.message = provider.Name() + ": " + err.Error()
 			}
-			results <- outcome{source: "CloudSaver", results: items, message: message, token: token}
-		}()
+			collected <- item
+		}(provider)
 	}
-	// Collect first, then merge in a fixed source order so duplicate links
-	// always resolve to the same source regardless of goroutine timing.
-	collected := map[string]outcome{}
-	for i := 0; i < pending; i++ {
-		item := <-results
-		collected[item.source] = item
+	// Collect first, then merge in a fixed source order.
+	byName := make(map[string]outcome, len(providers))
+	for i := 0; i < len(providers); i++ {
+		item := <-collected
+		byName[item.name] = item
 	}
 	var merged []Result
 	var messages []string
 	newToken := ""
 	seen := map[string]bool{}
-	for _, name := range []string{"CloudSaver", "PanSou"} {
-		item, ok := collected[name]
+	for _, name := range providerOrder {
+		item, ok := byName[name]
 		if !ok {
 			continue
 		}
 		if item.message != "" {
 			messages = append(messages, item.message)
 		}
+		messages = append(messages, item.notes...)
 		if item.token != "" {
 			newToken = item.token
 		}
@@ -118,12 +262,350 @@ func Search(keyword string, deep bool, opts Options) ([]Result, []string, string
 	return merged, messages, newToken
 }
 
+func providersFor(opts Options) []Provider {
+	var providers []Provider
+	if opts.CloudSaver.Enable && len(opts.CloudSaver.Endpoints()) > 0 {
+		providers = append(providers, NewCloudSaverProvider(opts.CloudSaver, opts.HTTP))
+	}
+	if opts.PanSou.Enable && len(opts.PanSou.Endpoints()) > 0 {
+		providers = append(providers, NewPanSouProvider(opts.PanSou, opts.HTTP))
+	}
+	return providers
+}
+
+// ---------- single-flight cache ----------
+
+// cacheValue is what one successful search is remembered as.
+type cacheValue struct {
+	results  []Result
+	messages []string
+	token    string
+}
+
+func (v cacheValue) clone() cacheValue {
+	return cacheValue{
+		results:  cloneResults(v.results),
+		messages: append([]string(nil), v.messages...),
+		token:    v.token,
+	}
+}
+
+func cloneResults(in []Result) []Result {
+	if in == nil {
+		return nil
+	}
+	out := make([]Result, len(in))
+	for i, item := range in {
+		out[i] = item
+		out[i].Tags = append([]string(nil), item.Tags...)
+	}
+	return out
+}
+
+type cacheEntry struct {
+	ready   chan struct{}
+	value   cacheValue
+	err     error
+	done    bool
+	expires time.Time
+}
+
+// searchCache is a hand-written single-flight cache: concurrent requests for the
+// same key share one upstream call, and a successful answer stays warm for ttl.
+// Failed loads are not cached, so the next request retries the upstream.
+type searchCache struct {
+	mu      sync.Mutex
+	entries map[string]*cacheEntry
+	ttl     time.Duration
+	now     func() time.Time
+}
+
+const (
+	cachePruneThreshold = 128
+	// cacheKeySeparator cannot appear in a keyword, endpoint or parameter.
+	cacheKeySeparator = "\x1f"
+)
+
+func newSearchCache(ttl time.Duration) *searchCache {
+	return &searchCache{entries: make(map[string]*cacheEntry), ttl: ttl, now: time.Now}
+}
+
+var defaultSearchCache = newSearchCache(cacheTTL)
+
+func cachedSearch(ctx context.Context, provider Provider, keyword string, query QueryOptions) (cacheValue, error) {
+	return defaultSearchCache.do(ctx, providerCacheKey(provider, keyword, query), func(ctx context.Context) (cacheValue, error) {
+		results, notes, err := provider.Search(ctx, keyword, query)
+		if err != nil {
+			return cacheValue{}, err
+		}
+		value := cacheValue{results: results, messages: notes}
+		if reporter, ok := provider.(TokenReporter); ok {
+			value.token = reporter.Token()
+		}
+		return value, nil
+	})
+}
+
+// providerCacheKey is (source, keyword, deep) plus the endpoint list and the
+// parameters that actually change the answer.
+// verify 目前故意不进 key：它在 P3-M3 之前不改变结果（见 QueryOptions.Verify）。
+// P3-M3 让 verify 真正过滤时，必须把它加进 parts，否则开关过滤会互相吃缓存。
+func providerCacheKey(provider Provider, keyword string, query QueryOptions) string {
+	endpoints := []string(nil)
+	if lister, ok := provider.(endpointLister); ok {
+		endpoints = lister.Endpoints()
+	}
+	parts := []string{
+		provider.Name(),
+		keyword,
+		fmt.Sprintf("deep=%t", query.Deep),
+		fmt.Sprintf("refresh=%t", query.Refresh),
+		"channels=" + strings.Join(query.Channels, ","),
+		"plugins=" + strings.Join(query.Plugins, ","),
+		"cloud_types=" + strings.Join(query.CloudTypes, ","),
+		"endpoints=" + strings.Join(endpoints, ","),
+	}
+	return strings.Join(parts, cacheKeySeparator)
+}
+
+// do runs load once per key. Waiting callers block on the same entry, so a burst
+// of identical searches costs exactly one upstream call.
+func (c *searchCache) do(ctx context.Context, key string, load func(context.Context) (cacheValue, error)) (cacheValue, error) {
+	c.mu.Lock()
+	now := c.now()
+	if entry, ok := c.entries[key]; ok && (!entry.done || entry.expires.After(now)) {
+		c.mu.Unlock()
+		select {
+		case <-entry.ready:
+			return entry.value.clone(), entry.err
+		case <-ctx.Done():
+			return cacheValue{}, ctx.Err()
+		}
+	}
+	c.pruneLocked(now)
+	entry := &cacheEntry{ready: make(chan struct{})}
+	c.entries[key] = entry
+	c.mu.Unlock()
+
+	value, err := load(ctx)
+
+	c.mu.Lock()
+	entry.value, entry.err, entry.done = value, err, true
+	if err != nil {
+		delete(c.entries, key)
+	} else {
+		entry.expires = c.now().Add(c.ttl)
+	}
+	c.mu.Unlock()
+	close(entry.ready)
+	return value.clone(), err
+}
+
+// pruneLocked drops expired entries once the map grows past the threshold, then
+// enforces a hard cap on finished entries so a chatty keyword never leaks memory.
+func (c *searchCache) pruneLocked(now time.Time) {
+	if len(c.entries) < cachePruneThreshold {
+		return
+	}
+	for key, entry := range c.entries {
+		if entry.done && !entry.expires.After(now) {
+			delete(c.entries, key)
+		}
+	}
+	for key, entry := range c.entries {
+		if len(c.entries) < cachePruneThreshold {
+			return
+		}
+		if entry.done {
+			delete(c.entries, key)
+		}
+	}
+}
+
+// ---------- retry & fallback ----------
+
+// HTTPError reports a non-2xx upstream response and keeps the raw status code so
+// logs can tell 4xx (never retried) from 5xx (retried).
+type HTTPError struct {
+	StatusCode int
+	Path       string
+}
+
+func (e *HTTPError) Error() string {
+	if e.Path == "" {
+		return fmt.Sprintf("上游返回状态码 %d", e.StatusCode)
+	}
+	return fmt.Sprintf("上游返回状态码 %d（%s）", e.StatusCode, e.Path)
+}
+
+// Retryable reports whether the status code suggests a transient failure.
+func (e *HTTPError) Retryable() bool { return e.StatusCode >= 500 }
+
+// NetworkError wraps transport-level failures: dial, TLS, timeout, truncated body.
+type NetworkError struct {
+	Path string
+	Err  error
+}
+
+func (e *NetworkError) Error() string {
+	if e.Path == "" {
+		return "网络错误：" + e.Err.Error()
+	}
+	return "网络错误（" + e.Path + "）：" + e.Err.Error()
+}
+
+func (e *NetworkError) Unwrap() error { return e.Err }
+
+func retryable(err error) bool {
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Retryable()
+	}
+	var netErr *NetworkError
+	return errors.As(err, &netErr)
+}
+
+// retryDelay is the exponential backoff before attempt+1.
+func retryDelay(attempt int) time.Duration {
+	delay := retryBaseDelay << (attempt - 1)
+	if delay > retryMaxDelay {
+		return retryMaxDelay
+	}
+	return delay
+}
+
+// fetchFunc performs one upstream request against one endpoint.
+type fetchFunc func(ctx context.Context, endpoint string) ([]Result, error)
+
+// searchEndpoints tries every configured endpoint in order; each endpoint gets its
+// own retry budget and the first success wins. Errors keep the endpoint (minus any
+// credentials) and the original status code.
+func searchEndpoints(ctx context.Context, endpoints []string, fetch fetchFunc) ([]Result, error) {
+	endpoints = normalizeEndpoints(endpoints)
+	if len(endpoints) == 0 {
+		return nil, errors.New("没有可用的搜索实例，请到「设置 → 搜索源」填写 server 或 servers")
+	}
+	failures := make([]string, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		results, err := retryEndpoint(ctx, endpoint, fetch)
+		if err == nil {
+			return results, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		failures = append(failures, safeEndpoint(endpoint)+"："+err.Error())
+	}
+	if len(failures) == 1 {
+		return nil, errors.New(failures[0])
+	}
+	return nil, fmt.Errorf("全部 %d 个实例均失败：%s", len(failures), strings.Join(failures, "；"))
+}
+
+// retryEndpoint retries 5xx and network errors up to maxAttempts, with exponential
+// backoff and a total-time cap. 4xx and parse errors fail immediately.
+func retryEndpoint(ctx context.Context, endpoint string, fetch fetchFunc) ([]Result, error) {
+	var lastErr error
+	start := time.Now()
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		results, err := fetch(ctx, endpoint)
+		if err == nil {
+			return results, nil
+		}
+		lastErr = err
+		if !retryable(err) || attempt == maxAttempts || ctx.Err() != nil {
+			break
+		}
+		delay := retryDelay(attempt)
+		if time.Since(start)+delay > retryBudget {
+			break
+		}
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
+}
+
+// safeEndpoint renders an endpoint for logs and errors without credentials.
+func safeEndpoint(endpoint string) string {
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return endpoint
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
+}
+
+// ---------- CloudSaver provider ----------
+
+type cloudSaverProvider struct {
+	cfg CloudSaverConfig
+	// http is the caller-supplied client; nil means the 20s default.
+	http *http.Client
+	mu   sync.Mutex
+	// token holds a credential refreshed by login during this Search.
+	token string
+}
+
+// NewCloudSaverProvider returns the CloudSaver implementation of Provider.
+func NewCloudSaverProvider(cfg CloudSaverConfig, client *http.Client) Provider {
+	return &cloudSaverProvider{cfg: cfg, http: client}
+}
+
+func (p *cloudSaverProvider) Name() string { return "CloudSaver" }
+
+func (p *cloudSaverProvider) Endpoints() []string { return p.cfg.Endpoints() }
+
+// Token returns the token refreshed during the last Search, if any.
+func (p *cloudSaverProvider) Token() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.token
+}
+
+func (p *cloudSaverProvider) setToken(token string) {
+	p.mu.Lock()
+	p.token = token
+	p.mu.Unlock()
+}
+
+// Search ignores channels/plugins/cloud_types/refresh: CloudSaver's API has no
+// equivalent parameters, so forwarding them would be a lie.
+func (p *cloudSaverProvider) Search(ctx context.Context, keyword string, _ QueryOptions) ([]Result, []string, error) {
+	results, err := searchEndpoints(ctx, p.cfg.Endpoints(), func(ctx context.Context, endpoint string) ([]Result, error) {
+		client := &cloudSaverClient{cfg: p.cfg, http: p.client()}
+		client.cfg.Server = endpoint
+		items, token, err := client.searchOrLogin(ctx, keyword)
+		if err != nil {
+			return nil, err
+		}
+		if token != "" {
+			p.setToken(token)
+		}
+		return items, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return results, nil, nil
+}
+
+func (p *cloudSaverProvider) client() *http.Client { return httpClient(p.http) }
+
 type cloudSaverClient struct {
 	cfg  CloudSaverConfig
 	http *http.Client
 }
 
-func (c *cloudSaverClient) request(method, endpoint string, query url.Values, body any, token string) ([]byte, error) {
+func (c *cloudSaverClient) request(ctx context.Context, method, endpoint string, query url.Values, body any, token string) ([]byte, error) {
 	var reader io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -132,7 +614,7 @@ func (c *cloudSaverClient) request(method, endpoint string, query url.Values, bo
 		}
 		reader = strings.NewReader(string(encoded))
 	}
-	request, err := http.NewRequest(method, strings.TrimRight(c.cfg.Server, "/")+endpoint, reader)
+	request, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.cfg.Server, "/")+endpoint, reader)
 	if err != nil {
 		return nil, err
 	}
@@ -143,28 +625,28 @@ func (c *cloudSaverClient) request(method, endpoint string, query url.Values, bo
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
-		return nil, err
+		return nil, &NetworkError{Path: endpoint, Err: err}
 	}
 	defer response.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
 	if err != nil {
-		return nil, err
+		return nil, &NetworkError{Path: endpoint, Err: err}
 	}
 	if response.StatusCode >= 400 {
-		return nil, fmt.Errorf("status %d", response.StatusCode)
+		return nil, &HTTPError{StatusCode: response.StatusCode, Path: endpoint}
 	}
 	return raw, nil
 }
 
-func (c *cloudSaverClient) search(keyword, token string) ([]byte, error) {
-	return c.request(http.MethodGet, "/api/search", url.Values{
+func (c *cloudSaverClient) search(ctx context.Context, keyword, token string) ([]byte, error) {
+	return c.request(ctx, http.MethodGet, "/api/search", url.Values{
 		"keyword":       {keyword},
 		"lastMessageId": {""},
 	}, nil, token)
 }
 
-func (c *cloudSaverClient) login() (string, error) {
-	raw, err := c.request(http.MethodPost, "/api/user/login", nil, map[string]string{
+func (c *cloudSaverClient) login(ctx context.Context) (string, error) {
+	raw, err := c.request(ctx, http.MethodPost, "/api/user/login", nil, map[string]string{
 		"username": c.cfg.Username,
 		"password": c.cfg.Password,
 	}, "")
@@ -187,9 +669,9 @@ func (c *cloudSaverClient) login() (string, error) {
 	return response.Data.Token, nil
 }
 
-func (c *cloudSaverClient) searchOrLogin(keyword string) ([]Result, string, error) {
+func (c *cloudSaverClient) searchOrLogin(ctx context.Context, keyword string) ([]Result, string, error) {
 	token := c.cfg.Token
-	raw, err := c.search(keyword, token)
+	raw, err := c.search(ctx, keyword, token)
 	if err != nil {
 		return nil, "", err
 	}
@@ -200,11 +682,11 @@ func (c *cloudSaverClient) searchOrLogin(keyword string) ([]Result, string, erro
 	if message != "无效的 token" && message != "未提供 token" {
 		return nil, "", fmt.Errorf("%s", message)
 	}
-	token, err = c.login()
+	token, err = c.login(ctx)
 	if err != nil {
 		return nil, "", err
 	}
-	raw, err = c.search(keyword, token)
+	raw, err = c.search(ctx, keyword, token)
 	if err != nil {
 		return nil, "", err
 	}
@@ -276,9 +758,38 @@ func parseCloudSaver(raw []byte) ([]Result, string, bool) {
 	return results, "", true
 }
 
-func searchCloudSaver(opts Options, keyword string) ([]Result, string, error) {
-	client := &cloudSaverClient{cfg: opts.CloudSaver, http: opts.client()}
-	return client.searchOrLogin(keyword)
+// ---------- PanSou provider ----------
+
+type panSouProvider struct {
+	cfg  PanSouConfig
+	http *http.Client
+}
+
+// NewPanSouProvider returns the PanSou implementation of Provider.
+func NewPanSouProvider(cfg PanSouConfig, client *http.Client) Provider {
+	return &panSouProvider{cfg: cfg, http: client}
+}
+
+func (p *panSouProvider) Name() string { return "PanSou" }
+
+func (p *panSouProvider) Endpoints() []string { return p.cfg.Endpoints() }
+
+func (p *panSouProvider) Search(ctx context.Context, keyword string, query QueryOptions) ([]Result, []string, error) {
+	// deep=1 used to be sent as refresh=true; keep that equivalence unless the
+	// caller asks for refresh explicitly.
+	refresh := query.Refresh || query.Deep
+	cloudTypes := query.CloudTypes
+	if len(cloudTypes) == 0 {
+		cloudTypes = []string{"quark"}
+	}
+	results, err := searchEndpoints(ctx, p.cfg.Endpoints(), func(ctx context.Context, endpoint string) ([]Result, error) {
+		client := &panSouClient{server: endpoint, http: httpClient(p.http)}
+		return client.search(ctx, keyword, refresh, cloudTypes, query.Channels, query.Plugins)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return results, nil, nil
 }
 
 type panSouClient struct {
@@ -286,25 +797,34 @@ type panSouClient struct {
 	http   *http.Client
 }
 
-func searchPanSou(opts Options, keyword string, refresh bool) ([]Result, error) {
-	client := &panSouClient{server: strings.TrimRight(opts.PanSou.Server, "/"), http: opts.client()}
+func (c *panSouClient) search(ctx context.Context, keyword string, refresh bool, cloudTypes, channels, plugins []string) ([]Result, error) {
 	query := url.Values{
 		"kw":          {keyword},
-		"cloud_types": {"quark"},
+		"cloud_types": {strings.Join(cloudTypes, ",")},
 		"res":         {"merge"},
 		"refresh":     {fmt.Sprint(refresh)},
 	}
-	response, err := client.http.Get(client.server + "/api/search?" + query.Encode())
+	if len(channels) > 0 {
+		query.Set("channels", strings.Join(channels, ","))
+	}
+	if len(plugins) > 0 {
+		query.Set("plugins", strings.Join(plugins, ","))
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.server+"/api/search?"+query.Encode(), nil)
 	if err != nil {
 		return nil, err
+	}
+	response, err := c.http.Do(request)
+	if err != nil {
+		return nil, &NetworkError{Path: "/api/search", Err: err}
 	}
 	defer response.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
 	if err != nil {
-		return nil, err
+		return nil, &NetworkError{Path: "/api/search", Err: err}
 	}
 	if response.StatusCode >= 400 {
-		return nil, fmt.Errorf("status %d", response.StatusCode)
+		return nil, &HTTPError{StatusCode: response.StatusCode, Path: "/api/search"}
 	}
 	return parsePanSou(raw)
 }
@@ -373,3 +893,12 @@ func isoToCST(value string) string {
 	}
 	return cst.Format("2006-01-02 15:04:05")
 }
+
+// Compile-time contract: both adapters implement Provider.
+var (
+	_ Provider       = (*cloudSaverProvider)(nil)
+	_ Provider       = (*panSouProvider)(nil)
+	_ TokenReporter  = (*cloudSaverProvider)(nil)
+	_ endpointLister = (*cloudSaverProvider)(nil)
+	_ endpointLister = (*panSouProvider)(nil)
+)

@@ -68,7 +68,12 @@ func cmdServe(args []string) {
 	}
 	logger.Printf("配置 %s · 静态资源 %s", configPath, label)
 	logger.Printf("控制台地址 http://%s", *addr)
-	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err = httpServer.ListenAndServe()
+	// A graceful stop (SIGTERM, NAS upgrade) must not lose the batches queued in
+	// the last seconds: the queue writer coalesces its writes, so flush once more
+	// here before the process goes away.
+	instance.FlushDownloads()
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fatalf("启动失败: %v", err)
 	}
 }
