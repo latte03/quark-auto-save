@@ -12,6 +12,9 @@ export type Page =
  */
 export type TaskSeed = { shareurl: string; taskname?: string };
 
+/** 队列优先级（task-20）；空值/不认识的值都按 `normal` 处理。 */
+export type TaskPriority = "high" | "normal" | "low";
+
 export type TaskStatus =
   | "tracking"
   | "waiting"
@@ -46,6 +49,8 @@ export type Task = {
   episodes?: string;
   /** 同名重存：目标目录已有同名文件时先删除再重存（不可撤销），默认关。 */
   resave?: boolean;
+  /** 队列优先级：「普通」是缺省值，后端空值同样按 normal 处理。 */
+  priority?: TaskPriority;
   /** 仅下载任务：savepath 是网盘源目录，跳过分享转存，直接增量下载到本地。 */
   download_only?: boolean;
   /** 已停用：不参与定时调度与「运行全部」，仍可手动运行。 */
@@ -87,6 +92,8 @@ export type DownloadJob = {
   speed?: number;
   /** 剩余秒数；后端拿不到速度（暂停、5 秒内无数据）时不返回。 */
   eta_seconds?: number;
+  /** 排队优先级（task-20）；未按优先级排队的旧后端不返回。 */
+  priority?: string;
   /** 未终结批次在队列里的 1 基位次；后端未实现时不返回。 */
   queue_pos?: number;
   /** 逐文件明细，仅 `?detail=1` 时返回；缺失表示服务端没给。 */

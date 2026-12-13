@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,6 +53,10 @@ type downloadJob struct {
 	MinFreeGB   int64
 	Overwrite   bool
 	Client      *quark.Client
+	// Priority orders this batch against the other waiting batches:
+	// "high"/"normal"/"low". Enqueue stores the canonical form, so an empty or
+	// misspelled value never survives into the queue.
+	Priority string
 
 	mu       sync.Mutex
 	status   string
@@ -75,6 +80,7 @@ type downloadJob struct {
 	paused           atomic.Bool
 	canceled         atomic.Bool
 	inQueue          atomic.Bool
+	yielded          atomic.Bool
 	finishedNotified atomic.Bool
 	inflight         atomic.Int64
 
@@ -110,6 +116,9 @@ type downloadJobView struct {
 	Speed      int64  `json:"speed"`
 	ETASeconds int64  `json:"eta_seconds,omitempty"`
 	QueuePos   int    `json:"queue_pos,omitempty"`
+	// Priority is omitted for a normal batch - that is what the UI shows by
+	// default - so only the exceptions need a badge.
+	Priority   string `json:"priority,omitempty"`
 	Message    string `json:"message,omitempty"`
 	StartedAt  string `json:"started_at,omitempty"`
 	FinishedAt string `json:"finished_at,omitempty"`
@@ -199,6 +208,9 @@ func (q *downloadQueue) Enqueue(job *downloadJob) string {
 	job.mu.Lock()
 	job.status = "queued"
 	job.queuedAt = time.Now()
+	// Canonical form: the queue sorts and reports exactly three values, so an
+	// empty priority must not become a fourth one.
+	job.Priority, _ = quark.NormalizePriority(job.Priority)
 	job.pendingItems = append([]downloadItem(nil), job.Items...)
 	job.mu.Unlock()
 	q.jobs[job.ID] = job
@@ -207,8 +219,26 @@ func (q *downloadQueue) Enqueue(job *downloadJob) string {
 	q.logBlocked(job.TaskName, blocked, original, len(items))
 	job.inQueue.Store(true)
 	q.persistSoon()
-	q.queue <- job
+	q.wakeWorker(job)
 	return job.ID
+}
+
+// wakeWorker nudges the worker that a batch may be runnable. The batch rides
+// along only because the callers and the old tests expect the wake-up there; the
+// batch that actually runs is chosen from the queue state, because a higher
+// priority batch may be waiting too. A full buffer may drop the nudge safely: a
+// full buffer means the worker is busy, and it re-scans the queue state after
+// every batch it runs.
+func (q *downloadQueue) wakeWorker(job *downloadJob) {
+	q.mu.Lock()
+	queue := q.queue
+	q.mu.Unlock()
+	select {
+	case queue <- job:
+	default:
+		// Nobody is waiting for this exact signal; the picker reads the state.
+		job.inQueue.Store(false)
+	}
 }
 
 // itemFinished reports whether a file of a batch was already dealt with, so
@@ -534,7 +564,7 @@ func (q *downloadQueue) Resume(id string) bool {
 		return true
 	}
 	if job.inQueue.CompareAndSwap(false, true) {
-		q.queue <- job
+		q.wakeWorker(job)
 	}
 	q.persistSoon()
 	return true
@@ -561,13 +591,71 @@ func (q *downloadQueue) Cancel(id string) bool {
 
 func (q *downloadQueue) worker() {
 	for job := range q.queue {
+		// The waking batch only says "something may be runnable": which batch
+		// actually runs is decided from the queue state, because a higher
+		// priority batch may have arrived while this one waited.
 		job.inQueue.Store(false)
+		q.drain()
+	}
+}
+
+// drain starts waiting batches one after another, always choosing the highest
+// priority (then the oldest) one, until nothing is left to start. One batch at a
+// time is preserved: this loop is the only caller of run().
+func (q *downloadQueue) drain() {
+	for {
+		job := q.nextQueuedJob()
+		if job == nil {
+			return
+		}
 		q.run(job)
 		// Every transfer of the batch has returned by now, so the reservations
 		// it held can be released as a whole.
 		q.releaseJobKeys(job)
 		q.persistSoon()
-		q.mu.Lock()
+		q.retire(job)
+	}
+}
+
+// nextQueuedJob claims the batch the worker should run next: highest priority
+// first, enqueue order inside one priority. It returns nil when nothing waits.
+func (q *downloadQueue) nextQueuedJob() *downloadJob {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var best *downloadJob
+	bestRank := 0
+	for _, id := range q.order {
+		job, ok := q.jobs[id]
+		if !ok || job.currentStatus() != "queued" {
+			continue
+		}
+		job.mu.Lock()
+		owned := job.processing
+		rank := quark.PriorityRank(job.Priority)
+		job.mu.Unlock()
+		// A batch the worker still owns is finishing its previous pass; Resume
+		// lets it continue there instead of starting a second run.
+		if owned {
+			continue
+		}
+		if best == nil || rank > bestRank {
+			best, bestRank = job, rank
+		}
+	}
+	if best != nil {
+		best.inQueue.Store(false)
+	}
+	return best
+}
+
+// retire keeps a batch that ended in the list (the UI shows recent history) and
+// drops the oldest ended ones once the list grows past the display window. A
+// batch that only yielded or paused keeps its place: moving it to the end would
+// let a later batch of the same priority overtake it.
+func (q *downloadQueue) retire(job *downloadJob) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if job.currentStatus() != "queued" {
 		kept := q.order[:0]
 		for _, id := range q.order {
 			if id == job.ID {
@@ -576,20 +664,19 @@ func (q *downloadQueue) worker() {
 			kept = append(kept, id)
 		}
 		q.order = append(kept, job.ID)
-		for len(q.order) > 20 {
-			oldest := q.order[0]
-			if old, ok := q.jobs[oldest]; ok {
-				switch old.currentStatus() {
-				case "queued", "running", "paused":
-				default:
-					delete(q.jobs, oldest)
-					q.order = q.order[1:]
-					continue
-				}
+	}
+	for len(q.order) > 20 {
+		oldest := q.order[0]
+		if old, ok := q.jobs[oldest]; ok {
+			switch old.currentStatus() {
+			case "queued", "running", "paused":
+			default:
+				delete(q.jobs, oldest)
+				q.order = q.order[1:]
+				continue
 			}
-			break
 		}
-		q.mu.Unlock()
+		break
 	}
 }
 
@@ -606,27 +693,58 @@ func (q *downloadQueue) SnapshotDetail() []downloadJobView {
 func (q *downloadQueue) snapshot(detail bool) []downloadJobView {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	// queue_pos is the 1-based place in the order the worker takes batches:
+	// priority first, enqueue order inside one priority. Both snapshot paths run
+	// through this loop, so the plain list and ?detail=1 can never disagree.
+	waiting := make([]string, 0, len(q.order))
+	for _, id := range q.order {
+		job, ok := q.jobs[id]
+		if !ok {
+			continue
+		}
+		switch job.currentStatus() {
+		case "queued", "running", "paused":
+			waiting = append(waiting, id)
+		}
+	}
+	rank := make(map[string]int, len(waiting))
+	for _, id := range waiting {
+		rank[id] = q.priorityRankLocked(id)
+	}
+	// Stable: equal priorities keep the enqueue order of q.order.
+	sort.SliceStable(waiting, func(i, j int) bool {
+		return rank[waiting[i]] > rank[waiting[j]]
+	})
+	position := make(map[string]int, len(waiting))
+	for index, id := range waiting {
+		position[id] = index + 1
+	}
 	views := make([]downloadJobView, 0, len(q.order))
-	// queue_pos is the 1-based place among the batches that still have work,
-	// in the order the worker will pick them up.
-	position := 0
 	for _, id := range q.order {
 		job, ok := q.jobs[id]
 		if !ok {
 			continue
 		}
 		view := job.viewWithItems(detail)
-		switch view.Status {
-		case "queued", "running", "paused":
-			position++
-			view.QueuePos = position
-		}
+		view.QueuePos = position[id]
 		views = append(views, view)
 	}
 	for i, j := 0, len(views)-1; i < j; i, j = i+1, j-1 {
 		views[i], views[j] = views[j], views[i]
 	}
 	return views
+}
+
+// priorityRankLocked weighs one queued batch for the ordering above. The caller
+// holds q.mu.
+func (q *downloadQueue) priorityRankLocked(id string) int {
+	job, ok := q.jobs[id]
+	if !ok {
+		return 0
+	}
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	return quark.PriorityRank(job.Priority)
 }
 
 func (j *downloadJob) currentStatus() string {
@@ -738,10 +856,14 @@ func (j *downloadJob) clearPause() bool {
 }
 
 // settle records how one execute pass ended. It reports "resume" when a pause
-// was lifted before the pass wound down, so the same worker keeps going.
+// was lifted before the pass wound down, so the same worker keeps going, and
+// "yield" when a higher priority batch took the slot at a file boundary.
 func (j *downloadJob) settle() string {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	// A yield is the decision of the pass that just ended; clear it on every
+	// path so a later pass never acts on a stale request.
+	yielded := j.yielded.Swap(false)
 	status := "done"
 	switch {
 	case j.canceled.Load():
@@ -750,8 +872,19 @@ func (j *downloadJob) settle() string {
 		status = "paused"
 	case j.aborted.Load():
 		status = "failed"
+	case yielded && len(j.pendingItems) > 0:
+		status = "yield"
 	case len(j.pendingItems) > 0:
 		status = "resume"
+	}
+	if status == "yield" {
+		// Back to the queue, not paused: the unfinished files stay in
+		// pendingItems and the worker re-picks the batch once the higher
+		// priority one is done.
+		j.status = "queued"
+		j.finished = time.Time{}
+		j.processing = false
+		return status
 	}
 	if status != "resume" {
 		j.status = status
@@ -761,6 +894,45 @@ func (j *downloadJob) settle() string {
 		j.processing = false
 	}
 	return status
+}
+
+// remainingCount reports how many files of the batch are still waiting to start.
+func (j *downloadJob) remainingCount() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return len(j.pendingItems)
+}
+
+// preferHigher reports whether a waiting batch outranks job. Only "queued"
+// batches count: a paused one waits for the user, so it must not interrupt a
+// running batch.
+func (q *downloadQueue) preferHigher(job *downloadJob) bool {
+	job.mu.Lock()
+	rank := quark.PriorityRank(job.Priority)
+	job.mu.Unlock()
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, id := range q.order {
+		other, ok := q.jobs[id]
+		if !ok || other == job || other.currentStatus() != "queued" {
+			continue
+		}
+		other.mu.Lock()
+		otherRank := quark.PriorityRank(other.Priority)
+		owned := other.processing
+		other.mu.Unlock()
+		// A batch the worker still owns is finishing its previous pass, exactly
+		// like in nextQueuedJob: it cannot take the slot yet, so it must not
+		// trigger a yield either (that would bounce the running batch forever).
+		if owned {
+			continue
+		}
+		if otherRank > rank {
+			return true
+		}
+	}
+	return false
 }
 
 func (j *downloadJob) attachContext(ctx context.Context, cancel context.CancelFunc) {
@@ -792,6 +964,14 @@ func (j *downloadJob) nextPending() (downloadItem, bool) {
 func (j *downloadJob) requeue(item downloadItem) {
 	j.mu.Lock()
 	j.pendingItems = append(j.pendingItems, item)
+	j.mu.Unlock()
+}
+
+// requeueFront puts an item back at the head: a yield keeps the batch's file
+// order, because the item it hands back was the next one to start.
+func (j *downloadJob) requeueFront(item downloadItem) {
+	j.mu.Lock()
+	j.pendingItems = append([]downloadItem{item}, j.pendingItems...)
 	j.mu.Unlock()
 }
 
@@ -947,6 +1127,10 @@ func (j *downloadJob) viewWithItems(detail bool) downloadJobView {
 			view.ETASeconds = int64(math.Ceil(float64(remaining) / float64(view.Speed)))
 		}
 	}
+	// A normal batch is the default and gets no badge.
+	if priority, _ := quark.NormalizePriority(j.Priority); priority != quark.PriorityNormal {
+		view.Priority = priority
+	}
 	if detail {
 		view.Items = make([]downloadItemView, 0, len(j.Items))
 		for _, item := range j.Items {
@@ -1081,6 +1265,12 @@ func (q *downloadQueue) run(job *downloadJob) {
 		switch outcome := job.settle(); outcome {
 		case "resume":
 			continue
+		case "yield":
+			// 让位（P1-1）：高优先级批次在等，当前文件已经传完，剩下的文件回队列。
+			// 这不是暂停，用户不需要任何操作，worker 会在高优先级批次结束后再来挑。
+			q.logf("⏭ %s 让位：更高优先级的批次在等待，剩余 %d 个文件稍后继续",
+				job.TaskName, job.remainingCount())
+			return
 		case "paused":
 			q.logf("⏸ 已暂停 %s（进度已保存，可继续）", job.TaskName)
 			return
@@ -1154,6 +1344,12 @@ func (q *downloadQueue) execute(job *downloadJob, ctx context.Context) {
 		if stopped() {
 			break
 		}
+		// 文件边界让位（P1-1）：只在取下一个文件之前判断。正在传输的那一块会跑完，
+		// 未开始的文件留在 pendingItems 里，所以让位不会丢进度，也不是"暂停"。
+		if job.remainingCount() > 0 && q.preferHigher(job) {
+			job.yielded.Store(true)
+			break
+		}
 		item, ok := job.nextPending()
 		if !ok {
 			if job.inflight.Load() == 0 {
@@ -1181,6 +1377,15 @@ func (q *downloadQueue) execute(job *downloadJob, ctx context.Context) {
 			<-sem
 			q.releaseFile(key)
 			job.requeue(item)
+			break
+		}
+		// 拿到并发位时高优先级批次可能刚刚入队：这一件还没开始传输，连同它的占位一起
+		// 放回队首再让位，否则"文件边界"会滑到下一件之后。
+		if q.preferHigher(job) {
+			<-sem
+			q.releaseFile(key)
+			job.requeueFront(item)
+			job.yielded.Store(true)
 			break
 		}
 		job.inflight.Add(1)

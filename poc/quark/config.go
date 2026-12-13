@@ -79,6 +79,11 @@ type Task struct {
 	// and never written back unless it is on, so every existing task keeps
 	// skipping files it already has.
 	Resave bool
+	// Priority orders the local download queue that this task feeds: "high",
+	// "normal" or "low". Empty means normal and is never written back, so an
+	// existing config.json keeps its bytes; an unknown value written by another
+	// version is read as normal instead of blocking the whole config.
+	Priority string
 	// DownloadOnly turns the task into a cloud-to-NAS sync: SavePath is the
 	// cloud source directory and no share transfer happens.
 	DownloadOnly bool
@@ -401,6 +406,7 @@ func (t *Task) UnmarshalJSON(data []byte) error {
 	t.Refresh = stringField(m, "refresh")
 	t.Episodes = stringField(m, "episodes")
 	t.Resave = boolField(m, "resave")
+	t.Priority = stringField(m, "priority")
 	t.DownloadOnly = boolField(m, "download_only")
 	t.Disabled = boolField(m, "disabled")
 	t.Addition = m["addition"]
@@ -451,6 +457,7 @@ func (t *Task) MarshalJSON() ([]byte, error) {
 	setString(m, "refresh", t.Refresh)
 	setString(m, "episodes", t.Episodes)
 	setBool(m, "resave", t.Resave)
+	setString(m, "priority", t.Priority)
 	// Empty values are dropped so switching back to the scheduled mode does
 	// not leave stale keys in the config.
 	if t.Mode != "" {
@@ -551,6 +558,45 @@ func (t *Task) NormalizeMode() {
 	if t.Mode != "once" {
 		t.Mode = ""
 	}
+}
+
+// Local download queue priorities, highest first.
+const (
+	PriorityHigh   = "high"
+	PriorityNormal = "normal"
+	PriorityLow    = "low"
+)
+
+// PriorityValues lists what a save may store, in display order.
+func PriorityValues() []string {
+	return []string{PriorityHigh, PriorityNormal, PriorityLow}
+}
+
+// NormalizePriority reports the canonical form of a queue priority and whether
+// the value is known at all. An empty value means "normal"; anything else
+// unknown is rejected by the write path and read as normal by the loader, so an
+// old task keeps loading while a typo cannot silently pick a priority.
+func NormalizePriority(value string) (string, bool) {
+	switch trimmed := strings.ToLower(strings.TrimSpace(value)); trimmed {
+	case "":
+		return PriorityNormal, true
+	case PriorityHigh, PriorityNormal, PriorityLow:
+		return trimmed, true
+	}
+	return PriorityNormal, false
+}
+
+// PriorityRank turns a priority into a comparable weight: high outranks normal
+// outranks low, and anything unknown behaves like normal.
+func PriorityRank(value string) int {
+	normalized, _ := NormalizePriority(value)
+	switch normalized {
+	case PriorityHigh:
+		return 3
+	case PriorityLow:
+		return 1
+	}
+	return 2
 }
 
 // ClearSchedule drops every scheduling field, so a task copied from a template

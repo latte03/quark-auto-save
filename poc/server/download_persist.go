@@ -37,6 +37,11 @@ type downloadPersistJob struct {
 	Concurrency int                   `json:"concurrency"`
 	MinFreeGB   int64                 `json:"min_free_gb"`
 	QueuedAt    string                `json:"queued_at"`
+	// Priority is always written, unlike the config file where an unset value
+	// stays absent: this file is a runtime snapshot, so "what the queue looked
+	// like" is worth spelling out. A file from before P1-1 simply lacks the key
+	// and loads as normal.
+	Priority string `json:"priority"`
 	// Done lists the files that were already on disk when the snapshot was
 	// taken. A restored batch keeps them in Items so the UI keeps its total, but
 	// it must not queue them again: an overwrite batch (refresh=update) would
@@ -157,6 +162,9 @@ func (q *downloadQueue) restore() {
 		for _, rel := range entry.Done {
 			finished[rel] = struct{}{}
 		}
+		// A file written before P1-1 has no priority: normal, like a task that
+		// never chose one.
+		priority, _ := quark.NormalizePriority(entry.Priority)
 		job := &downloadJob{
 			ID:          entry.ID,
 			TaskName:    entry.TaskName,
@@ -166,6 +174,7 @@ func (q *downloadQueue) restore() {
 			Concurrency: entry.Concurrency,
 			MinFreeGB:   entry.MinFreeGB,
 			Overwrite:   entry.Overwrite,
+			Priority:    priority,
 			status:      status,
 			queuedAt:    parseQueuedAt(entry.QueuedAt, now),
 			restored:    true,
@@ -222,22 +231,13 @@ func parseQueuedAt(value string, fallback time.Time) time.Time {
 	return fallback
 }
 
-// handToWorker queues a restored batch. The send happens on its own goroutine
-// because the worker runs one batch at a time: the file may hold more batches
-// than the channel buffer, and restoring must not block startup waiting for
-// them to drain.
+// handToWorker hands a restored batch to the worker. The wake-up never blocks,
+// so restoring a file with more batches than the buffer holds cannot stall
+// startup; the worker also re-scans the queue state on every pass.
 func (q *downloadQueue) handToWorker(job *downloadJob) {
-	q.mu.Lock()
-	queue := q.queue
-	q.mu.Unlock()
-	if queue == nil {
-		return
+	if job.inQueue.CompareAndSwap(false, true) {
+		q.wakeWorker(job)
 	}
-	go func() {
-		if job.inQueue.CompareAndSwap(false, true) {
-			queue <- job
-		}
-	}()
 }
 
 // persistSoon asks the writer to store the queue state. It never blocks the
@@ -373,6 +373,7 @@ func persistEntry(job *downloadJob) (downloadPersistJob, bool) {
 	if queuedAt.IsZero() {
 		queuedAt = time.Now()
 	}
+	priority, _ := quark.NormalizePriority(job.Priority)
 	return downloadPersistJob{
 		ID:          job.ID,
 		TaskName:    job.TaskName,
@@ -384,5 +385,6 @@ func persistEntry(job *downloadJob) (downloadPersistJob, bool) {
 		MinFreeGB:   job.MinFreeGB,
 		QueuedAt:    queuedAt.Format(time.RFC3339),
 		Done:        done,
+		Priority:    priority,
 	}, true
 }

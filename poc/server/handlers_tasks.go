@@ -222,6 +222,15 @@ func validateTask(task *quark.Task) error {
 			return err
 		}
 	}
+	// Both /api/tasks and the inline task of /api/run validate here, so a typo in
+	// the queue priority is rejected once, at save time, with the legal values
+	// listed. An empty value stays empty: a task that never chose a priority must
+	// not grow a "priority": "normal" key in the config file.
+	if priority, ok := quark.NormalizePriority(task.Priority); !ok {
+		return fmt.Errorf("priority 只能是 %s 之一", strings.Join(quark.PriorityValues(), " / "))
+	} else if strings.TrimSpace(task.Priority) != "" {
+		task.Priority = priority
+	}
 	return nil
 }
 

@@ -400,6 +400,7 @@ func (s *Server) enqueueTaskDownload(task *quark.Task, tree *quark.Tree, snapsho
 		Overwrite:   jobOverwrite,
 		Client:      client,
 		OnFinish:    onFinish,
+		Priority:    task.Priority,
 	}
 	// Byte progress is only meaningful when every item carries its size.
 	complete := true

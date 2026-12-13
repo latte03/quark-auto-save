@@ -220,9 +220,10 @@ export function TaskSheet({
               <>
                 <MatchSection open={open} />
                 <PluginsSection open={open} />
-                <AdvancedSection />
               </>
             )}
+            {/* 高级分组两种任务都显示：队列优先级对仅下载任务同样生效。 */}
+            <AdvancedSection />
           </SheetBody>
 
           <SheetFooter className="flex-row items-center justify-between gap-2">

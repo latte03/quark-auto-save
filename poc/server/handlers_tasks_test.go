@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -653,5 +654,122 @@ func TestTaskUpgradeRejectsUnsupportedRequests(t *testing.T) {
 	response.Body.Close()
 	if response.StatusCode != http.StatusBadRequest || !strings.Contains(decodeMessage(t, raw), "confirm=true") {
 		t.Fatalf("empty body = %d: %s", response.StatusCode, raw)
+	}
+}
+
+// ---------- 队列优先级 (P1-1) ----------
+
+// TestValidateTaskPriorityValues pins the write-path rule of P1-1: an empty
+// priority stays empty (so an old config keeps its bytes), a known value is
+// canonicalized, and anything else is rejected instead of silently becoming
+// normal.
+func TestValidateTaskPriorityValues(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+		bad   bool
+	}{
+		{"", "", false},
+		{"high", "high", false},
+		{"HIGH", "high", false},
+		{"  normal  ", "normal", false},
+		{"low", "low", false},
+		{"urgent", "", true},
+		{"high2", "", true},
+	}
+	for _, tc := range cases {
+		task := &quark.Task{
+			TaskName: "优先级",
+			SavePath: "/tv/优先级",
+			ShareURL: "https://pan.quark.cn/s/abc",
+			Priority: tc.input,
+		}
+		err := validateTask(task)
+		if tc.bad {
+			if err == nil || !strings.Contains(err.Error(), "priority") {
+				t.Fatalf("priority=%q 没有被拒绝：%v", tc.input, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("priority=%q 被拒：%v", tc.input, err)
+		}
+		if task.Priority != tc.want {
+			t.Fatalf("priority=%q 规范化后 = %q，want %q", tc.input, task.Priority, tc.want)
+		}
+	}
+}
+
+// TestTaskPrioritySaveValidation covers the two API entry points that share
+// validateTask: saving a task and the inline task of POST /api/run.
+func TestTaskPrioritySaveValidation(t *testing.T) {
+	instance, ts := newTestServer(t)
+	client := loginClient(t, ts.URL)
+
+	task := func(priority string) map[string]any {
+		payload := map[string]any{
+			"taskname": "优先级",
+			"shareurl": "https://pan.quark.cn/s/abc",
+			"savepath": "/tv/优先级",
+			"runweek":  []int{1, 2, 3, 4, 5, 6, 7},
+		}
+		if priority != "" {
+			payload["priority"] = priority
+		}
+		return payload
+	}
+
+	// 未知值在保存时 400 并列出合法值，不是悄悄降级成 normal。
+	response, body := postJSON(t, client, ts.URL+"/api/tasks", map[string]any{"task": task("urgent")})
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("非法 priority 状态 = %d：%s", response.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "priority") || !strings.Contains(string(body), "high / normal / low") {
+		t.Fatalf("错误信息没有列出合法值：%s", body)
+	}
+
+	// 没选优先级的任务不能长出 priority 键（旧配置字节不变）。
+	response, body = postJSON(t, client, ts.URL+"/api/tasks", map[string]any{"task": task("")})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("无 priority 的任务保存失败 = %d：%s", response.StatusCode, body)
+	}
+	configBytes, err := os.ReadFile(instance.opts.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(configBytes), `"priority"`) {
+		t.Fatalf("未设置优先级却写入了 priority 键：\n%s", configBytes)
+	}
+
+	// 合法值存成规范形式，任务列表里能看到。
+	response, body = postJSON(t, client, ts.URL+"/api/tasks", map[string]any{"task": task("HIGH")})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("合法 priority 被拒 = %d：%s", response.StatusCode, body)
+	}
+	var payload struct {
+		Data struct {
+			Tasks []map[string]any `json:"tasks"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("任务列表不是合法 JSON: %v", err)
+	}
+	if len(payload.Data.Tasks) != 2 {
+		t.Fatalf("任务数 = %d，want 2", len(payload.Data.Tasks))
+	}
+	if got := payload.Data.Tasks[1]["priority"]; got != "high" {
+		t.Fatalf("保存后的 priority = %v，want high", got)
+	}
+	if _, ok := payload.Data.Tasks[0]["priority"]; ok {
+		t.Fatalf("没设优先级的任务不应带 priority 键：%+v", payload.Data.Tasks[0])
+	}
+
+	// POST /api/run 的 inline 临时任务走同一套校验。
+	response, body = postJSON(t, client, ts.URL+"/api/run", map[string]any{"task": task("urgent"), "write": false})
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("inline 非法 priority 状态 = %d：%s", response.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "high / normal / low") {
+		t.Fatalf("inline 错误信息没有列出合法值：%s", body)
 	}
 }

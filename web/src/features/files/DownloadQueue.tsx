@@ -15,6 +15,7 @@ import { cn } from "../../lib/utils";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { ScrollArea } from "../../components/ui/scroll-area";
+import { PriorityBadge } from "./PriorityBadge";
 import { useDownloadQueue } from "./useDownloadQueue";
 
 const itemStateLabels: Record<DownloadItemState, string> = {
@@ -118,6 +119,8 @@ export function DownloadQueue() {
           >
             {label}
           </Badge>
+          {/* 后端已按优先级出队；只有高/低才需要在这里标出来。 */}
+          <PriorityBadge priority={job.priority} />
           <span className="ml-auto font-mono text-[12px] tabular-nums text-subtle">
             {handled}/{job.total} · {formatBytes(job.bytes)}
             {job.status === "running" && (job.speed ?? 0) > 0

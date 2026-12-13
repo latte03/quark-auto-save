@@ -454,3 +454,87 @@ func TestTaskResaveDefaultsOff(t *testing.T) {
 		t.Fatalf("resave:true not persisted: %s", encoded)
 	}
 }
+
+// TestTaskPriorityDefaultsAndRoundTrip pins the P1-1 write contract: a task that
+// never chose a priority keeps its config bytes, a chosen one round-trips, and an
+// unknown value written by another version reads as normal instead of blocking
+// the load.
+func TestTaskPriorityDefaultsAndRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"tasklist":[{"taskname":"旧任务","savepath":"/tv"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 改点别的把文件重写一遍：没有选过优先级的任务不应多出 priority 键。
+	cfg.Tasks[0].ShareURLBan = "分享已失效"
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(saved), `"priority"`) {
+		t.Fatalf("save introduced priority:\n%s", saved)
+	}
+
+	// 选过的优先级要能原样往返。
+	if err := os.WriteFile(path, []byte(`{"tasklist":[{"taskname":"升级","savepath":"/tv","priority":"high"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Tasks[0].Priority; got != "high" {
+		t.Fatalf("加载的 priority = %q，want high", got)
+	}
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Tasks[0].Priority; got != "high" {
+		t.Fatalf("往返后的 priority = %q，want high", got)
+	}
+
+	// 未来版本写的未知值：加载不能失败，按 normal 解释。
+	if err := os.WriteFile(path, []byte(`{"tasklist":[{"taskname":"未来版本","savepath":"/tv","priority":"urgent"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadConfig(path)
+	if err != nil {
+		t.Fatalf("未知 priority 阻塞了加载: %v", err)
+	}
+	if got := PriorityRank(cfg.Tasks[0].Priority); got != 2 {
+		t.Fatalf("未知 priority 的权重 = %d，want normal(2)", got)
+	}
+
+	cases := []struct {
+		input string
+		want  string
+		known bool
+	}{
+		{"", PriorityNormal, true},
+		{"high", PriorityHigh, true},
+		{" HIGH ", PriorityHigh, true},
+		{"normal", PriorityNormal, true},
+		{"low", PriorityLow, true},
+		{"urgent", PriorityNormal, false},
+	}
+	for _, tc := range cases {
+		got, known := NormalizePriority(tc.input)
+		if got != tc.want || known != tc.known {
+			t.Fatalf("NormalizePriority(%q) = %q,%v，want %q,%v", tc.input, got, known, tc.want, tc.known)
+		}
+	}
+	if PriorityRank(PriorityHigh) <= PriorityRank(PriorityNormal) || PriorityRank(PriorityNormal) <= PriorityRank(PriorityLow) {
+		t.Fatal("优先级权重顺序必须是 high > normal > low")
+	}
+}
