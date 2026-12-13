@@ -354,6 +354,48 @@ func (s *Server) buildTools() []*Tool {
 			}, "shareurl"),
 			Handler: s.toolShareSummary,
 		},
+		{
+			Name: "local_batch",
+			Description: "批量操作 NAS 本地文件（delete/rename/move/copy），一次最多 200 项，逐项返回 ok/error（含 trashed_to / destination），部分失败不回滚。" +
+				"delete 默认只是把文件移到「本地根/.qas-trash/<时间戳>/」而不是真删，hard=true 才直接删除且不可恢复；delete 必须显式传 confirm=true，否则本工具直接拒绝、不发出请求（不替调用方确认）。" +
+				"路径必须落在服务端配置的本地根（全局下载目录或任务自己的目录）内，越界、含 ..、软链指向外部都会被逐条拒绝；任务运行中接口返回 409。" +
+				"move 跨存储空间只支持普通文件；copy 是流式复制并保留 mtime。",
+			Schema: objectSchema(map[string]any{
+				"op": map[string]any{
+					"type":        "string",
+					"enum":        []string{"delete", "rename", "move", "copy"},
+					"description": "操作类型：delete 删除 / rename 重命名 / move 移动 / copy 复制",
+				},
+				"items": arraySchema(objectSchema(map[string]any{
+					"path": stringSchema("本地绝对路径，必须落在配置的本地根内"),
+					"name": stringSchema("该条目的新名称（仅 rename），覆盖请求级 name"),
+				}), "要操作的文件或目录，1-200 项"),
+				"name":       stringSchema("rename 的统一新名称；需要逐条命名时改用 items[].name"),
+				"target_dir": stringSchema("move/copy 的目标目录（本地绝对路径，必须落在允许的根内）"),
+				"confirm":    booleanSchema("delete 必须为 true，表示确认（默认移入回收目录）"),
+				"hard":       booleanSchema("仅 delete 有意义：true 时直接删除、不可恢复；默认 false 移入 .qas-trash"),
+			}, "op", "items"),
+			Write:       true,
+			Destructive: true,
+			Handler:     s.toolLocalBatch,
+		},
+		{
+			Name: "media_index",
+			Description: "读取 NAS 上的媒体索引（qas probe 生成）：每个文件的时长/分辨率/编码/码率 + summary 分布；只读，不会触发 probe 或重新扫盘。" +
+				"索引需要先在 NAS 上运行 `qas probe -dir <目录>` 建立，否则返回 404（文案会写明要跑的命令）。" +
+				"below 是码率阈值（kbps），只返回低于它的条目（probe 失败、无码率的条目会一起排除）；sort 默认码率升序，可选 path；limit 限制条数。",
+			Schema: objectSchema(map[string]any{
+				"path":  stringSchema("要查询的本地媒体目录，例如 /vol2/1000/影视"),
+				"below": integerSchema("码率阈值（kbps），只返回低于它的条目；省略=不过滤"),
+				"sort": map[string]any{
+					"type":        "string",
+					"enum":        []string{"bitrate", "path"},
+					"description": "排序：bitrate 按码率升序（默认）/ path 按路径",
+				},
+				"limit": integerSchema("最多返回多少条，省略=全部"),
+			}, "path"),
+			Handler: s.toolMediaIndex,
+		},
 	}
 }
 
@@ -995,6 +1037,112 @@ func (s *Server) toolShareSummary(ctx context.Context, args map[string]any) (any
 	}
 	var data map[string]any
 	if err := s.api.post(ctx, "/api/share/summary", body, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// ---------- local (NAS filesystem) batch operations ----------
+
+// maxLocalBatchItems mirrors the server's own cap, so an oversized list fails
+// locally with the limit spelled out instead of one opaque 400.
+const maxLocalBatchItems = 200
+
+func (s *Server) toolLocalBatch(ctx context.Context, args map[string]any) (any, error) {
+	op := strings.ToLower(stringArg(args, "op"))
+	switch op {
+	case "delete", "rename", "move", "copy":
+	default:
+		return nil, fmt.Errorf("op 只支持 delete / rename / move / copy，收到 %q", op)
+	}
+	rawItems, ok := args["items"].([]any)
+	if !ok || len(rawItems) == 0 {
+		return nil, fmt.Errorf("items 需要 1 到 %d 个本地路径", maxLocalBatchItems)
+	}
+	if len(rawItems) > maxLocalBatchItems {
+		return nil, fmt.Errorf("一次最多处理 %d 项，请分批调用", maxLocalBatchItems)
+	}
+	items := make([]map[string]any, 0, len(rawItems))
+	for index, raw := range rawItems {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("items[%d] 必须是含 path 的对象", index)
+		}
+		path := stringArg(item, "path")
+		if path == "" {
+			return nil, fmt.Errorf("items[%d].path 不能为空", index)
+		}
+		entry := map[string]any{"path": path}
+		if name := stringArg(item, "name"); name != "" {
+			entry["name"] = name
+		}
+		items = append(items, entry)
+	}
+	// A local delete cannot be undone by re-downloading it, so it waits for the
+	// caller's explicit confirmation; the tool never fills confirm in.
+	confirm := boolArg(args, "confirm")
+	if op == "delete" && !confirm {
+		return nil, errors.New("本地删除需要显式 confirm=true（默认移入回收目录，hard=true 才真删；本工具不会替调用方确认）")
+	}
+	targetDir := stringArg(args, "target_dir")
+	if (op == "move" || op == "copy") && targetDir == "" {
+		return nil, errors.New("move/copy 需要 target_dir")
+	}
+	body := map[string]any{
+		"op":         op,
+		"items":      items,
+		"name":       stringArg(args, "name"),
+		"target_dir": targetDir,
+		"confirm":    confirm,
+		"hard":       boolArg(args, "hard"),
+	}
+	var data map[string]any
+	// A 409 means a task run currently owns the filesystem; the handler's
+	// Chinese wording is passed through unchanged.
+	if err := s.api.post(ctx, "/api/local/batch", body, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// ---------- media index ----------
+
+func (s *Server) toolMediaIndex(ctx context.Context, args map[string]any) (any, error) {
+	path := stringArg(args, "path")
+	if path == "" {
+		return nil, errors.New("path 不能为空（要查询的本地媒体目录，例如 /vol2/1000/影视）")
+	}
+	query := url.Values{"path": {path}}
+	below, err := intArg(args, "below", 0)
+	if err != nil {
+		return nil, err
+	}
+	if below < 0 {
+		return nil, errors.New("below 必须是非负整数（单位 kbps）")
+	}
+	if below > 0 {
+		query.Set("below", strconv.Itoa(below))
+	}
+	limit, err := intArg(args, "limit", 0)
+	if err != nil {
+		return nil, err
+	}
+	if limit < 0 {
+		return nil, errors.New("limit 必须是非负整数")
+	}
+	if limit > 0 {
+		query.Set("limit", strconv.Itoa(limit))
+	}
+	if order := stringArg(args, "sort"); order != "" {
+		switch order {
+		case "bitrate", "path":
+			query.Set("sort", order)
+		default:
+			return nil, fmt.Errorf("sort 只支持 bitrate 或 path，收到 %q", order)
+		}
+	}
+	var data map[string]any
+	if err := s.api.get(ctx, "/api/media/index", query, &data); err != nil {
 		return nil, err
 	}
 	return data, nil

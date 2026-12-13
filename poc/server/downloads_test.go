@@ -1221,3 +1221,312 @@ func TestDownloadsDetailQueryShape(t *testing.T) {
 		t.Fatalf("detail 明细 = %+v", items)
 	}
 }
+
+// ---------- P1-1 队列优先级 ----------
+
+// TestPausedHighPriorityDoesNotPreempt keeps the yield rule narrow: a paused
+// batch waits for the user and must never take a running batch's slot.
+func TestPausedHighPriorityDoesNotPreempt(t *testing.T) {
+	queue := &downloadQueue{jobs: map[string]*downloadJob{}, queue: make(chan *downloadJob, 8)}
+	running := &downloadJob{
+		ID: "dl-low", TaskName: "追更", Root: "/vol2/tv/追更", status: "running", Priority: "low",
+		Items: []downloadItem{{RelPath: "a.mkv", FID: "f1"}},
+	}
+	waiting := &downloadJob{
+		ID: "dl-high", TaskName: "升级", Root: "/vol2/tv/升级", status: "paused", Priority: "high",
+		Items: []downloadItem{{RelPath: "b.mkv", FID: "f2"}},
+	}
+	queue.jobs[running.ID] = running
+	queue.jobs[waiting.ID] = waiting
+	queue.order = []string{running.ID, waiting.ID}
+
+	if queue.preferHigher(running) {
+		t.Fatal("暂停中的高优先级批次不该抢占，它需要用户先恢复")
+	}
+	waiting.setStatus("queued")
+	if !queue.preferHigher(running) {
+		t.Fatal("排队中的高优先级批次必须让正在跑的低优先级批次让位")
+	}
+	// 同优先级不抢占：按入队序跑完即可。
+	waiting.setStatus("queued")
+	waiting.Priority = "low"
+	if queue.preferHigher(running) {
+		t.Fatal("同优先级不应抢占")
+	}
+}
+
+func TestQueueOrdersByPriorityThenEnqueueOrder(t *testing.T) {
+	queue := &downloadQueue{jobs: map[string]*downloadJob{}, queue: make(chan *downloadJob, 8)}
+	enqueue := func(name, priority string) string {
+		return queue.Enqueue(&downloadJob{
+			TaskName: name,
+			Root:     "/vol2/tv/" + name,
+			Priority: priority,
+			Items:    []downloadItem{{RelPath: name + ".mkv", FID: name}},
+		})
+	}
+	lowFirst := enqueue("low-one", "low")
+	normal := enqueue("normal-one", "normal")
+	high := enqueue("high-one", "high")
+	lowSecond := enqueue("low-two", "low")
+	// 未知值在入队侧按 normal 处理（写接口早已返回 400，这里是防御性归一化）。
+	unknown := enqueue("unknown-one", "urgent")
+
+	want := map[string]int{high: 1, normal: 2, unknown: 3, lowFirst: 4, lowSecond: 5}
+	for _, detail := range []bool{false, true} {
+		views := queue.Snapshot()
+		if detail {
+			views = queue.SnapshotDetail()
+		}
+		positions := map[string]int{}
+		priorities := map[string]string{}
+		for _, view := range views {
+			positions[view.ID] = view.QueuePos
+			priorities[view.ID] = view.Priority
+		}
+		for id, position := range want {
+			if got := positions[id]; got != position {
+				t.Fatalf("detail=%v 批次 %s 的 queue_pos = %d，want %d（全部：%v）",
+					detail, id, got, position, positions)
+			}
+		}
+		// 徽标只给非默认批次，normal 一律省略。
+		if priorities[high] != "high" || priorities[lowFirst] != "low" || priorities[normal] != "" || priorities[unknown] != "" {
+			t.Fatalf("detail=%v priority 字段 = %v", detail, priorities)
+		}
+	}
+}
+
+func TestHighPriorityTakesOverAtFileBoundary(t *testing.T) {
+	payloadLowOne := bytes.Repeat([]byte("L1"), 40)
+	payloadLowTwo := bytes.Repeat([]byte("L2"), 40)
+	payloadHigh := bytes.Repeat([]byte("HH"), 40)
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	var mu sync.Mutex
+	var served []string
+	client, _ := cloudCountingDownloads(t, func(fid string, w http.ResponseWriter) {
+		mu.Lock()
+		served = append(served, fid)
+		mu.Unlock()
+		switch fid {
+		case "low1":
+			startedOnce.Do(func() { close(started) })
+			<-gate
+			_, _ = w.Write(payloadLowOne)
+		case "low2":
+			_, _ = w.Write(payloadLowTwo)
+		case "high1":
+			_, _ = w.Write(payloadHigh)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	allowTempDownloadRoots(t)
+
+	var logs strings.Builder
+	queue := newDownloadQueue(log.New(&logs, "", 0))
+
+	lowDone := make(chan string, 1)
+	low := &downloadJob{
+		TaskName: "日常追更", Root: t.TempDir(), Client: client, Priority: "low", Concurrency: 1,
+		Items: []downloadItem{
+			{RelPath: "low1.mkv", FID: "low1", Size: int64(len(payloadLowOne))},
+			{RelPath: "low2.mkv", FID: "low2", Size: int64(len(payloadLowTwo))},
+		},
+	}
+	low.OnFinish = func(status string) { lowDone <- status }
+	queue.Enqueue(low)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("低优先级批次的第一个文件没有开始")
+	}
+
+	// 90G 的升级批次后到：它是高优先级，不该排在日常追更后面。
+	highDone := make(chan string, 1)
+	high := &downloadJob{
+		TaskName: "临时升级", Root: t.TempDir(), Client: client, Priority: "high", Concurrency: 1,
+		Items: []downloadItem{{RelPath: "high1.mkv", FID: "high1", Size: int64(len(payloadHigh))}},
+	}
+	high.OnFinish = func(status string) { highDone <- status }
+	if id := queue.Enqueue(high); id == "" {
+		t.Fatal("高优先级批次没有入队")
+	}
+
+	close(gate)
+	if status := waitFinish(t, highDone); status != "done" {
+		t.Fatalf("高优先级批次状态 = %q", status)
+	}
+	if status := waitFinish(t, lowDone); status != "done" {
+		t.Fatalf("低优先级批次状态 = %q", status)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), served...)
+	mu.Unlock()
+	want := []string{"low1", "high1", "low2"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("文件请求顺序 = %v，want %v（高优先级应插在 low1 之后、low2 之前）", got, want)
+	}
+	if low.isPaused() {
+		t.Fatal("让位不是暂停，用户不需要干预")
+	}
+	if view := low.view(); view.Done != 2 || view.Failed != 0 {
+		t.Fatalf("低优先级批次 = %+v，want done=2", view)
+	}
+	if !strings.Contains(logs.String(), "让位") {
+		t.Fatalf("缺少让位日志：\n%s", logs.String())
+	}
+}
+
+func TestSamePriorityKeepsEnqueueOrder(t *testing.T) {
+	payload := bytes.Repeat([]byte("x"), 20)
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	var mu sync.Mutex
+	var served []string
+	client, _ := cloudCountingDownloads(t, func(fid string, w http.ResponseWriter) {
+		mu.Lock()
+		served = append(served, fid)
+		mu.Unlock()
+		if fid == "gate" {
+			startedOnce.Do(func() { close(started) })
+			<-gate
+		}
+		_, _ = w.Write(payload)
+	})
+	allowTempDownloadRoots(t)
+
+	queue := newDownloadQueue(nil)
+	finished := make(chan string, 8)
+	newJob := func(name, fid, root string) *downloadJob {
+		job := &downloadJob{
+			TaskName: name, Root: root, Client: client, Priority: "normal", Concurrency: 1,
+			Items: []downloadItem{{RelPath: name + ".mkv", FID: fid, Size: int64(len(payload))}},
+		}
+		job.OnFinish = func(string) { finished <- name }
+		return job
+	}
+	root := t.TempDir()
+
+	// 先占住 worker，让后面两个同优先级批次都在队列里等。
+	queue.Enqueue(newJob("gate", "gate", root))
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("占位批次没有开始")
+	}
+	queue.Enqueue(newJob("first", "f1", root))
+	queue.Enqueue(newJob("second", "f2", root))
+	close(gate)
+
+	order := make([]string, 0, 3)
+	for index := 0; index < 3; index++ {
+		select {
+		case name := <-finished:
+			order = append(order, name)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("只完成了 %v", order)
+		}
+	}
+	if strings.Join(order, ",") != "gate,first,second" {
+		t.Fatalf("完成顺序 = %v，want gate,first,second（同优先级按入队序）", order)
+	}
+}
+
+func TestQueuePriorityPersistedAndRestored(t *testing.T) {
+	path := filepath.Join(t.TempDir(), downloadsFileName)
+	queue := &downloadQueue{jobs: map[string]*downloadJob{}, queue: make(chan *downloadJob, 8), persistPath: path}
+	queue.order = []string{"dl-high", "dl-default"}
+	queue.jobs["dl-high"] = &downloadJob{
+		ID: "dl-high", TaskName: "升级", Root: "/vol2/tv/升级", Priority: "high", status: "queued",
+		Items: []downloadItem{{RelPath: "a.mkv", FID: "f1", Size: 1}},
+	}
+	// 没写 priority 的批次按 normal 存：队列文件是运行态快照，写清楚比省字段重要。
+	queue.jobs["dl-default"] = &downloadJob{
+		ID: "dl-default", TaskName: "追更", Root: "/vol2/tv/追更", status: "queued",
+		Items: []downloadItem{{RelPath: "b.mkv", FID: "f2", Size: 1}},
+	}
+	queue.persistNow()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored downloadPersistFile
+	if err := json.Unmarshal(data, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.Jobs) != 2 || stored.Jobs[0].Priority != "high" || stored.Jobs[1].Priority != "normal" {
+		t.Fatalf("落盘 priority = %+v", stored.Jobs)
+	}
+
+	// 旧版本的队列文件没有 priority 键：读成 normal，不能报错。
+	legacyPath := filepath.Join(t.TempDir(), downloadsFileName)
+	legacy := `{"jobs":[{"id":"dl-old","task_name":"旧","root":"/vol2/tv/旧","status":"queued",` +
+		`"items":[{"rel":"c.mkv","fid":"f3","size":1}],"queued_at":"2026-01-01T00:00:00Z"}]}`
+	if err := os.WriteFile(legacyPath, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	restoredLegacy := &downloadQueue{jobs: map[string]*downloadJob{}, queue: make(chan *downloadJob, 8), persistPath: legacyPath}
+	restoredLegacy.restore()
+	if got := restoredLegacy.get("dl-old"); got == nil || got.Priority != "normal" {
+		t.Fatalf("旧文件恢复的批次 = %+v，want priority=normal", got)
+	}
+
+	restored := &downloadQueue{jobs: map[string]*downloadJob{}, queue: make(chan *downloadJob, 8), persistPath: path}
+	restored.restore()
+	if got := restored.get("dl-high"); got == nil || got.Priority != "high" {
+		t.Fatalf("恢复后 priority = %+v，want high", got)
+	}
+	// Snapshot 是"新的在前"，所以按 ID 找位次，别按切片下标。
+	position := map[string]int{}
+	priorities := map[string]string{}
+	views := restored.Snapshot()
+	for _, view := range views {
+		position[view.ID] = view.QueuePos
+		priorities[view.ID] = view.Priority
+	}
+	if position["dl-high"] != 1 || position["dl-default"] != 2 || priorities["dl-high"] != "high" {
+		t.Fatalf("恢复后队列视图 = %+v，want 高优先级排第 1", views)
+	}
+}
+
+// TestTaskPriorityReachesQueuedBatch pins the plumbing from the task into the
+// queue (the job is built in download_collect.go, the queue sorts by it).
+func TestTaskPriorityReachesQueuedBatch(t *testing.T) {
+	instance, _, root := newDownloadOnlyServer(t)
+	// 用例结束前先停掉持久化 writer，再去等批次终止：worker 还在 prepare/transfer
+	// 时 t.Cleanup 会恢复全局 localRootValidator，-race 会判成竞争。
+	t.Cleanup(instance.downloads.detachPersistence)
+	client := instance.newClient("__pus=only")
+	task := &quark.Task{
+		TaskName:      "临时升级",
+		SavePath:      "/tv/源目录",
+		DownloadOnly:  true,
+		Priority:      "high",
+		LocalDownload: &quark.TaskDownload{Enable: true, Dir: root},
+	}
+	queued, count := instance.enqueueTaskDownload(task, nil, instance.store.Snapshot(), client, func(string, ...any) {}, nil)
+	if !queued || count != 1 {
+		t.Fatalf("入队 = %v/%d，want true/1", queued, count)
+	}
+	views := instance.downloads.Snapshot()
+	if len(views) != 1 || views[0].Priority != "high" {
+		t.Fatalf("队列视图 = %+v，want priority=high", views)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		views = instance.downloads.Snapshot()
+		if len(views) == 1 && views[0].Status != "queued" && views[0].Status != "running" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("批次没有在超时前结束：%+v", views)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

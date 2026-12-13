@@ -30,6 +30,13 @@ type fakeAPI struct {
 	// answers from /api/links/check; zero keeps the happy path.
 	checkStatus  int
 	checkMessage string
+	// local batch / media index payloads and forced failures.
+	localBatchBodies []map[string]any
+	localStatus      int
+	localMessage     string
+	mediaQueries     []url.Values
+	mediaStatus      int
+	mediaMessage     string
 }
 
 type fakePost struct {
@@ -204,6 +211,38 @@ func (f *fakeAPI) handler(t *testing.T) http.HandlerFunc {
 					"outbound_concurrency": 8,
 				},
 				"remote": map[string]any{"reachable": false, "servers": []string{}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/local/batch":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.mu.Lock()
+			f.localBatchBodies = append(f.localBatchBodies, body)
+			status, message := f.localStatus, f.localMessage
+			f.mu.Unlock()
+			if status != 0 {
+				writeError(w, status, message)
+				return
+			}
+			write(w, map[string]any{
+				"op": body["op"], "total": 2, "succeeded": 1, "failed": 1, "hard": body["hard"],
+				"results": []map[string]any{
+					{"index": 0, "path": "/vol2/1000/a.mp4", "ok": true, "trashed_to": "/vol2/1000/.qas-trash/1700000000/a.mp4"},
+					{"index": 1, "path": "/etc/passwd", "ok": false, "error": "路径不在允许的本地目录内：/etc/passwd"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/media/index":
+			f.mu.Lock()
+			f.mediaQueries = append(f.mediaQueries, r.URL.Query())
+			status, message := f.mediaStatus, f.mediaMessage
+			f.mu.Unlock()
+			if status != 0 {
+				writeError(w, status, message)
+				return
+			}
+			write(w, map[string]any{
+				"root": r.URL.Query().Get("path"), "total": 1, "below": 0,
+				"entries": []map[string]any{{"path": "/vol2/1000/影视/01.mkv", "size": 1024, "bitrate": 800}},
+				"summary": map[string]any{"count": 1, "min": 800, "median": 800, "max": 800, "below_count": 0},
 			})
 		default:
 			t.Errorf("unexpected API call %s %s", r.Method, r.URL.Path)
@@ -630,15 +669,17 @@ func hasRequired(schema map[string]any, key string) bool {
 func TestToolsListExposesDownloadBatchAndShareTools(t *testing.T) {
 	server, _, _ := newTestServer(t, false)
 	catalog := toolCatalog(t, server)
-	// 22 original tools + 8 queue/batch/share tools + 2 pansou tools.
-	if len(catalog) != 32 {
-		t.Fatalf("tool count = %d, want 32", len(catalog))
+	// 22 original tools + 8 queue/batch/share tools + 2 pansou tools
+	// + local_batch and media_index.
+	if len(catalog) != 34 {
+		t.Fatalf("tool count = %d, want 34", len(catalog))
 	}
 	for _, name := range []string{
 		"get_status", "list_tasks", "run_tasks", "delete_file", "add_task", "notify_test",
 		"list_downloads", "pause_download", "resume_download", "cancel_download", "clear_downloads",
 		"batch_files", "share_tree", "share_summary",
 		"search_shares", "check_links", "pansou_health",
+		"local_batch", "media_index",
 	} {
 		if catalog[name] == nil {
 			t.Fatalf("missing tool %s", name)
@@ -742,16 +783,73 @@ func TestToolsListExposesDownloadBatchAndShareTools(t *testing.T) {
 		t.Fatalf("check_links must not require proxy_url")
 	}
 
+	localBatch := schemaOf(t, catalog, "local_batch")
+	for _, key := range []string{"op", "items"} {
+		if !hasRequired(localBatch, key) {
+			t.Fatalf("local_batch must require %s: %#v", key, localBatch)
+		}
+	}
+	localOp := schemaProperty(t, localBatch, "op")
+	localEnum, _ := localOp["enum"].([]string)
+	if len(localEnum) != 4 || localEnum[0] != "delete" || localEnum[3] != "copy" {
+		t.Fatalf("local_batch op enum = %#v", localOp["enum"])
+	}
+	localItems := schemaProperty(t, localBatch, "items")
+	if kind := localItems["type"]; kind != "array" {
+		t.Fatalf("local_batch items type = %v", kind)
+	}
+	localItemSchema, _ := localItems["items"].(map[string]any)
+	localItemProps, _ := localItemSchema["properties"].(map[string]any)
+	if _, ok := localItemProps["path"]; !ok {
+		t.Fatalf("local_batch item schema = %#v", localItemSchema)
+	}
+	for key, want := range map[string]string{
+		"hard": "boolean", "confirm": "boolean", "target_dir": "string", "name": "string",
+	} {
+		if kind := schemaProperty(t, localBatch, key)["type"]; kind != want {
+			t.Fatalf("local_batch %s type = %v, want %s", key, kind, want)
+		}
+		if hasRequired(localBatch, key) {
+			t.Fatalf("local_batch must not require %s", key)
+		}
+	}
+	localAnnotations, _ := catalog["local_batch"]["annotations"].(map[string]any)
+	if localAnnotations["readOnlyHint"] != false || localAnnotations["destructiveHint"] != true {
+		t.Fatalf("local_batch annotations = %#v", localAnnotations)
+	}
+
+	media := schemaOf(t, catalog, "media_index")
+	if !hasRequired(media, "path") {
+		t.Fatalf("media_index must require path: %#v", media)
+	}
+	for key, want := range map[string]string{"below": "integer", "limit": "integer", "sort": "string"} {
+		prop := schemaProperty(t, media, key)
+		if kind := prop["type"]; kind != want {
+			t.Fatalf("media_index %s type = %v, want %s", key, kind, want)
+		}
+		if hasRequired(media, key) {
+			t.Fatalf("media_index must not require %s", key)
+		}
+	}
+	sortEnum, _ := schemaProperty(t, media, "sort")["enum"].([]string)
+	if len(sortEnum) != 2 || sortEnum[0] != "bitrate" || sortEnum[1] != "path" {
+		t.Fatalf("media_index sort enum = %#v", schemaProperty(t, media, "sort")["enum"])
+	}
+	mediaAnnotations, _ := catalog["media_index"]["annotations"].(map[string]any)
+	if mediaAnnotations["readOnlyHint"] != true {
+		t.Fatalf("media_index annotations = %#v", mediaAnnotations)
+	}
+
 	// Only the queue controls and batch writes are hidden in read-only mode;
 	// the two share walkers stay available because they never mutate anything.
 	readOnlyServer, _, _ := newTestServer(t, true)
 	readOnlyCatalog := toolCatalog(t, readOnlyServer)
-	for _, name := range []string{"pause_download", "resume_download", "cancel_download", "clear_downloads", "batch_files"} {
+	for _, name := range []string{"pause_download", "resume_download", "cancel_download", "clear_downloads", "batch_files", "local_batch"} {
 		if readOnlyCatalog[name] != nil {
 			t.Fatalf("read-only list contains %s", name)
 		}
 	}
-	for _, name := range []string{"list_downloads", "share_tree", "share_summary", "search_shares", "check_links", "pansou_health"} {
+	for _, name := range []string{"list_downloads", "share_tree", "share_summary", "search_shares", "check_links", "pansou_health", "media_index"} {
 		if readOnlyCatalog[name] == nil {
 			t.Fatalf("read-only list missing %s", name)
 		}
@@ -1085,5 +1183,176 @@ func TestPansouHealthTool(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Fatalf("health = %s", text)
 		}
+	}
+}
+
+// ---------- local batch / media index ----------
+
+func TestLocalBatchConfirmAndHardPassthrough(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	// Without confirm nothing leaves the tool, even before the server's own 400.
+	blocked := callTool(t, server, "local_batch", map[string]any{
+		"op":    "delete",
+		"items": []any{map[string]any{"path": "/vol2/1000/a.mp4"}},
+	})
+	if !blocked.IsError || !strings.Contains(resultText(t, blocked), "confirm") {
+		t.Fatalf("blocked = %#v", blocked)
+	}
+	if len(fake.localBatchBodies) != 0 {
+		t.Fatalf("local delete was sent without confirm: %#v", fake.localBatchBodies)
+	}
+
+	trashed := resultText(t, callTool(t, server, "local_batch", map[string]any{
+		"op":      "delete",
+		"items":   []any{map[string]any{"path": "/vol2/1000/a.mp4"}},
+		"confirm": true,
+	}))
+	if !strings.Contains(trashed, "trashed_to") {
+		t.Fatalf("trash result = %s", trashed)
+	}
+	if fake.localBatchBodies[0]["hard"] != false {
+		t.Fatalf("default hard = %#v", fake.localBatchBodies[0]["hard"])
+	}
+
+	hard := resultText(t, callTool(t, server, "local_batch", map[string]any{
+		"op":      "delete",
+		"items":   []any{map[string]any{"path": "/vol2/1000/a.mp4"}},
+		"confirm": true,
+		"hard":    true,
+	}))
+	if !strings.Contains(hard, "路径不在允许的本地目录内") {
+		t.Fatalf("per-item error not forwarded: %s", hard)
+	}
+	if fake.localBatchBodies[1]["hard"] != true || fake.localBatchBodies[1]["confirm"] != true {
+		t.Fatalf("hard delete body = %#v", fake.localBatchBodies[1])
+	}
+
+	renamed := callTool(t, server, "local_batch", map[string]any{
+		"op":    "rename",
+		"items": []any{map[string]any{"path": "/vol2/1000/a.mp4", "name": "b.mp4"}},
+		"name":  "统一名.mp4",
+	})
+	if renamed.IsError {
+		t.Fatal(resultText(t, renamed))
+	}
+	renameBody := fake.localBatchBodies[2]
+	if renameBody["name"] != "统一名.mp4" {
+		t.Fatalf("rename body = %#v", renameBody)
+	}
+	renameItems, _ := renameBody["items"].([]any)
+	renameItem, _ := renameItems[0].(map[string]any)
+	if renameItem["name"] != "b.mp4" {
+		t.Fatalf("per-item name = %#v", renameItem)
+	}
+
+	// move/copy need a destination; a missing target_dir fails before the call.
+	noTarget := callTool(t, server, "local_batch", map[string]any{
+		"op":    "move",
+		"items": []any{map[string]any{"path": "/vol2/1000/a.mp4"}},
+	})
+	if !noTarget.IsError || !strings.Contains(resultText(t, noTarget), "target_dir") {
+		t.Fatalf("missing target = %#v", noTarget)
+	}
+	copied := callTool(t, server, "local_batch", map[string]any{
+		"op":         "copy",
+		"items":      []any{map[string]any{"path": "/vol2/1000/a.mp4"}},
+		"target_dir": "/vol2/1000/备份",
+	})
+	if copied.IsError {
+		t.Fatal(resultText(t, copied))
+	}
+	if fake.localBatchBodies[3]["target_dir"] != "/vol2/1000/备份" {
+		t.Fatalf("copy body = %#v", fake.localBatchBodies[3])
+	}
+
+	badOp := callTool(t, server, "local_batch", map[string]any{
+		"op": "chmod", "items": []any{map[string]any{"path": "/vol2/1000/a.mp4"}},
+	})
+	if !badOp.IsError || !strings.Contains(resultText(t, badOp), "op 只支持") {
+		t.Fatalf("bad op = %#v", badOp)
+	}
+	if len(fake.localBatchBodies) != 4 {
+		t.Fatalf("unexpected local batch calls: %#v", fake.localBatchBodies)
+	}
+}
+
+func TestLocalBatchSurfacesRunConflict(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	message := "任务运行中，请稍后再操作文件"
+	fake.localStatus = http.StatusConflict
+	fake.localMessage = message
+	result := callTool(t, server, "local_batch", map[string]any{
+		"op":      "delete",
+		"items":   []any{map[string]any{"path": "/vol2/1000/a.mp4"}},
+		"confirm": true,
+	})
+	if !result.IsError {
+		t.Fatalf("409 must be an error: %#v", result)
+	}
+	if got := resultText(t, result); !strings.Contains(got, message) {
+		t.Fatalf("409 message not forwarded verbatim: %s", got)
+	}
+}
+
+func TestMediaIndexMapsParamsAndSurfaces404(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	text := resultText(t, callTool(t, server, "media_index", map[string]any{
+		"path":  "/vol2/1000/影视",
+		"below": 9000,
+		"sort":  "path",
+		"limit": 50,
+	}))
+	if !strings.Contains(text, "summary") || !strings.Contains(text, "bitrate") {
+		t.Fatalf("index result = %s", text)
+	}
+	if len(fake.mediaQueries) != 1 {
+		t.Fatalf("media queries = %#v", fake.mediaQueries)
+	}
+	query := fake.mediaQueries[0]
+	for key, want := range map[string]string{
+		"path": "/vol2/1000/影视", "below": "9000", "sort": "path", "limit": "50",
+	} {
+		if got := query.Get(key); got != want {
+			t.Fatalf("query %s = %q, want %q (all: %s)", key, got, want, query.Encode())
+		}
+	}
+
+	// Defaults: only path is sent, so the console applies its own ordering.
+	plain := callTool(t, server, "media_index", map[string]any{"path": "/vol2/1000/影视"})
+	if plain.IsError {
+		t.Fatal(resultText(t, plain))
+	}
+	plainQuery := fake.mediaQueries[1]
+	for _, key := range []string{"below", "sort", "limit"} {
+		if plainQuery.Get(key) != "" {
+			t.Fatalf("default query set %s: %s", key, plainQuery.Encode())
+		}
+	}
+
+	missingPath := callTool(t, server, "media_index", map[string]any{})
+	if !missingPath.IsError || !strings.Contains(resultText(t, missingPath), "path") {
+		t.Fatalf("missing path = %#v", missingPath)
+	}
+	negative := callTool(t, server, "media_index", map[string]any{"path": "/vol2/1000/影视", "below": -1})
+	if !negative.IsError || !strings.Contains(resultText(t, negative), "below") {
+		t.Fatalf("negative below = %#v", negative)
+	}
+	badSort := callTool(t, server, "media_index", map[string]any{"path": "/vol2/1000/影视", "sort": "size"})
+	if !badSort.IsError || !strings.Contains(resultText(t, badSort), "sort") {
+		t.Fatalf("bad sort = %#v", badSort)
+	}
+	if len(fake.mediaQueries) != 2 {
+		t.Fatalf("rejected calls reached the API: %#v", fake.mediaQueries)
+	}
+
+	message := "索引不存在：先运行 qas probe --dir /vol2/1000/影视（索引文件 /vol1/@appdata/qas/media-index/xxx.json）"
+	fake.mediaStatus = http.StatusNotFound
+	fake.mediaMessage = message
+	missingIndex := callTool(t, server, "media_index", map[string]any{"path": "/vol2/1000/影视"})
+	if !missingIndex.IsError {
+		t.Fatalf("404 must be an error: %#v", missingIndex)
+	}
+	if got := resultText(t, missingIndex); !strings.Contains(got, message) {
+		t.Fatalf("404 message not forwarded verbatim: %s", got)
 	}
 }
