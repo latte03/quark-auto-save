@@ -22,11 +22,14 @@ import {
   EMBEDDED_RESTART_HINT,
   PANSOU_MODE_OPTIONS,
   parseNumberInput,
+  pluginCatalog,
   readPansou,
   textToChannels,
+  writePlugins,
   writePansou,
   type EmbeddedNumberKey,
 } from "./pansouConfig";
+import { PansouPluginsField } from "./PansouPluginsField";
 import { useAsyncAction } from "./useAsyncAction";
 import { useSettings } from "./SettingsContext";
 
@@ -162,7 +165,7 @@ function PansouChannelsField({
 }
 
 export function SourceSection() {
-  const { config, updateSource, setConfig, detection } = useSettings();
+  const { config, updateSource, setConfig, detection, pansouHealth } = useSettings();
   const notify = useToast();
   const [testing, runTest] = useAsyncAction();
   const modeId = useId();
@@ -176,6 +179,8 @@ export function SourceSection() {
     PANSOU_MODE_OPTIONS[0];
   const notices = pansouNotices(config.source.pansou.notices);
   const servers = config.source.pansou.servers ?? [];
+  // 勾选清单：health 的 available_plugins 优先，读不到时退到本地已保存的白名单。
+  const pluginsCatalog = pluginCatalog(pansouHealth.health?.embedded, embedded.plugins);
 
   const commitMode = (value: string) => {
     const next = PANSOU_MODE_OPTIONS.find((option) => option.value === value);
@@ -206,6 +211,11 @@ export function SourceSection() {
         embedded: { ...current.embedded, channels: next },
       });
     });
+  };
+
+  /** undefined ＝全部勾上＝删键跟随默认。 */
+  const commitPlugins = (next: string[] | undefined) => {
+    setConfig((prev) => writePlugins(prev, next));
   };
 
   const testSearch = () =>
@@ -383,6 +393,12 @@ export function SourceSection() {
               <PansouChannelsField
                 channels={embedded.channels}
                 onCommit={commitChannels}
+              />
+              <PansouPluginsField
+                catalog={pluginsCatalog}
+                configured={embedded.plugins}
+                missing={pansouHealth.health?.embedded?.missing}
+                onCommit={commitPlugins}
               />
             </div>
           )}

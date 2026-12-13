@@ -227,6 +227,10 @@ func defaultSources() map[string]any {
 // 一致（docs/pansou-embed-spike.md §6）：NAS 上一次搜索不该把家里上行打满。
 // 这些键必须出现在 defaultSources() 里，UI 的「设置 → 搜索源」才有东西可渲染；
 // 老配置缺这些键时由 server 侧 buildPansouOptions 兜同样的默认值，不报错。
+//
+// plugins 默认空数组 = 全部可启用插件（内置 21 个）。这既是"别替用户做裁剪"，
+// 也让老配置（从来没有这个键）升级后自动拿到新增的源；async_response_timeout_seconds
+// 是 8 秒：21 个插件共用 8 路出口，上游独立部署默认的 4 秒窗口收不齐。
 func defaultPanSouEmbedded() map[string]any {
 	return map[string]any{
 		"plugins":                        []any{},
@@ -238,7 +242,7 @@ func defaultPanSouEmbedded() map[string]any {
 		"background_tasks":               32,
 		"batch_timeout_seconds":          20,
 		"plugin_timeout_seconds":         10,
-		"async_response_timeout_seconds": 4,
+		"async_response_timeout_seconds": 8,
 	}
 }
 

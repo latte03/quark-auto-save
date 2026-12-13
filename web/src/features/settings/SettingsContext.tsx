@@ -8,6 +8,7 @@ import {
 } from "react";
 import type { AppConfig, PluginConfig } from "../../lib/types";
 import type { ThemeMode } from "../../lib/theme";
+import { usePansouHealth, type PansouHealthState } from "./usePansouHealth";
 import { useSourceDetection, type Detection } from "./useSourceDetection";
 
 type SettingsContextValue = {
@@ -42,6 +43,8 @@ type SettingsContextValue = {
   onSign: () => void;
   onTasksReload: () => void;
   detection: Detection;
+  /** 内置 PanSou 状态：搜索源的插件勾选与状态面板共用这一次请求。 */
+  pansouHealth: PansouHealthState;
 };
 
 const SettingsContext = createContext<SettingsContextValue | null>(null);
@@ -129,6 +132,7 @@ export function SettingsProvider({
     updateSource,
     onAdoptDefaults,
   });
+  const pansouHealth = usePansouHealth(config.source.pansou.enable);
 
   const value = useMemo<SettingsContextValue>(
     () => ({
@@ -148,6 +152,7 @@ export function SettingsProvider({
       onSign,
       onTasksReload,
       detection,
+      pansouHealth,
     }),
     [
       config,
@@ -166,6 +171,7 @@ export function SettingsProvider({
       onSign,
       onTasksReload,
       detection,
+      pansouHealth,
     ],
   );
 

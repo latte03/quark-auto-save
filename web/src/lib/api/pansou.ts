@@ -9,10 +9,15 @@ import { ApiError, request } from "./client";
 export type PansouHealthEmbedded = {
   ready?: boolean;
   initialized?: boolean;
+  /** 编译进二进制的全部插件（task-22 新增，21 个）。老后端可能没有。 */
+  available_plugins?: string[];
+  /** 本次实际生效的插件（= 白名单 ∩ available）。 */
   plugins?: string[];
   plugin_count?: number;
   imported_count?: number;
+  /** 配置里的白名单；空数组＝全部启用。 */
   whitelist?: string[];
+  /** 配置了但没编译进二进制。 */
   missing?: string[];
   channels?: string[];
   appdata?: string;

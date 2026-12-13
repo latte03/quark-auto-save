@@ -1,5 +1,5 @@
 appname=qas
-version=0.5.0
+version=0.5.1
 display_name=QAS 控制台
 desc=自托管夸克自动转存控制台（Go + React）。
 source=thirdparty
@@ -15,4 +15,4 @@ desktop_applaunchname=qas.main
 service_port=8710
 checkport=true
 ctl_stop=true
-changelog=内置 PanSou 搜索与链接校验，不再需要单独容器（盘搜页可手动搜索并一键建任务，支持失效链接过滤、/api/links/check 与健康检查）；下载队列支持文件级去重、持久化与重启续跑、ETA 与单文件明细、优先级让位（批量升级不再堵住日常追更）；任务新增 verify(name|size) 与 refresh(missing|update)，本地更大时保留不覆盖；新增云端与本地批量文件操作（本地删除进回收目录，hard 才真删）、分享目录树与摘要、按集数过滤与 upgrade/resave；告警细化到事件（下载完成/失败、磁盘不足、任务失败）；新增 qas probe 媒体索引与 /api/media/index 低码率查询；MCP 工具 22→34；出包改为签名。
+changelog=内置 PanSou 插件扩充到 21 个（新增 melost、yingso、yunso、ikantv、haitunsou、meitizy、erxiaopan、aipan、duoduo、jutoushe、xiaoyu、kkv、susu），设置页可逐个启停；异步返回窗口默认 4s→8s，首次搜索更完整（慢源不再首屏被截断）；沿用 0.5.0 的内置搜索/链接校验、下载队列去重+持久化+优先级、verify/refresh、云端与本地批量文件、分享探查、episodes/upgrade、事件告警、qas probe 媒体索引与签名出包。
