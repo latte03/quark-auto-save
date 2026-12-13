@@ -12,6 +12,12 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "probe":
+		// 一个入口两种用法：-dir 是给媒体目录建离线索引（P2-2，只读查询用），
+		// 否则还是原来的分享链接校验。
+		if isMediaProbeArgs(os.Args[2:]) {
+			cmdProbeMedia(os.Args[2:])
+			return
+		}
 		cmdProbe(os.Args[2:])
 	case "ls":
 		cmdLs(os.Args[2:])
@@ -44,7 +50,7 @@ func usage() {
 	fmt.Print(`qaspoc — 夸克接口与转存流水线 PoC
 
 命令:
-  probe    只读：校验分享链接并列出文件
+  probe    只读：校验分享链接并列出文件；加 -dir 则给媒体目录建离线索引
   ls       只读：列出网盘目录
   save     转存到指定目录（默认演练，加 -write 才执行）
   rename   重命名文件（必须加 -write）
@@ -58,6 +64,7 @@ func usage() {
 示例:
   go run . ls -cookie-file ~/Downloads/quark-cookie.txt -path /
   go run . probe -cookie-file ~/Downloads/quark-cookie.txt -share "https://pan.quark.cn/s/xxxx"
+  go run . probe -dir /vol2/1000/影视/某剧 [-newer]   # 建索引，给 /api/media/index 只读查询
   go run . run -config ../config/quark_config.json -cookie-file ~/Downloads/quark-cookie.txt
   go run . run -tasks 1,综艺 -write
   go run . run -task '{"taskname":"临时","shareurl":"https://pan.quark.cn/s/xxxx","savepath":"/video/tv/临时"}'
