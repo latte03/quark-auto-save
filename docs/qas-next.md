@@ -44,7 +44,7 @@
 | P0-2 队列持久化 | ✅ 已合入 | `<appdata>/downloads.json`（先写 `.tmp` 再 rename，5s 节流）；恢复 `queued/paused`、`running→queued`；恢复后仍走完整 `prepare()`；`done` 清单避免重下 | `prepare` 失败即出队并提示"需重跑任务"；SIGKILL 最多丢 ≤5s 状态；进程内写盘 goroutine 常驻（`cmd_serve` 的 `FlushDownloads` 兜底） |
 | P0-3 可观测 | ✅ 已合入 | `eta_seconds`、`queue_pos`、`GET /api/downloads?detail=1` 的 `items[]`；UI 显示 ETA/位次/明细 | MCP 工具属波 2（`task-7`） |
 | P0-4 verify/refresh | ✅ 已合入 | 默认零变化；`verify:size` / `refresh:update` 共用一处 `judgeLocalCopy`；三态日志 | **单向保守**：本地比云端大时保留并告警；硬覆盖只能靠 `local_download.overwrite`（批次级，会连带重下同名同大小文件）；`hash` 驳回 |
-| P1-2 批量文件 | ✅ 已合入（云端） | `POST /api/files/batch`（delete/rename/move/copy，≤200 项，逐条结果，请求级父目录缓存） | **copy 已真机验证**（2026-12-13，真实账号 copy 一个文件 → 同名校验一致 → 清理干净）；但 copy 是**异步**的（返回 code 0 后约 2s 才出现在目标目录），调用方不能假设"返回即已就绪"；move/copy 粒度到批次；本地 FS 批量未做 |
+| P1-2 批量文件 | ✅ 已合入（云端 + 本地） | 云端 `POST /api/files/batch`（≤200 项、逐条结果、请求级父目录缓存）；本地 `POST /api/local/batch`（同 op 集合，安全边界：只允许根内、`Clean` 拒 `..`、只解析父链 `EvalSymlinks` 防软链穿透、拒绝对根操作；delete 默认移入 `<root>/.qas-trash/<ts>/`，`hard:true` 才真删；copy 流式并保留 mtime，目录跨盘拒绝） | **云端 copy 已真机验证**（copy 一个文件 → 同名校验一致 → 清理干净）但它是**异步**的（约 2s 后可见）；云端 move/copy 粒度到批次；本地 `.qas-trash` 不自动清理（容量归用户管）；本地批量未接前端/MCP |
 | P1-4 分享探查 | ✅ 已合入 | `/api/share/tree`（depth≤3、2000 节点、`truncated`）、`/api/share/summary`（集数/缺集/大小分布/压缩包/杂项）、subpath 冲突 400 | 集号是启发式，`S01E01`/`S02E01` 会合并；超大分享只采样 |
 | P2-3 搜索适配器 | ✅ 已合入 | `source.Provider` + 重试（首次+3 次，5xx/网络错误；4xx 不重试）+ 5 分钟单飞缓存 + `servers[]` fallback；`/api/search` 新增可选参数（`kw` 别名、`src`、`conc`） | `verify` **按设计不进缓存键**：过滤发生在缓存之后（内置模式在 pansou 两级缓存之后，远程在单飞缓存之后），改 `verify` 不会命中错的结果 |
 | 3.9 盘搜页 | ✅ 已合入（前端） | 侧栏「盘搜」、`ResultCard` 唯一实现、`seed` 只预填 `shareurl/taskname`、探查/校验/复制、引导态 | 服务端 `verify` 未接线 → 页面显示"未启用校验"，仅本地剔除 `state=bad`；`pansou.mode` 前端字段后端暂丢弃 |

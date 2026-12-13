@@ -15,6 +15,9 @@ func (s *Server) registerExtraRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/share/summary", s.auth(s.handleShareSummary))
 	// P1-2: cloud batch file operations with per-item results.
 	mux.HandleFunc("POST /api/files/batch", s.auth(s.handleBatchFiles))
+	// P1-2 (local side): the same batch operations on the NAS filesystem, with a
+	// strict root boundary and a trash directory instead of instant deletion.
+	mux.HandleFunc("POST /api/local/batch", s.auth(s.handleLocalBatch))
 	// P2-1: upgrade sugar — rerun a task's episodes from another share as a
 	// temporary task (never stored), then leave the task table alone.
 	mux.HandleFunc("POST /api/tasks/{index}/upgrade", s.auth(s.handleTaskUpgrade))
