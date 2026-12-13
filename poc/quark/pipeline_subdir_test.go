@@ -43,8 +43,9 @@ func TestSaveTaskHintsSubdirectoriesWhenTopLevelHasNoFiles(t *testing.T) {
 		"分享顶层只有子目录",
 		"第 1 季 - 火旺、第 2 季 - 火旺、OST",
 		"等 4 个",
-		"#/list/share/dir-season1-第 1 季 - 火旺",
-		"startfid",
+		// 分享 id 要真填进去，用户能直接复制这条链接去改任务。
+		"https://pan.quark.cn/s/abcdef#/list/share/dir-season1-第 1 季 - 火旺",
+		"startfid 指到 dir-season1",
 	} {
 		if !strings.Contains(log, want) {
 			t.Fatalf("日志缺少 %q：\n%s", want, log)
@@ -112,7 +113,26 @@ func TestSaveTaskSubdirHintMentionsUpdateSubdir(t *testing.T) {
 		t.Fatalf("DoSaveTask: %v", err)
 	}
 	log := out.String()
-	if !strings.Contains(log, "update_subdir") {
-		t.Fatalf("提示应提到 update_subdir：\n%s", log)
+	for _, want := range []string{"update_subdir", "https://pan.quark.cn/s/abcdef#/list/share/dir-season1-"} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("提示缺少 %q：\n%s", want, log)
+		}
+	}
+}
+
+// 提示里的链接必须是能直接粘贴的：分享 id 取自任务自己的 shareurl，只有实在
+// 解析不出来（前面的 DoSaveTask 早就报错了）才退回占位符。
+func TestShareSubdirURLUsesRealShareID(t *testing.T) {
+	dir := SharePath{FID: "fid1", Name: "第 1 季"}
+	cases := map[string]string{
+		"https://pan.quark.cn/s/2463d5445e8d":        "https://pan.quark.cn/s/2463d5445e8d#/list/share/fid1-第 1 季",
+		"https://pan.quark.cn/s/abc123?pwd=8888":     "https://pan.quark.cn/s/abc123#/list/share/fid1-第 1 季",
+		"https://pan.quark.cn/s/abc#/list/share/x-y": "https://pan.quark.cn/s/abc#/list/share/fid1-第 1 季",
+		"不是分享链接":                                     "https://pan.quark.cn/s/<id>#/list/share/fid1-第 1 季",
+	}
+	for shareurl, want := range cases {
+		if got := shareSubdirURL(&Task{ShareURL: shareurl}, dir); got != want {
+			t.Fatalf("shareSubdirURL(%q) = %q，期望 %q", shareurl, got, want)
+		}
 	}
 }

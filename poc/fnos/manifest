@@ -1,5 +1,5 @@
 appname=qas-console
-version=0.5.4
+version=0.5.5
 display_name=QAS 控制台
 desc=自托管夸克自动转存控制台（Go + React）。
 source=thirdparty
@@ -15,4 +15,4 @@ desktop_applaunchname=qas-console.main
 service_port=8710
 checkport=true
 ctl_stop=true
-changelog=三处「看着像 bug」的提示修好了：qas probe 打印数据目录与来源（TRIM_PKGVAR 指向别的应用时会警告并给出 -appdata 用法），/api/media/index 的 404 一并给出服务端数据目录与索引路径；鉴权失败拆成 503（正在初始化）+ 401（没带凭据 / 凭据无效）两种状态，不再一律回「未登录」；转存 0 文件且分享顶层只有子目录时，运行日志提示改用 #/list/share/<fid>-<名字> 或任务 startfid。沿用 0.5.3 的包名 qas-console 与全部能力。
+changelog=子目录提示里的链接补全：顶层只有子目录、0 文件可转存时，运行日志直接给出填好真实分享 id 的完整链接（https://pan.quark.cn/s/<id>#/list/share/<fid>-<名字>）与要填的 startfid，可复制即用。沿用 0.5.4 的三处提示修复（probe 数据目录来源与 -appdata 警告、media/index 404 带数据目录、鉴权拆 503/401 两态）与全部能力。

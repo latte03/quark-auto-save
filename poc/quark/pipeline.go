@@ -302,15 +302,28 @@ func (r *Runner) subdirHint(task *Task) string {
 	if strings.TrimSpace(task.UpdateSubdir) != "" {
 		return fmt.Sprintf(
 			"提示：分享顶层的子目录（%s）没有被 update_subdir=%q 匹配上，本次 0 个文件可转存；"+
-				"检查这条正则，或改用分享链接带子目录（#/list/share/<fid>-<名字>）",
-			listed, task.UpdateSubdir)
+				"检查这条正则，或改用分享链接带子目录（%s）",
+			listed, task.UpdateSubdir, shareSubdirURL(task, r.droppedTopDirs[0]))
 	}
 	first := r.droppedTopDirs[0]
 	return fmt.Sprintf(
 		"提示：分享顶层只有子目录（%s），本次 0 个文件可转存；文件在子目录里，"+
-			"请把分享链接带上子目录（https://pan.quark.cn/s/<id>#/list/share/%s-%s）"+
-			"或把任务 startfid 指到该子目录，再跑一次",
-		listed, first.FID, first.Name)
+			"请把分享链接带上子目录（%s）或把任务 startfid 指到 %s，再跑一次",
+		listed, shareSubdirURL(task, first), first.FID)
+}
+
+// shareSubdirURL 把任务自己的分享 id 和子目录 fid/名字拼成一条可直接粘贴的
+// 链接：`https://pan.quark.cn/s/<id>#/list/share/<fid>-<名字>`。
+//
+// 分享 id 从任务现有的 shareurl 里取（DoSaveTask 进来时已经解析过一次，这里
+// 再解析一遍是为了不把中间状态挂在 Runner 上）；万一解析不出来（理论上不会，
+// 前面早报错了）就退回占位符，至少还能看懂该填什么。
+func shareSubdirURL(task *Task, dir SharePath) string {
+	prefix := "https://pan.quark.cn/s/<id>"
+	if ref, err := ExtractShareURL(task.ShareURL); err == nil && ref.PwdID != "" {
+		prefix = "https://pan.quark.cn/s/" + ref.PwdID
+	}
+	return fmt.Sprintf("%s#/list/share/%s-%s", prefix, dir.FID, dir.Name)
 }
 
 func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath string) (*Tree, error) {
