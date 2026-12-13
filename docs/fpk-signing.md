@@ -18,6 +18,11 @@ fnOS 1.3+ 要求 .fpk 带开发者签名才能上架；手动安装时也会做�
 
 ## 出签名包（推荐：WSL）
 
+**当前策略（2026-12-13 定）**：方案 A —— 私钥只留在本机，正式包在本机/WSL 签；
+GitHub Actions 只出未签名调试包（`QAS_SIGN: "0"`）。理由：仓库是公开仓库，
+把私钥放进 Actions secrets 后，任何拿到仓库写权限或 workflow 权限的人都能取走它，
+而发布频率并不需要这份自动化。
+
 ```bash
 # 需要 fnpack >= 1.3.3（带 cert / --nosign / --key / --cert）
 wsl -d Ubuntu -e bash -lc '
