@@ -1,8 +1,9 @@
-import { useId } from "react";
+import { useEffect, useId, useState } from "react";
 import { Loader2, Radar, Search } from "lucide-react";
 import { searchShares } from "../../lib/api";
+import type { PansouEmbeddedConfig } from "../../lib/types";
 import { Button } from "../../components/ui/button";
-import { Field, FieldLabel } from "../../components/ui/field";
+import { Field, FieldDescription, FieldLabel } from "../../components/ui/field";
 import { Input } from "../../components/ui/input";
 import {
   Select,
@@ -14,14 +15,19 @@ import {
 import { SwitchField } from "../../components/SwitchField";
 import { PageSection } from "../../components/PageSection";
 import { useToast } from "../../components/ToastProvider";
+import {
+  channelsToText,
+  EMBEDDED_CHANNELS_HINT,
+  EMBEDDED_FIELDS,
+  PANSOU_MODE_OPTIONS,
+  parseNumberInput,
+  readPansou,
+  textToChannels,
+  writePansou,
+  type EmbeddedNumberKey,
+} from "./pansouConfig";
 import { useAsyncAction } from "./useAsyncAction";
 import { useSettings } from "./SettingsContext";
-
-const PansouModeOptions = [
-  { value: "auto", label: "自动（跟随服务端）" },
-  { value: "embedded", label: "内置（需服务端支持）" },
-  { value: "remote", label: "远程（remote）" },
-] as const;
 
 /** 服务端可能把提示下发成数组，也可能只给一条字符串。 */
 function pansouNotices(value: string[] | string | undefined): string[] {
@@ -57,17 +63,149 @@ function SourceTextField({
   );
 }
 
+/**
+ * 内置参数的数字输入：本地留一份文本，失焦/回车才落盘，避免半截数字
+ * （比如想输 128 时中间的 "1"）被当成配置保存。清空 = 删键 = 用服务端默认。
+ */
+function PansouNumberField({
+  field,
+  value,
+  onCommit,
+}: {
+  field: (typeof EMBEDDED_FIELDS)[number];
+  value?: number;
+  onCommit: (value: number | undefined) => void;
+}) {
+  const id = useId();
+  const [text, setText] = useState(value === undefined ? "" : String(value));
+
+  useEffect(() => {
+    setText(value === undefined ? "" : String(value));
+  }, [value]);
+
+  const commit = () => {
+    const parsed = parseNumberInput(text);
+    if (parsed.kind === "invalid") {
+      setText(value === undefined ? "" : String(value));
+      return;
+    }
+    if (parsed.kind === "clear") {
+      setText("");
+      onCommit(undefined);
+      return;
+    }
+    setText(String(parsed.value));
+    onCommit(parsed.value);
+  };
+
+  return (
+    <Field>
+      <FieldLabel htmlFor={id}>{field.label}</FieldLabel>
+      <Input
+        id={id}
+        type="number"
+        min={field.min}
+        max={field.max}
+        value={text}
+        placeholder="默认"
+        onChange={(event) => setText(event.target.value)}
+        onBlur={commit}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") event.currentTarget.blur();
+        }}
+        className="h-8 font-mono text-[12px]"
+      />
+      <FieldDescription>{field.hint}</FieldDescription>
+    </Field>
+  );
+}
+
+function PansouChannelsField({
+  channels,
+  onCommit,
+}: {
+  channels?: string[];
+  onCommit: (next: string[]) => void;
+}) {
+  const id = useId();
+  const joined = channelsToText(channels);
+  const [text, setText] = useState(joined);
+
+  // 依赖序列化后的字符串：父级每次渲染都会给出新数组，依赖数组会让输入框
+  // 在打字过程中被重置。
+  useEffect(() => {
+    setText(joined);
+  }, [joined]);
+
+  return (
+    <Field>
+      <FieldLabel htmlFor={id}>TG 频道</FieldLabel>
+      <Input
+        id={id}
+        value={text}
+        placeholder="留空＝只用插件"
+        onChange={(event) => setText(event.target.value)}
+        onBlur={() => {
+          const next = textToChannels(text);
+          setText(channelsToText(next));
+          onCommit(next);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") event.currentTarget.blur();
+        }}
+        className="h-8 font-mono text-[12px]"
+      />
+      <FieldDescription>{EMBEDDED_CHANNELS_HINT}</FieldDescription>
+    </Field>
+  );
+}
+
 export function SourceSection() {
-  const { config, updateSource, detection } = useSettings();
+  const { config, updateSource, setConfig, detection } = useSettings();
   const notify = useToast();
   const [testing, runTest] = useAsyncAction();
   const modeId = useId();
-  const pansouMode =
-    config.source.pansou.mode === "embedded" ||
-    config.source.pansou.mode === "remote"
-      ? config.source.pansou.mode
-      : "auto";
+  // mode/embedded 可能落在 source.pansou（今天）或 search.pansou（task-13 契约）：
+  // readPansou 负责挑一处读，writePansou 写回同一处，老后端不会丢字段。
+  const shelf = readPansou(config);
+  const mode = shelf.mode;
+  const embedded: PansouEmbeddedConfig = shelf.embedded;
+  const modeOption =
+    PANSOU_MODE_OPTIONS.find((option) => option.value === mode) ??
+    PANSOU_MODE_OPTIONS[0];
   const notices = pansouNotices(config.source.pansou.notices);
+  const servers = config.source.pansou.servers ?? [];
+
+  const commitMode = (value: string) => {
+    const next = PANSOU_MODE_OPTIONS.find((option) => option.value === value);
+    setConfig((prev) => {
+      const current = readPansou(prev);
+      return writePansou(prev, {
+        mode: next?.value ?? "auto",
+        embedded: current.embedded,
+      });
+    });
+  };
+
+  const commitEmbedded = (key: EmbeddedNumberKey, value: number | undefined) => {
+    setConfig((prev) => {
+      const current = readPansou(prev);
+      const next: PansouEmbeddedConfig = { ...current.embedded };
+      if (value === undefined) delete next[key];
+      else next[key] = value;
+      return writePansou(prev, { mode: current.mode, embedded: next });
+    });
+  };
+
+  const commitChannels = (next: string[]) => {
+    setConfig((prev) => {
+      const current = readPansou(prev);
+      return writePansou(prev, {
+        mode: current.mode,
+        embedded: { ...current.embedded, channels: next },
+      });
+    });
+  };
 
   const testSearch = () =>
     runTest(async () => {
@@ -162,7 +300,7 @@ export function SourceSection() {
         <div className="rounded-md bg-line-soft/50 px-3 py-2.5">
           <SwitchField
             label="PanSou"
-            description="只需服务器地址；按关键词返回夸克网盘分享。"
+            description="按关键词返回夸克网盘分享；内置模式省掉独立服务，远程模式沿用现有 HTTP 适配器。"
             checked={config.source.pansou.enable}
             onCheckedChange={(checked) =>
               updateSource("pansou", "enable", checked)
@@ -178,18 +316,15 @@ export function SourceSection() {
             <Field>
               <FieldLabel htmlFor={modeId}>运行模式</FieldLabel>
               <Select
-                value={pansouMode}
-                items={PansouModeOptions}
-                onValueChange={(value) =>
-                  // 空串表示「跟随服务端」，不改变后端 config 结构。
-                  updateSource("pansou", "mode", value === "auto" ? "" : value)
-                }
+                value={mode}
+                items={PANSOU_MODE_OPTIONS}
+                onValueChange={commitMode}
               >
                 <SelectTrigger id={modeId} className="h-8" aria-label="PanSou 运行模式">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {PansouModeOptions.map((option) => (
+                  {PANSOU_MODE_OPTIONS.map((option) => (
                     <SelectItem key={option.value} value={option.value}>
                       {option.label}
                     </SelectItem>
@@ -199,9 +334,55 @@ export function SourceSection() {
             </Field>
           </div>
           <p className="mt-1 text-[12px] leading-4 text-muted-ink">
-            「内置」在 QAS 进程内直接搜索，省掉一个容器；「远程」沿用今天的
-            HTTP 适配器。服务端不支持内置时会回退到远程。
+            {modeOption.hint}
           </p>
+
+          {mode === "remote" ? (
+            <div className="mt-2 rounded border border-line bg-panel px-2.5 py-2">
+              <div className="text-[12px] font-medium text-ink">远程实例</div>
+              {servers.length > 0 ? (
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {servers.map((server) => (
+                    <span
+                      key={server}
+                      className="rounded bg-line-soft px-1.5 py-0.5 font-mono text-[11px] text-muted-ink"
+                    >
+                      {server}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <p className="mt-1 text-[12px] leading-4 text-muted-ink">
+                  没有配置多实例：只使用上面的服务器地址。
+                </p>
+              )}
+              <p className="mt-1 text-[12px] leading-4 text-subtle">
+                按顺序尝试，服务器地址视为第一个实例；这份名单由服务端配置维护。
+              </p>
+            </div>
+          ) : (
+            <div className="mt-2 space-y-2 rounded border border-line bg-panel px-2.5 py-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[12px] font-medium text-ink">内置参数</span>
+                <span className="text-[12px] text-subtle">留空＝用服务端默认档</span>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {EMBEDDED_FIELDS.map((field) => (
+                  <PansouNumberField
+                    key={field.key}
+                    field={field}
+                    value={embedded[field.key]}
+                    onCommit={(value) => commitEmbedded(field.key, value)}
+                  />
+                ))}
+              </div>
+              <PansouChannelsField
+                channels={embedded.channels}
+                onCommit={commitChannels}
+              />
+            </div>
+          )}
+
           {notices.length > 0 ? (
             <div className="mt-2 space-y-1 rounded border border-line bg-panel px-2.5 py-1.5 text-[12px] text-muted-ink">
               {notices.map((notice, index) => (

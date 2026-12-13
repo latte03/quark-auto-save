@@ -482,7 +482,7 @@ export function SearchPage({
       search.notices.verifyNotice ? (
         <AlertStrip
           tone="warn"
-          title="链接校验未启用"
+          title="链接校验提示"
           description={search.notices.verifyNotice}
         />
       ) : null}

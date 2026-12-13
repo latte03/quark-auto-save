@@ -81,13 +81,45 @@ func (s *Server) buildTools() []*Tool {
 			Handler: s.toolPreviewRename,
 		},
 		{
-			Name:        "search_shares",
-			Description: "用已配置的 CloudSaver / PanSou 搜索夸克分享资源，返回候选链接。",
+			Name: "search_shares",
+			Description: "用已配置的搜索源（CloudSaver / PanSou，或内置 pansou）搜索网盘分享资源，返回候选链接。" +
+				"verify=true 时服务端会对每条结果额外打一次上游校验（更慢、可能被上游限流），默认 false；" +
+				"channels / plugins / cloud_types 限定来源与网盘类型（省略时服务端默认 cloud_types=quark）。",
 			Schema: objectSchema(map[string]any{
 				"keyword": stringSchema("搜索关键词"),
-				"deep":    booleanSchema("深度搜索"),
+				"deep":    booleanSchema("深度搜索（PanSou 映射为强制刷新）"),
+				"verify":  booleanSchema("true 时对每条结果做上游校验并丢弃失效链接；每条一次上游请求，较慢，默认 false"),
+				"channels": arraySchema(
+					stringSchema("TG 频道名"), "只搜这些 TG 频道，可省略"),
+				"plugins": arraySchema(
+					stringSchema("插件名"), "只搜这些 pansou 插件，可省略"),
+				"cloud_types": arraySchema(
+					stringSchema("网盘类型"), "只搜这些网盘类型，例如 quark；省略时服务端默认 quark"),
+				"refresh": booleanSchema("true 时绕过上游缓存强制刷新"),
+				"src":     stringSchema("来源过滤：all / tg / plugin，可省略"),
+				"conc":    integerSchema("上游并发数，正整数；省略用服务端默认"),
 			}, "keyword"),
 			Handler: s.toolSearchShares,
+		},
+		{
+			Name: "check_links",
+			Description: "用 pansou 校验器批量校验网盘分享链接：一次最多 256 条，返回逐条 state（ok/bad/locked/unsupported/uncertain）与 summary。" +
+				"只读，不转存、不需要 confirm。内置 pansou 未就绪时服务端返回 503，本工具原样透出该文案。",
+			Schema: objectSchema(map[string]any{
+				"items": arraySchema(objectSchema(map[string]any{
+					"disk_type": stringSchema("网盘类型：quark / uc / aliyun / baidu / tianyi / 123 / xunlei / 115 …"),
+					"url":       stringSchema("分享链接"),
+					"password":  stringSchema("分享密码，可省略"),
+				}), "待校验的链接，1-256 条"),
+				"proxy_url": stringSchema("校验用代理，例如 http://user:pass@host:port，可省略"),
+			}, "items"),
+			Handler: s.toolCheckLinks,
+		},
+		{
+			Name:        "pansou_health",
+			Description: "查看 pansou 搜索/校验后端的状态：mode（auto/embedded/remote）、内置是否就绪、插件数、代理来源、远程是否可达。只读。",
+			Schema:      objectSchema(nil),
+			Handler:     s.toolPansouHealth,
 		},
 		{
 			Name:        "get_run",
@@ -472,8 +504,93 @@ func (s *Server) toolSearchShares(ctx context.Context, args map[string]any) (any
 	if boolArg(args, "deep") {
 		query.Set("deep", "1")
 	}
+	if boolArg(args, "verify") {
+		query.Set("verify", "1")
+	}
+	if boolArg(args, "refresh") {
+		query.Set("refresh", "1")
+	}
+	// The console splits these on commas (source.QueryFromValues), so an array
+	// is joined here instead of being repeated as several query keys.
+	for _, item := range []struct {
+		key   string
+		value string
+	}{
+		{"channels", strings.Join(stringListArg(args, "channels"), ",")},
+		{"plugins", strings.Join(stringListArg(args, "plugins"), ",")},
+		{"cloud_types", strings.Join(stringListArg(args, "cloud_types"), ",")},
+	} {
+		if item.value != "" {
+			query.Set(item.key, item.value)
+		}
+	}
+	if src := stringArg(args, "src"); src != "" {
+		query.Set("src", src)
+	}
+	conc, err := intArg(args, "conc", 0)
+	if err != nil {
+		return nil, err
+	}
+	if conc > 0 {
+		query.Set("conc", strconv.Itoa(conc))
+	}
 	var data map[string]any
 	if err := s.api.get(ctx, "/api/search", query, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// ---------- pansou link checking & health ----------
+
+// maxCheckLinks mirrors the server's own limit, so an oversized batch fails
+// locally with the limit spelled out instead of one opaque 400.
+const maxCheckLinks = 256
+
+func (s *Server) toolCheckLinks(ctx context.Context, args map[string]any) (any, error) {
+	rawItems, ok := args["items"].([]any)
+	if !ok || len(rawItems) == 0 {
+		return nil, fmt.Errorf("items 需要 1 到 %d 条链接", maxCheckLinks)
+	}
+	if len(rawItems) > maxCheckLinks {
+		return nil, fmt.Errorf("一次最多校验 %d 条链接（收到 %d 条），请分批调用", maxCheckLinks, len(rawItems))
+	}
+	items := make([]map[string]any, 0, len(rawItems))
+	for index, raw := range rawItems {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("items[%d] 必须是含 disk_type 与 url 的对象", index)
+		}
+		diskType := stringArg(item, "disk_type")
+		if diskType == "" {
+			return nil, fmt.Errorf("items[%d].disk_type 不能为空", index)
+		}
+		link := stringArg(item, "url")
+		if link == "" {
+			return nil, fmt.Errorf("items[%d].url 不能为空", index)
+		}
+		entry := map[string]any{"disk_type": diskType, "url": link}
+		if password := stringArg(item, "password"); password != "" {
+			entry["password"] = password
+		}
+		items = append(items, entry)
+	}
+	body := map[string]any{
+		"items":     items,
+		"proxy_url": stringArg(args, "proxy_url"),
+	}
+	var data map[string]any
+	// A 503 here means the embedded checker is not up; the handler explains
+	// what to do instead, so its message must reach the caller unchanged.
+	if err := s.api.post(ctx, "/api/links/check", body, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (s *Server) toolPansouHealth(ctx context.Context, _ map[string]any) (any, error) {
+	var data map[string]any
+	if err := s.api.get(ctx, "/api/pansou/health", nil, &data); err != nil {
 		return nil, err
 	}
 	return data, nil
@@ -994,6 +1111,39 @@ func toInt(value any) (int, error) {
 func stringArg(args map[string]any, key string) string {
 	value, _ := args[key].(string)
 	return strings.TrimSpace(value)
+}
+
+// stringListArg reads an optional string array. A bare comma-separated string
+// is accepted too, because MCP clients often send lists as plain text; empty
+// entries are dropped so callers never forward ",," to the console.
+func stringListArg(args map[string]any, key string) []string {
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	var parts []string
+	switch typed := raw.(type) {
+	case []any:
+		for _, item := range typed {
+			if item == nil {
+				continue
+			}
+			parts = append(parts, fmt.Sprint(item))
+		}
+	case []string:
+		parts = append(parts, typed...)
+	case string:
+		parts = append(parts, strings.Split(typed, ",")...)
+	default:
+		parts = append(parts, fmt.Sprint(typed))
+	}
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func boolArg(args map[string]any, key string) bool {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,12 @@ type fakeAPI struct {
 	downloadOps     []string
 	batchBodies     []map[string]any
 	sharePosts      []fakePost
+	searchQueries   []url.Values
+	checkBodies     []map[string]any
+	// checkStatus forces the "embedded pansou not ready" 503 the console
+	// answers from /api/links/check; zero keeps the happy path.
+	checkStatus  int
+	checkMessage string
 }
 
 type fakePost struct {
@@ -158,6 +165,45 @@ func (f *fakeAPI) handler(t *testing.T) http.HandlerFunc {
 				"title": "剧A", "file_count": 3, "episode_count": 2, "missing_episodes": []int{2},
 				"size_distribution": map[string]any{"min": 100, "median": 150, "max": 200, "total": 300},
 				"has_archive":       true, "truncated": false,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/search":
+			f.mu.Lock()
+			f.searchQueries = append(f.searchQueries, r.URL.Query())
+			f.mu.Unlock()
+			write(w, map[string]any{
+				"keyword":          r.URL.Query().Get("keyword"),
+				"results":          []map[string]any{{"title": "剧A 4K", "url": "https://pan.quark.cn/s/aaa", "source": "tg"}},
+				"messages":         []string{},
+				"filtered":         1,
+				"verify_available": true,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/links/check":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.mu.Lock()
+			f.checkBodies = append(f.checkBodies, body)
+			status, message := f.checkStatus, f.checkMessage
+			f.mu.Unlock()
+			if status != 0 {
+				writeError(w, status, message)
+				return
+			}
+			write(w, map[string]any{
+				"results": []map[string]any{
+					{"url": "https://pan.quark.cn/s/aaa", "state": "ok"},
+					{"url": "https://pan.quark.cn/s/bad", "state": "bad"},
+				},
+				"summary": map[string]any{"ok": 1, "bad": 1, "locked": 0, "unsupported": 0, "uncertain": 0},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/pansou/health":
+			write(w, map[string]any{
+				"mode":          "embedded",
+				"auth_disabled": true,
+				"embedded": map[string]any{
+					"ready": true, "plugins": 8, "proxy_source": "config",
+					"outbound_concurrency": 8,
+				},
+				"remote": map[string]any{"reachable": false, "servers": []string{}},
 			})
 		default:
 			t.Errorf("unexpected API call %s %s", r.Method, r.URL.Path)
@@ -584,14 +630,15 @@ func hasRequired(schema map[string]any, key string) bool {
 func TestToolsListExposesDownloadBatchAndShareTools(t *testing.T) {
 	server, _, _ := newTestServer(t, false)
 	catalog := toolCatalog(t, server)
-	// 22 existing tools + the 8 this workstream adds.
-	if len(catalog) != 30 {
-		t.Fatalf("tool count = %d, want 30", len(catalog))
+	// 22 original tools + 8 queue/batch/share tools + 2 pansou tools.
+	if len(catalog) != 32 {
+		t.Fatalf("tool count = %d, want 32", len(catalog))
 	}
 	for _, name := range []string{
 		"get_status", "list_tasks", "run_tasks", "delete_file", "add_task", "notify_test",
 		"list_downloads", "pause_download", "resume_download", "cancel_download", "clear_downloads",
 		"batch_files", "share_tree", "share_summary",
+		"search_shares", "check_links", "pansou_health",
 	} {
 		if catalog[name] == nil {
 			t.Fatalf("missing tool %s", name)
@@ -657,6 +704,44 @@ func TestToolsListExposesDownloadBatchAndShareTools(t *testing.T) {
 		t.Fatalf("share_summary must not take depth: %#v", summaryProps)
 	}
 
+	search := schemaOf(t, catalog, "search_shares")
+	if !hasRequired(search, "keyword") {
+		t.Fatalf("search_shares must require keyword: %#v", search)
+	}
+	for key, want := range map[string]string{
+		"verify": "boolean", "refresh": "boolean", "src": "string", "conc": "integer",
+		"channels": "array", "plugins": "array", "cloud_types": "array",
+	} {
+		if kind := schemaProperty(t, search, key)["type"]; kind != want {
+			t.Fatalf("search_shares %s type = %v, want %s", key, kind, want)
+		}
+		if hasRequired(search, key) {
+			t.Fatalf("search_shares must not require %s", key)
+		}
+	}
+
+	check := schemaOf(t, catalog, "check_links")
+	if !hasRequired(check, "items") {
+		t.Fatalf("check_links must require items: %#v", check)
+	}
+	itemsSchema := schemaProperty(t, check, "items")
+	if kind := itemsSchema["type"]; kind != "array" {
+		t.Fatalf("check_links items type = %v", kind)
+	}
+	itemSchema, _ := itemsSchema["items"].(map[string]any)
+	itemProps, _ := itemSchema["properties"].(map[string]any)
+	for _, key := range []string{"disk_type", "url", "password"} {
+		if _, ok := itemProps[key]; !ok {
+			t.Fatalf("check_links item schema lacks %s: %#v", key, itemSchema)
+		}
+	}
+	if kind := schemaProperty(t, check, "proxy_url")["type"]; kind != "string" {
+		t.Fatalf("check_links proxy_url type = %v", kind)
+	}
+	if hasRequired(check, "proxy_url") {
+		t.Fatalf("check_links must not require proxy_url")
+	}
+
 	// Only the queue controls and batch writes are hidden in read-only mode;
 	// the two share walkers stay available because they never mutate anything.
 	readOnlyServer, _, _ := newTestServer(t, true)
@@ -666,7 +751,7 @@ func TestToolsListExposesDownloadBatchAndShareTools(t *testing.T) {
 			t.Fatalf("read-only list contains %s", name)
 		}
 	}
-	for _, name := range []string{"list_downloads", "share_tree", "share_summary"} {
+	for _, name := range []string{"list_downloads", "share_tree", "share_summary", "search_shares", "check_links", "pansou_health"} {
 		if readOnlyCatalog[name] == nil {
 			t.Fatalf("read-only list missing %s", name)
 		}
@@ -859,5 +944,146 @@ func TestShareTreeAndSummaryForwardTarget(t *testing.T) {
 	noURL := callTool(t, server, "share_summary", map[string]any{"subpath": "/x"})
 	if !noURL.IsError || !strings.Contains(resultText(t, noURL), "shareurl") {
 		t.Fatalf("no shareurl = %#v", noURL)
+	}
+}
+
+// ---------- pansou search filters / link checking / health ----------
+
+func TestSearchSharesForwardsFilters(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	text := resultText(t, callTool(t, server, "search_shares", map[string]any{
+		"keyword":     "剧A",
+		"verify":      true,
+		"refresh":     true,
+		"src":         "tg",
+		"conc":        4,
+		"channels":    []any{"tg-channel", " "},
+		"plugins":     []any{"quark4k", "panlian"},
+		"cloud_types": []any{"quark", "uc"},
+	}))
+	if !strings.Contains(text, "filtered") || !strings.Contains(text, "verify_available") {
+		t.Fatalf("search result = %s", text)
+	}
+	if len(fake.searchQueries) != 1 {
+		t.Fatalf("search queries = %#v", fake.searchQueries)
+	}
+	query := fake.searchQueries[0]
+	for key, want := range map[string]string{
+		"keyword":     "剧A",
+		"verify":      "1",
+		"refresh":     "1",
+		"src":         "tg",
+		"conc":        "4",
+		"channels":    "tg-channel",
+		"plugins":     "quark4k,panlian",
+		"cloud_types": "quark,uc",
+	} {
+		if got := query.Get(key); got != want {
+			t.Fatalf("query %s = %q, want %q (all: %s)", key, got, want, query.Encode())
+		}
+	}
+	if query.Get("deep") != "" {
+		t.Fatalf("deep must stay unset when not asked: %s", query.Encode())
+	}
+
+	// The pre-P3 call shape must keep sending nothing but keyword/deep.
+	plain := callTool(t, server, "search_shares", map[string]any{"keyword": "剧B", "deep": true})
+	if plain.IsError {
+		t.Fatal(resultText(t, plain))
+	}
+	plainQuery := fake.searchQueries[1]
+	if plainQuery.Get("deep") != "1" || plainQuery.Get("keyword") != "剧B" {
+		t.Fatalf("plain query = %s", plainQuery.Encode())
+	}
+	for _, key := range []string{"verify", "refresh", "src", "conc", "channels", "plugins", "cloud_types"} {
+		if plainQuery.Get(key) != "" {
+			t.Fatalf("plain query set %s: %s", key, plainQuery.Encode())
+		}
+	}
+}
+
+func TestCheckLinksForwardsPayloadAndRejectsOversize(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	text := resultText(t, callTool(t, server, "check_links", map[string]any{
+		"items": []any{
+			map[string]any{"disk_type": "quark", "url": "https://pan.quark.cn/s/aaa"},
+			map[string]any{"disk_type": "uc", "url": "https://drive.uc.cn/s/bbb", "password": "abcd"},
+		},
+		"proxy_url": "http://127.0.0.1:7890",
+	}))
+	if !strings.Contains(text, `"state": "ok"`) || !strings.Contains(text, "summary") {
+		t.Fatalf("check result = %s", text)
+	}
+	if len(fake.checkBodies) != 1 {
+		t.Fatalf("check bodies = %#v", fake.checkBodies)
+	}
+	body := fake.checkBodies[0]
+	if body["proxy_url"] != "http://127.0.0.1:7890" {
+		t.Fatalf("proxy_url = %#v", body["proxy_url"])
+	}
+	items, _ := body["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("items = %#v", body["items"])
+	}
+	first, _ := items[0].(map[string]any)
+	if first["disk_type"] != "quark" || first["url"] != "https://pan.quark.cn/s/aaa" {
+		t.Fatalf("items[0] = %#v", items[0])
+	}
+	if _, ok := first["password"]; ok {
+		t.Fatalf("empty password must not be sent: %#v", first)
+	}
+	second, _ := items[1].(map[string]any)
+	if second["password"] != "abcd" {
+		t.Fatalf("items[1] = %#v", items[1])
+	}
+
+	// 257 items must fail locally with the limit named, without any request.
+	tooMany := make([]any, maxCheckLinks+1)
+	for index := range tooMany {
+		tooMany[index] = map[string]any{"disk_type": "quark", "url": fmt.Sprintf("https://pan.quark.cn/s/%d", index)}
+	}
+	oversized := callTool(t, server, "check_links", map[string]any{"items": tooMany})
+	if !oversized.IsError || !strings.Contains(resultText(t, oversized), "256") {
+		t.Fatalf("oversized = %#v", oversized)
+	}
+	if len(fake.checkBodies) != 1 {
+		t.Fatalf("oversized batch was sent: %#v", fake.checkBodies)
+	}
+
+	missingURL := callTool(t, server, "check_links", map[string]any{
+		"items": []any{map[string]any{"disk_type": "quark"}},
+	})
+	if !missingURL.IsError || !strings.Contains(resultText(t, missingURL), "url") {
+		t.Fatalf("missing url = %#v", missingURL)
+	}
+	empty := callTool(t, server, "check_links", map[string]any{})
+	if !empty.IsError || !strings.Contains(resultText(t, empty), "items") {
+		t.Fatalf("empty items = %#v", empty)
+	}
+}
+
+func TestCheckLinksSurfacesServer503(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	message := "内置 pansou 未就绪：请改用远程模式（servers）或在「设置 → 搜索源」里配置"
+	fake.checkStatus = http.StatusServiceUnavailable
+	fake.checkMessage = message
+	result := callTool(t, server, "check_links", map[string]any{
+		"items": []any{map[string]any{"disk_type": "quark", "url": "https://pan.quark.cn/s/aaa"}},
+	})
+	if !result.IsError {
+		t.Fatalf("503 must be an error: %#v", result)
+	}
+	if got := resultText(t, result); !strings.Contains(got, message) {
+		t.Fatalf("503 message not forwarded verbatim: %s", got)
+	}
+}
+
+func TestPansouHealthTool(t *testing.T) {
+	server, _, _ := newTestServer(t, false)
+	text := resultText(t, callTool(t, server, "pansou_health", nil))
+	for _, want := range []string{"embedded", "ready", "plugins", "proxy_source"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("health = %s", text)
+		}
 	}
 }

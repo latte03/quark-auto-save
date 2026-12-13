@@ -7,6 +7,7 @@ export * from "./tasks";
 export * from "./runs";
 export * from "./downloads";
 export * from "./search";
+export * from "./pansou";
 export * from "./share";
 export * from "./files";
 export * from "./notify";

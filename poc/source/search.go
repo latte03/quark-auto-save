@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,12 @@ type Result struct {
 	Channel  string   `json:"channel"`
 	Source   string   `json:"source"`
 	Tags     []string `json:"tags,omitempty"`
+	// DiskType 是网盘类型（pansou 的 quark/uc/aliyun/…）。老调用方可以忽略它；
+	// 内置 pansou 路径与远程合并路径都会填，/api/links/check 与 verify 过滤靠它
+	// 决定"哪条链接能被谁校验"。
+	DiskType string `json:"disk_type,omitempty"`
+	// Password 是链接自带的分享密码（pansou 的 merged_by_type 里有就带上）。
+	Password string `json:"password,omitempty"`
 }
 
 type CloudSaverConfig struct {
@@ -46,6 +53,52 @@ type PanSouConfig struct {
 	Server string `json:"server"`
 	// Servers 是多个 PanSou 实例，按顺序尝试；server 视为 servers[0]。
 	Servers []string `json:"servers,omitempty"`
+	// Mode 选择用哪种 pansou：auto（默认）/ embedded（进程内 bridge）/
+	// remote（HTTP 适配器，即 server/servers）。空值与未知值都按 auto 处理，
+	// 所以老配置（没有这个键）照旧工作。
+	Mode string `json:"mode,omitempty"`
+	// Embedded 是内置 pansou 的参数；remote 模式忽略它。
+	Embedded PanSouEmbeddedConfig `json:"embedded,omitempty"`
+}
+
+// pansou 的三种运行模式。auto 的判定见 server 侧的 wantsEmbedded：
+// 显式配了远程实例就走远程（旧行为不变），否则内置可用就用内置。
+const (
+	PanSouModeAuto     = "auto"
+	PanSouModeEmbedded = "embedded"
+	PanSouModeRemote   = "remote"
+)
+
+// PanSouEmbeddedConfig 是内置 pansou 的档位。零值字段一律落到内置默认档
+// （64MB / 出口 8 / 后台 8+32 / 批任务 20s / 单插件 10s / 异步窗口 4s），
+// 不会回落到 pansou 独立部署的默认值。
+type PanSouEmbeddedConfig struct {
+	// Plugins 是插件白名单；空表示用 bridge 的内置白名单（8 个夸克相关插件）。
+	Plugins []string `json:"plugins,omitempty"`
+	// Channels 是要搜索的 TG 频道；内置模式默认空（只用插件，不打 t.me）。
+	Channels []string `json:"channels,omitempty"`
+	// ProxyURL 是内置 pansou 的出口代理；空 = 直连且不继承环境变量。
+	ProxyURL                    string `json:"proxy_url,omitempty"`
+	CacheMaxSizeMB              int    `json:"cache_max_size_mb,omitempty"`
+	OutboundConcurrency         int    `json:"outbound_concurrency,omitempty"`
+	BackgroundWorkers           int    `json:"background_workers,omitempty"`
+	BackgroundTasks             int    `json:"background_tasks,omitempty"`
+	BatchTimeoutSeconds         int    `json:"batch_timeout_seconds,omitempty"`
+	PluginTimeoutSeconds        int    `json:"plugin_timeout_seconds,omitempty"`
+	AsyncResponseTimeoutSeconds int    `json:"async_response_timeout_seconds,omitempty"`
+}
+
+// ModeOrDefault normalises the configured mode. Unknown values fall back to auto
+// so a typo (or an old config without the key) never disables search.
+func (p PanSouConfig) ModeOrDefault() string {
+	switch strings.ToLower(strings.TrimSpace(p.Mode)) {
+	case PanSouModeEmbedded:
+		return PanSouModeEmbedded
+	case PanSouModeRemote:
+		return PanSouModeRemote
+	default:
+		return PanSouModeAuto
+	}
 }
 
 type Options struct {
@@ -124,10 +177,15 @@ type QueryOptions struct {
 	// CloudTypes limits the upstream to these netdisk types; empty means quark,
 	// which is what the pre-P2-3 client always sent.
 	CloudTypes []string
-	// Verify 本波次只接收、不参与过滤：等 P3-M3 接入 pansou 校验后，
-	// 由 Provider 实现按校验状态丢弃失效链接。当前实现一律忽略它。
-	// 接线时务必同时把 verify 纳入 providerCacheKey（现在故意没进），否则
-	// 打开校验仍会命中未校验的旧缓存（反过来关掉过滤也会吃到已过滤结果）。
+	// SourceType 对应 pansou 的 src（"plugin" | "tg" | "all"）；空表示沿用后端默认。
+	SourceType string
+	// Concurrency 对应 pansou 的 conc（插件并发上限）；0 表示后端默认。
+	Concurrency int
+	// Verify 表示调用方要求过滤失效链接。**它不参与本包的结果缓存**：
+	// 过滤发生在 server 侧、缓存层之后（见 server/handlers_search.go 的
+	// filterVerifiedResults）。这样打开/关闭 verify 都不会互相吃到对方的缓存，
+	// 也不需要把 verify 塞进 providerCacheKey——pansou 自己的两级缓存同样在
+	// 校验之前，所以连 pansou 的缓存键也不需要它（修正 docs/qas-next.md 0.3 的待办）。
 	Verify bool
 }
 
@@ -136,12 +194,14 @@ type QueryOptions struct {
 // inside the PanSou provider).
 func QueryFromValues(values url.Values) QueryOptions {
 	return QueryOptions{
-		Deep:       boolValue(values.Get("deep")),
-		Refresh:    boolValue(values.Get("refresh")),
-		Verify:     boolValue(values.Get("verify")),
-		Channels:   listValue(values.Get("channels")),
-		Plugins:    listValue(values.Get("plugins")),
-		CloudTypes: listValue(values.Get("cloud_types")),
+		Deep:        boolValue(values.Get("deep")),
+		Refresh:     boolValue(values.Get("refresh")),
+		Verify:      boolValue(values.Get("verify")),
+		Channels:    listValue(values.Get("channels")),
+		Plugins:     listValue(values.Get("plugins")),
+		CloudTypes:  listValue(values.Get("cloud_types")),
+		SourceType:  strings.TrimSpace(values.Get("src")),
+		Concurrency: intValue(values.Get("conc")),
 	}
 }
 
@@ -166,6 +226,15 @@ func listValue(raw string) []string {
 		}
 	}
 	return out
+}
+
+// intValue parses a non-negative integer query parameter; anything else is "unset".
+func intValue(raw string) int {
+	value, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || value <= 0 {
+		return 0
+	}
+	return value
 }
 
 // Provider is one share-search backend. Implementations must be safe for
@@ -232,10 +301,9 @@ func SearchContext(ctx context.Context, keyword string, query QueryOptions, opts
 		item := <-collected
 		byName[item.name] = item
 	}
-	var merged []Result
 	var messages []string
 	newToken := ""
-	seen := map[string]bool{}
+	groups := make([][]Result, 0, len(providers))
 	for _, name := range providerOrder {
 		item, ok := byName[name]
 		if !ok {
@@ -248,7 +316,23 @@ func SearchContext(ctx context.Context, keyword string, query QueryOptions, opts
 		if item.token != "" {
 			newToken = item.token
 		}
-		for _, result := range item.results {
+		groups = append(groups, item.results)
+	}
+	merged := MergeResults(groups)
+	return merged, messages, newToken
+}
+
+// MergeResults folds per-provider result sets into the single list /api/search
+// returns. groups must be in providerOrder: a repeated ShareURL keeps its first
+// occurrence (so a link found by two sources always reports the same source
+// regardless of goroutine timing) and the merged list sorts by Datetime
+// descending. SearchContext and the embedded-pansou path in the server share it
+// so both routes hand the UI the same order and shape.
+func MergeResults(groups [][]Result) []Result {
+	var merged []Result
+	seen := map[string]bool{}
+	for _, group := range groups {
+		for _, result := range group {
 			if result.ShareURL == "" || seen[result.ShareURL] {
 				continue
 			}
@@ -259,7 +343,7 @@ func SearchContext(ctx context.Context, keyword string, query QueryOptions, opts
 	sort.SliceStable(merged, func(i, j int) bool {
 		return merged[i].Datetime > merged[j].Datetime
 	})
-	return merged, messages, newToken
+	return merged
 }
 
 func providersFor(opts Options) []Provider {
@@ -347,9 +431,9 @@ func cachedSearch(ctx context.Context, provider Provider, keyword string, query 
 }
 
 // providerCacheKey is (source, keyword, deep) plus the endpoint list and the
-// parameters that actually change the answer.
-// verify 目前故意不进 key：它在 P3-M3 之前不改变结果（见 QueryOptions.Verify）。
-// P3-M3 让 verify 真正过滤时，必须把它加进 parts，否则开关过滤会互相吃缓存。
+// parameters that actually change the upstream answer.
+// verify 故意不进 key：过滤发生在缓存之后的 server 侧（见 QueryOptions.Verify），
+// 缓存里存的永远是未过滤的原始结果，所以开/关 verify 都不会吃错缓存。
 func providerCacheKey(provider Provider, keyword string, query QueryOptions) string {
 	endpoints := []string(nil)
 	if lister, ok := provider.(endpointLister); ok {
@@ -363,6 +447,8 @@ func providerCacheKey(provider Provider, keyword string, query QueryOptions) str
 		"channels=" + strings.Join(query.Channels, ","),
 		"plugins=" + strings.Join(query.Plugins, ","),
 		"cloud_types=" + strings.Join(query.CloudTypes, ","),
+		"src=" + query.SourceType,
+		fmt.Sprintf("conc=%d", query.Concurrency),
 		"endpoints=" + strings.Join(endpoints, ","),
 	}
 	return strings.Join(parts, cacheKeySeparator)
@@ -751,6 +837,7 @@ func parseCloudSaver(raw []byte) ([]Result, string, bool) {
 					Channel:  item.ChannelID,
 					Source:   "CloudSaver",
 					Tags:     item.Tags,
+					DiskType: link.CloudType,
 				})
 			}
 		}
@@ -784,7 +871,7 @@ func (p *panSouProvider) Search(ctx context.Context, keyword string, query Query
 	}
 	results, err := searchEndpoints(ctx, p.cfg.Endpoints(), func(ctx context.Context, endpoint string) ([]Result, error) {
 		client := &panSouClient{server: endpoint, http: httpClient(p.http)}
-		return client.search(ctx, keyword, refresh, cloudTypes, query.Channels, query.Plugins)
+		return client.search(ctx, keyword, refresh, cloudTypes, query.Channels, query.Plugins, query.SourceType, query.Concurrency)
 	})
 	if err != nil {
 		return nil, nil, err
@@ -797,7 +884,7 @@ type panSouClient struct {
 	http   *http.Client
 }
 
-func (c *panSouClient) search(ctx context.Context, keyword string, refresh bool, cloudTypes, channels, plugins []string) ([]Result, error) {
+func (c *panSouClient) search(ctx context.Context, keyword string, refresh bool, cloudTypes, channels, plugins []string, sourceType string, concurrency int) ([]Result, error) {
 	query := url.Values{
 		"kw":          {keyword},
 		"cloud_types": {strings.Join(cloudTypes, ",")},
@@ -809,6 +896,14 @@ func (c *panSouClient) search(ctx context.Context, keyword string, refresh bool,
 	}
 	if len(plugins) > 0 {
 		query.Set("plugins", strings.Join(plugins, ","))
+	}
+	// src/conc 只在调用方显式给了才透传：不传时上游保持它自己的默认，
+	// 也就保持 P2-3 之前的查询串不变。
+	if sourceType != "" {
+		query.Set("src", sourceType)
+	}
+	if concurrency > 0 {
+		query.Set("conc", strconv.Itoa(concurrency))
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.server+"/api/search?"+query.Encode(), nil)
 	if err != nil {
@@ -836,6 +931,7 @@ func parsePanSou(raw []byte) ([]Result, error) {
 			Merged struct {
 				Quark []struct {
 					URL      string `json:"url"`
+					Password string `json:"password"`
 					Note     string `json:"note"`
 					Datetime string `json:"datetime"`
 					Source   string `json:"source"`
@@ -865,6 +961,8 @@ func parsePanSou(raw []byte) ([]Result, error) {
 			Datetime: isoToCST(item.Datetime),
 			Channel:  item.Source,
 			Source:   "PanSou",
+			DiskType: "quark",
+			Password: strings.TrimSpace(item.Password),
 		})
 	}
 	return results, nil

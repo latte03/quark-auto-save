@@ -89,20 +89,37 @@ export function filterValidResults(
   return { kept, removedCount: results.length - kept.length };
 }
 
-/** 「已过滤 N 条」/「未启用校验」两行提示；都不适用时都为 null。 */
+/**
+ * 过滤提示两行：一行说"被丢掉了多少条"，一行说"这个服务端到底会不会校验"。
+ * 两者都必须由响应驱动（`filtered` / `verify_available`），缺字段时宁可不显示，
+ * 也不替服务端下结论。本地按 `state` 兜底剔除的条数单独计。
+ */
 export function filterNotices(input: {
   onlyValid: boolean;
-  filtered: number | null;
-  verifyActive: boolean;
+  /** 服务端 `filtered`；null = 没给（老后端或本次没开校验）。 */
+  serverFiltered: number | null;
+  /** 服务端 `verify_available`；null = 没给这个字段。 */
+  verifyAvailable: boolean | null;
+  /** 服务端 `verify_note`：没有可用校验器 / 只校验了前 N 条等服务端原话。 */
+  verifyNote?: string | null;
+  /** 本地按 `state` 兜底丢掉了几条。 */
+  localRemoved: number;
 }): { filteredText: string | null; verifyNotice: string | null } {
   if (!input.onlyValid) return { filteredText: null, verifyNotice: null };
   const filteredText =
-    input.filtered !== null && input.filtered > 0
-      ? `已过滤 ${input.filtered} 条失效链接`
-      : null;
-  const verifyNotice = input.verifyActive
-    ? null
-    : "服务端未启用链接校验，当前结果未做有效性过滤";
+    input.serverFiltered !== null && input.serverFiltered > 0
+      ? `服务端已过滤 ${input.serverFiltered} 条失效链接`
+      : input.localRemoved > 0
+        ? `已过滤 ${input.localRemoved} 条失效链接`
+        : null;
+  // 服务端给了原话就用原话（"只校验了前 N 条"这种也说清楚了），否则退回默认文案。
+  const note = input.verifyNote?.trim() ?? "";
+  const verifyNotice =
+    note !== ""
+      ? note
+      : input.verifyAvailable === false
+        ? "服务端未启用链接校验，当前结果未做有效性过滤"
+        : null;
   return { filteredText, verifyNotice };
 }
 
