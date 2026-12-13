@@ -1,6 +1,14 @@
 /config
 .vscode
 /dist/
+
+# 签名材料绝不入库：私钥在 ~/.fnos-signing，见 docs/fpk-signing.md
+developer.key
+developer.csr
+developer.crt
+*.key
+*.pem
+*.p12
 .agent/
 .agents/
 .qoder/
