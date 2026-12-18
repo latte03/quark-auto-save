@@ -55,6 +55,8 @@ type fakeAPI struct {
 	savedFiles []ShareFile
 	// shortFids truncates the task result to model a partial save_as_top_fids.
 	shortFids int
+	// moves records, per fid, the directories it was moved to in order.
+	moves map[string][]string
 }
 
 func destFID(path string) string { return "dest:" + path }
@@ -124,6 +126,44 @@ func (f *fakeAPI) LsDir(pdirFID string) ([]ShareFile, error) {
 
 func (f *fakeAPI) Rename(fid, fileName string) error {
 	f.renames = append(f.renames, planRename{FID: fid, Name: fileName})
+	return nil
+}
+
+// MoveFiles models a real move: the file leaves its directory and appears in
+// the target one, so a later LsDir sees it where the drive would have it.
+func (f *fakeAPI) MoveFiles(fids []string, toPdirFID string) error {
+	target := strings.TrimPrefix(toPdirFID, "dest:")
+	if f.moves == nil {
+		f.moves = map[string][]string{}
+	}
+	for _, fid := range fids {
+		// Find the file first, then mutate the map: editing f.dest while
+		// ranging over it can revisit the target directory and move twice.
+		file, from, found := ShareFile{}, "", false
+		for path, files := range f.dest {
+			for _, candidate := range files {
+				if candidate.FID == fid {
+					file, from, found = candidate, path, true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if !found {
+			continue
+		}
+		kept := []ShareFile{}
+		for _, candidate := range f.dest[from] {
+			if candidate.FID != fid {
+				kept = append(kept, candidate)
+			}
+		}
+		f.dest[from] = kept
+		f.dest[target] = append(cloneFiles(f.dest[target]), file)
+		f.moves[fid] = append(f.moves[fid], target)
+	}
 	return nil
 }
 

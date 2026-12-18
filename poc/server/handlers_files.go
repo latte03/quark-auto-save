@@ -152,8 +152,9 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 }
 
 // validateRenameName returns the user-facing message for an unusable name, or
-// "" when it may be sent to the API. The batch endpoint reuses it so one file
-// and a hundred files obey exactly the same rules.
+// "" when it may be sent to the API. It is the strict form for local NAS
+// renames, where "/" is a path separator; the cloud rename endpoints use
+// validateCloudRenameName instead.
 func validateRenameName(name string) string {
 	switch {
 	case name == "":
@@ -168,6 +169,111 @@ func validateRenameName(name string) string {
 	return ""
 }
 
+// validateCloudRenameName accepts what the cloud rename endpoints can do. A
+// name may name a sub-directory of the file's current directory:
+// "Season 01/E01.mkv" moves the file into "Season 01" (created when missing)
+// and renames it there. The sub-directory part is handled by renameInto.
+func validateCloudRenameName(name string) string {
+	if name == "" {
+		return "新名称不能为空"
+	}
+	if strings.Contains(name, "\\") {
+		return "新名称不能包含反斜杠"
+	}
+	if strings.HasSuffix(name, "/") {
+		return "新名称无效"
+	}
+	subdir, base, ok := quark.SplitRenamedName(name)
+	if !ok || base == "." || base == ".." {
+		return "新名称无效"
+	}
+	for _, seg := range append(strings.Split(subdir, "/"), base) {
+		if len([]byte(seg)) > 255 {
+			return "新名称过长"
+		}
+	}
+	return ""
+}
+
+// renameResult reports what renameInto did, in a form both the single-file
+// and the batch endpoint return to the caller.
+type renameResult struct {
+	// Name is the file name after the call (the original one when skipped);
+	// Path is the file's location afterwards, relative to its directory
+	// before the call.
+	Name string
+	Path string
+	// Skipped is set when a same-named file already occupied the target: the
+	// file was left untouched.
+	Skipped bool
+}
+
+// renameInto renames fid, which lives in dirFID (path dirPath), to name. A
+// name without "/" is a plain rename. A name with "/" is resolved against the
+// file's own directory: missing sub-directories are created, a same-named
+// file in the target makes the rename a skip (reported, not an error), and
+// otherwise the file is moved and then renamed.
+func renameInto(client *quark.Client, dirPath, dirFID, fid, origName, name string, logf func(string, ...any)) (renameResult, error) {
+	subdir, base, ok := quark.SplitRenamedName(name)
+	if !ok {
+		return renameResult{}, errors.New("新名称无效")
+	}
+	result := renameResult{Name: base, Path: base}
+	if subdir == "" {
+		return result, client.Rename(fid, base)
+	}
+	current := quark.NormalizePath(dirPath)
+	targetFID := dirFID
+	for _, seg := range strings.Split(subdir, "/") {
+		current = strings.TrimSuffix(current, "/") + "/" + seg
+		entries, err := client.LsDir(targetFID)
+		if err != nil {
+			return renameResult{}, err
+		}
+		next := ""
+		for _, entry := range entries {
+			if entry.FileName == seg && entry.Dir && entry.FID != "" {
+				next = entry.FID
+				break
+			}
+		}
+		if next == "" {
+			next, err = client.Mkdir(current)
+			if err != nil {
+				return renameResult{}, err
+			}
+			if logf != nil {
+				logf("创建子目录：%s", current)
+			}
+		}
+		targetFID = next
+	}
+	entries, err := client.LsDir(targetFID)
+	if err != nil {
+		return renameResult{}, err
+	}
+	for _, entry := range entries {
+		if entry.FileName == base {
+			if logf != nil {
+				target := strings.TrimSuffix(quark.NormalizePath(dirPath), "/") + "/" + name
+				logf("跳过 %s：目标位置已有同名文件", target)
+			}
+			result.Skipped = true
+			result.Name = origName
+			result.Path = origName
+			return result, nil
+		}
+	}
+	if err := client.MoveFiles([]string{fid}, targetFID); err != nil {
+		return renameResult{}, err
+	}
+	if err := client.Rename(fid, base); err != nil {
+		return renameResult{}, err
+	}
+	result.Path = subdir + "/" + base
+	return result, nil
+}
+
 func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Path string `json:"path"`
@@ -179,7 +285,7 @@ func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(request.Name)
-	if message := validateRenameName(name); message != "" {
+	if message := validateCloudRenameName(name); message != "" {
 		writeError(w, http.StatusBadRequest, message)
 		return
 	}
@@ -196,15 +302,62 @@ func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, apiMessage(err))
 		return
 	}
-	if err := client.Rename(fid, name); err != nil {
+	origName := ""
+	if p := strings.TrimSpace(request.Path); p != "" {
+		_, origName = splitCloudPath(strings.TrimRight(quark.NormalizePath(p), "/"))
+	}
+	dirPath, dirFID := "/", "0"
+	if strings.Contains(name, "/") {
+		dirPath, dirFID, err = parentOf(client, request.Path)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, apiMessage(err))
+			return
+		}
+	}
+	result, err := renameInto(client, dirPath, dirFID, fid, origName, name, nil)
+	if err != nil {
 		writeError(w, http.StatusBadGateway, apiMessage(err))
 		return
 	}
-	s.logger.Printf("重命名文件: %s → %s", quark.NormalizePath(request.Path), name)
+	if result.Skipped {
+		s.logger.Printf("重命名文件: %s → %s 跳过，目标位置已有同名文件", quark.NormalizePath(request.Path), name)
+	} else {
+		s.logger.Printf("重命名文件: %s → %s", quark.NormalizePath(request.Path), name)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
-		"data":    map[string]any{"fid": fid, "name": name},
+		"data": map[string]any{
+			"fid":     fid,
+			"name":    result.Name,
+			"path":    strings.TrimSuffix(quark.NormalizePath(dirPath), "/") + "/" + result.Path,
+			"skipped": result.Skipped,
+		},
 	})
+}
+
+// parentOf returns the directory that holds the target named by path or fid.
+// With a path it is simply the path's directory; with only a fid the caller
+// must supply the path too, because the drive offers no fid-to-path lookup
+// here.
+func parentOf(client *quark.Client, path string) (string, string, error) {
+	if p := strings.TrimSpace(path); p != "" {
+		parent, _ := splitCloudPath(strings.TrimRight(quark.NormalizePath(p), "/"))
+		parent = quark.NormalizePath(parent)
+		resolved, err := client.GetFids([]string{parent})
+		if err != nil {
+			return "", "", err
+		}
+		for _, item := range resolved {
+			if item.FilePath == parent && item.FID != "" {
+				return parent, item.FID, nil
+			}
+		}
+		if parent == "/" {
+			return "/", "0", nil
+		}
+		return "", "", fmt.Errorf("路径不存在：%s", parent)
+	}
+	return "", "", errors.New("按 fid 改名到子目录时需要同时提供 path")
 }
 
 func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {

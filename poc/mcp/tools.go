@@ -215,11 +215,11 @@ func (s *Server) buildTools() []*Tool {
 		},
 		{
 			Name:        "rename_file",
-			Description: "重命名网盘文件或文件夹，可用 path 或 fid 指定目标。",
+			Description: "重命名网盘文件或文件夹，可用 path 或 fid 指定目标。新名称可写「子目录/文件名」把文件放进当前目录下的子目录：子目录不存在会自动创建；目标位置已有同名文件时跳过并返回 skipped=true。",
 			Schema: objectSchema(map[string]any{
 				"path": stringSchema("完整路径"),
 				"fid":  stringSchema("文件 ID，与 path 二选一"),
-				"name": stringSchema("新名称，不能包含 /"),
+				"name": stringSchema("新名称；可写「子目录/文件名」，如 Season 01/E01.mkv"),
 			}, "name"),
 			Write:   true,
 			Handler: s.toolRenameFile,
@@ -306,7 +306,8 @@ func (s *Server) buildTools() []*Tool {
 			Name: "batch_files",
 			Description: "批量操作云端文件，一次最多 200 项，逐项返回 ok/error；部分失败不回滚已成功的项。" +
 				"op=delete 必须显式传 confirm=true，否则本工具直接拒绝、不会发出请求；" +
-				"op=rename 用 name 统一改名，或 items[].name 逐条指定；" +
+				"op=rename 用 name 统一改名，或 items[].name 逐条指定；新名称可写「子目录/文件名」，" +
+				"相对该文件当前目录，子目录不存在会自动创建，目标位置已有同名文件则跳过（该条 ok=true、skipped=true，原文件不动）；" +
 				"op=move / op=copy 需要 target_dir 或 target_fid（两个都给且不一致会报错）。任务运行中会被拒绝。",
 			Schema: objectSchema(map[string]any{
 				"op": map[string]any{
@@ -317,9 +318,9 @@ func (s *Server) buildTools() []*Tool {
 				"items": arraySchema(objectSchema(map[string]any{
 					"path": stringSchema("云端绝对路径，例如 /video/tv/a.mp4"),
 					"fid":  stringSchema("文件 ID，与 path 二选一"),
-					"name": stringSchema("该条目的新名称（仅 rename），覆盖请求级 name"),
+					"name": stringSchema("该条目的新名称（仅 rename），覆盖请求级 name；可写「子目录/文件名」，相对该文件当前目录"),
 				}), "要操作的文件，1-200 项"),
-				"name":       stringSchema("rename 的统一新名称；需要逐条命名时改用 items[].name"),
+				"name":       stringSchema("rename 的统一新名称；需要逐条命名时改用 items[].name；可写「子目录/文件名」，相对各文件当前目录"),
 				"target_dir": stringSchema("move/copy 的目标目录，例如 /video/新目录"),
 				"target_fid": stringSchema("move/copy 的目标目录 fid，与 target_dir 二选一"),
 				"confirm":    booleanSchema("delete 必须为 true，表示确认删除；其它操作可省略"),

@@ -16,6 +16,7 @@ import (
 type batchAPIRecorder struct {
 	deleted    []string
 	renamed    map[string]string
+	mkdirs     []string
 	moveList   []string
 	moveTo     string
 	copyList   []string
@@ -98,6 +99,17 @@ func newBatchTestServer(t *testing.T) (*Server, *httptest.Server, *batchAPIRecor
 			}
 			recorder.renamed[body["fid"].(string)] = body["file_name"].(string)
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": 200, "code": 0, "data": map[string]any{}})
+		case "/1/clouddrive/file":
+			if recorder.failWrite {
+				fail()
+				return
+			}
+			path, _ := body["dir_path"].(string)
+			fid := "fid-dir" + strings.ReplaceAll(path, "/", "-")
+			recorder.mkdirs = append(recorder.mkdirs, path)
+			dirs[path] = fid
+			entries[fid] = []map[string]any{}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": 200, "code": 0, "data": map[string]any{"fid": fid}})
 		case "/1/clouddrive/file/move":
 			if recorder.failWrite {
 				fail()
@@ -138,13 +150,14 @@ type batchPayload struct {
 		Succeeded int    `json:"succeeded"`
 		Failed    int    `json:"failed"`
 		Results   []struct {
-			Index  int    `json:"index"`
-			Path   string `json:"path"`
-			FID    string `json:"fid"`
-			Name   string `json:"name"`
-			OK     bool   `json:"ok"`
-			TaskID string `json:"task_id"`
-			Error  string `json:"error"`
+			Index   int    `json:"index"`
+			Path    string `json:"path"`
+			FID     string `json:"fid"`
+			Name    string `json:"name"`
+			Skipped bool   `json:"skipped"`
+			OK      bool   `json:"ok"`
+			TaskID  string `json:"task_id"`
+			Error   string `json:"error"`
 		} `json:"results"`
 	} `json:"data"`
 }
@@ -246,7 +259,7 @@ func TestBatchRenameUsesPerItemNames(t *testing.T) {
 		"items": []map[string]any{
 			{"path": "/video/a.mp4", "name": "第一集.mp4"},
 			{"path": "/video/剧集/b.mkv", "name": "第二集.mkv"},
-			{"path": "/video/a.mp4", "name": "a/b.mp4"},
+			{"path": "/video/a.mp4", "name": `a\b.mp4`},
 		},
 	})
 	if response.StatusCode != http.StatusOK {
@@ -260,8 +273,73 @@ func TestBatchRenameUsesPerItemNames(t *testing.T) {
 	if recorder.renamed["fid-video/a.mp4"] != "第一集.mp4" || recorder.renamed["fid-video-剧集/b.mkv"] != "第二集.mkv" {
 		t.Fatalf("renamed = %v", recorder.renamed)
 	}
-	if data.Results[2].OK || data.Results[2].Error != "新名称不能包含路径分隔符" {
+	if data.Results[2].OK || data.Results[2].Error != "新名称不能包含反斜杠" {
 		t.Fatalf("bad name result = %+v", data.Results[2])
+	}
+	if len(recorder.mkdirs) != 0 || len(recorder.moveList) != 0 {
+		t.Fatalf("plain batch rename touched directories: mkdirs=%v moves=%v", recorder.mkdirs, recorder.moveList)
+	}
+}
+
+// A per-item name with "/" is relative to that item's own directory: new
+// directories are created per item, existing ones reused, then move + rename.
+func TestBatchRenameIntoSubdirectories(t *testing.T) {
+	_, ts, recorder := newBatchTestServer(t)
+	client := loginClient(t, ts.URL)
+
+	response, body := postJSON(t, client, ts.URL+"/api/files/batch", map[string]any{
+		"op": "rename",
+		"items": []map[string]any{
+			{"path": "/video/a.mp4", "name": "Season 01/E01.mp4"},
+			{"path": "/video/剧集/b.mkv", "name": "Extras/S01E02.mkv"},
+		},
+	})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("batch rename = %d: %s", response.StatusCode, body)
+	}
+	payload := decodeBatchPayload(t, body)
+	data := payload.Data
+	if data.Succeeded != 2 || data.Failed != 0 {
+		t.Fatalf("summary = %+v", data)
+	}
+	wantMkdirs := []string{"/video/Season 01", "/video/剧集/Extras"}
+	if len(recorder.mkdirs) != 2 || recorder.mkdirs[0] != wantMkdirs[0] || recorder.mkdirs[1] != wantMkdirs[1] {
+		t.Fatalf("mkdirs = %v, want %v", recorder.mkdirs, wantMkdirs)
+	}
+	if recorder.renamed["fid-video/a.mp4"] != "E01.mp4" || recorder.renamed["fid-video-剧集/b.mkv"] != "S01E02.mkv" {
+		t.Fatalf("renamed = %v", recorder.renamed)
+	}
+	if len(recorder.moveList) != 2 {
+		t.Fatalf("moves = %v", recorder.moveList)
+	}
+	if data.Results[0].Name != "E01.mp4" || data.Results[0].Skipped {
+		t.Fatalf("first result = %+v", data.Results[0])
+	}
+}
+
+// A same-named file already in the target directory makes that item a skip:
+// ok=true, skipped=true, nothing moved or renamed.
+func TestBatchRenameIntoSubdirectorySkipsExisting(t *testing.T) {
+	_, ts, recorder := newBatchTestServer(t)
+	client := loginClient(t, ts.URL)
+
+	response, body := postJSON(t, client, ts.URL+"/api/files/batch", map[string]any{
+		"op":    "rename",
+		"items": []map[string]any{{"path": "/video/a.mp4", "name": "剧集/b.mkv"}},
+	})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("batch rename = %d: %s", response.StatusCode, body)
+	}
+	payload := decodeBatchPayload(t, body)
+	result := payload.Data.Results[0]
+	if !result.OK || !result.Skipped {
+		t.Fatalf("result = %+v", result)
+	}
+	if result.Name != "a.mp4" {
+		t.Fatalf("skipped item name = %q, want unchanged a.mp4", result.Name)
+	}
+	if len(recorder.moveList) != 0 || recorder.renamed["fid-video/a.mp4"] != "" {
+		t.Fatalf("skipped item wrote: moves=%v renamed=%v", recorder.moveList, recorder.renamed)
 	}
 }
 
