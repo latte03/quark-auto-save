@@ -140,6 +140,10 @@ type Runner struct {
 	// matchedLeaves 是本任务在分享顶层匹配到的文件条目数（不含目录），用来
 	// 区分"顶层只有子目录"和"文件都转存过了所以没有新增"。
 	matchedLeaves int
+	// subdirFiles caches this run's listings of the sub-directories named by
+	// "subdir/name" targets, so the existence check and a resave see the same
+	// entries before doRename moves the newly saved file into them.
+	subdirFiles map[string][]ShareFile
 }
 
 func NewRunner(api API, rules []Rule) *Runner {
@@ -151,6 +155,7 @@ func NewRunner(api API, rules []Rule) *Runner {
 		Now:         time.Now,
 		SaveBatch:   100,
 		savepathFID: map[string]string{"/": "0"},
+		subdirFiles: map[string][]ShareFile{},
 	}
 }
 
@@ -226,6 +231,7 @@ func (r *Runner) DoSaveTask(task *Task) (*Tree, error) {
 	r.Replacements = nil
 	r.droppedTopDirs = nil
 	r.matchedLeaves = 0
+	r.subdirFiles = map[string][]ShareFile{}
 	if task.ShareURLBan != "" {
 		r.logf("《%s》：%s", task.TaskName, task.ShareURLBan)
 		return nil, nil
@@ -438,6 +444,37 @@ func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath 
 					// it is the check that blocks an upgrade of an episode that
 					// is already there under its renamed form.
 					kept := magic.Exists(nameRe, dirNames, task.IgnoreExtension)
+					subFull := ""
+					if kept == "" && !reIPlus.MatchString(nameRe) {
+						if subdir, base, ok := SplitRenamedName(nameRe); ok && subdir != "" {
+							// The file moves into a sub-directory after the
+							// transfer, so that is where the final name lives.
+							// Without this check every run would transfer the
+							// file again and then skip the move as a conflict.
+							subFull = normalizePath(savepath + "/" + subdir)
+							entries, err := r.listedSubdir(subFull)
+							if err != nil {
+								return nil, err
+							}
+							names := make([]string, len(entries))
+							for i, entry := range entries {
+								names[i] = entry.FileName
+							}
+							kept = magic.Exists(base, names, task.IgnoreExtension)
+							if kept != "" && task.Resave && !shareFile.Dir {
+								removed, err := r.resaveFile(entries, kept)
+								if err != nil {
+									return nil, err
+								}
+								entries, _ = dropDirEntry(entries, names, removed)
+								r.subdirFiles[subFull] = entries
+								kept = ""
+							}
+							if kept != "" {
+								r.logf("跳过：目标已存在 %s/%s", subFull, kept)
+							}
+						}
+					}
 					if kept != "" && task.Resave && !shareFile.Dir {
 						if kept, err = replaceExisting(kept); err != nil {
 							return nil, err
@@ -480,7 +517,35 @@ func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath 
 	}
 
 	if reIPlus.MatchString(replace) {
-		if err := magic.SetDirFileList(dirFiles, replace); err != nil {
+		// {I}/{I+} continues from the numbers already in the destination.
+		// For a "subdir/name" target those numbers live in the sub-directory,
+		// so its entries are offered under the same prefixed name the rule
+		// produces; otherwise every run would start numbering at 1 again.
+		numbered := append([]ShareFile{}, dirFiles...)
+		seenSubdirs := map[string]bool{}
+		for _, f := range needSave {
+			subdir, _, ok := SplitRenamedName(f.FileNameRe)
+			if !ok || subdir == "" {
+				continue
+			}
+			full := normalizePath(savepath + "/" + subdir)
+			if seenSubdirs[full] {
+				continue
+			}
+			seenSubdirs[full] = true
+			entries, err := r.listedSubdir(full)
+			if err != nil {
+				return nil, err
+			}
+			for _, entry := range entries {
+				if entry.Dir {
+					continue
+				}
+				entry.FileName = subdir + "/" + entry.FileName
+				numbered = append(numbered, entry)
+			}
+		}
+		if err := magic.SetDirFileList(numbered, replace); err != nil {
 			return nil, err
 		}
 		magic.SortFileList(needSave)
@@ -730,20 +795,13 @@ func (r *Runner) addNode(parent *TreeNode, name, id string, data NodeData) {
 }
 
 func (r *Runner) doRename(tree *Tree) {
+	placed := map[string]bool{}
 	for _, child := range tree.root.Children {
 		file := child.Data
 		if file.IsDir {
 			continue
 		}
 		if file.FileNameRe == "" || file.FileNameRe == file.FileName {
-			continue
-		}
-		// A new name with "/" places the file in a sub-directory of the save
-		// path: "Season 01/E01.mkv" lands in <savepath>/Season 01/E01.mkv. The
-		// rename API rejects "/" in a name, so the move is a separate step.
-		subdir, name, ok := SplitRenamedName(file.FileNameRe)
-		if !ok {
-			r.logf("      ↑ 新名字 %q 无效（不能包含 ..），跳过该项", file.FileNameRe)
 			continue
 		}
 		// The tree root carries the save path in its name; Data.Path is only
@@ -755,6 +813,15 @@ func (r *Runner) doRename(tree *Tree) {
 			child.Data.Path = strings.TrimSuffix(savepath, "/") + "/" + rel
 			child.Data.FileNameRe = rel
 			child.Name = iconFor(&ShareFile{Dir: false, ObjCategory: file.ObjCategory}) + rel
+		}
+		// A new name with "/" places the file in a sub-directory of the save
+		// path: "Season 01/E01.mkv" lands in <savepath>/Season 01/E01.mkv. The
+		// rename API rejects "/" in a name, so the move is a separate step.
+		subdir, name, ok := SplitRenamedName(file.FileNameRe)
+		if !ok {
+			r.logf("      ↑ 新名字 %q 无效（不能包含 .. 或反斜杠），跳过该项", file.FileNameRe)
+			keep(file.FileName)
+			continue
 		}
 		if subdir == "" {
 			r.logf("重命名：%s → %s", file.FileName, name)
@@ -770,6 +837,11 @@ func (r *Runner) doRename(tree *Tree) {
 
 		targetFID := ""
 		if subdir != "" {
+			if placed[subdir+"/"+name] {
+				r.logf("      ↑ 本次运行已放入 %s/%s，跳过该项", subdir, name)
+				keep(file.FileName)
+				continue
+			}
 			targetFID = r.ensureSubdir(savepath, subdir)
 			if targetFID == "" {
 				r.logf("      ↑ 子目录不可用，跳过该项")
@@ -799,9 +871,12 @@ func (r *Runner) doRename(tree *Tree) {
 				// The move went through; the file keeps its old name inside
 				// the sub-directory.
 				keep(subdir + "/" + file.FileName)
+			} else {
+				keep(file.FileName)
 			}
 		} else if subdir != "" {
 			keep(subdir + "/" + name)
+			placed[subdir+"/"+name] = true
 		}
 	}
 }
@@ -809,8 +884,12 @@ func (r *Runner) doRename(tree *Tree) {
 // SplitRenamedName splits a new name that names a sub-directory:
 // "Season 01/E01.mkv" -> ("Season 01", "E01.mkv"); "E01.mkv" -> ("", "E01.mkv").
 // Empty segments and "." are dropped. A ".." segment would escape the task's
-// save path, so the name is reported unusable through ok=false.
+// save path and a backslash is not a usable cloud path separator, so either
+// makes the name unusable through ok=false.
 func SplitRenamedName(name string) (subdir, base string, ok bool) {
+	if strings.Contains(name, "\\") {
+		return "", "", false
+	}
 	var segs []string
 	for _, seg := range strings.Split(name, "/") {
 		switch seg {
@@ -873,6 +952,35 @@ func (r *Runner) ensureSubdir(base, dir string) string {
 		r.savepathFID[current] = fid
 	}
 	return fid
+}
+
+// listedSubdir returns the entries of the cloud directory at fullPath,
+// cached for this run. A directory that does not exist yet yields an empty
+// listing rather than an error: doRename creates it once something has to
+// be moved into it.
+func (r *Runner) listedSubdir(fullPath string) ([]ShareFile, error) {
+	if files, ok := r.subdirFiles[fullPath]; ok {
+		return files, nil
+	}
+	if r.subdirFiles == nil {
+		r.subdirFiles = map[string][]ShareFile{}
+	}
+	entries := []ShareFile{}
+	known, err := r.api.GetFids([]string{fullPath})
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range known {
+		if item.FilePath == fullPath && item.FID != "" {
+			entries, err = r.api.LsDir(item.FID)
+			if err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
+	r.subdirFiles[fullPath] = entries
+	return entries, nil
 }
 
 func iconFor(file *ShareFile) string {

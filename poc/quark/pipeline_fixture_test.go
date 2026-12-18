@@ -171,6 +171,19 @@ func (f *fakeAPI) Delete(fids []string) (string, error)   { return "task-0", nil
 func (f *fakeAPI) RecycleList() ([]RecycleItem, error)    { return nil, nil }
 func (f *fakeAPI) RecycleRemove(recordIDs []string) error { return nil }
 
+// removeDestFID takes a deleted file out of the modelled destination.
+func (f *fakeAPI) removeDestFID(fid string) {
+	for path, files := range f.dest {
+		kept := make([]ShareFile, 0, len(files))
+		for _, file := range files {
+			if file.FID != fid {
+				kept = append(kept, file)
+			}
+		}
+		f.dest[path] = kept
+	}
+}
+
 func cloneFiles(in []ShareFile) []ShareFile {
 	if in == nil {
 		return []ShareFile{}

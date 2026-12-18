@@ -303,10 +303,13 @@ func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	origName := ""
+	parentPath := ""
 	if p := strings.TrimSpace(request.Path); p != "" {
-		_, origName = splitCloudPath(strings.TrimRight(quark.NormalizePath(p), "/"))
+		var parent string
+		parent, origName = splitCloudPath(strings.TrimRight(quark.NormalizePath(p), "/"))
+		parentPath = quark.NormalizePath(parent)
 	}
-	dirPath, dirFID := "/", "0"
+	dirPath, dirFID := parentPath, ""
 	if strings.Contains(name, "/") {
 		dirPath, dirFID, err = parentOf(client, request.Path)
 		if err != nil {
@@ -324,40 +327,40 @@ func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.logger.Printf("重命名文件: %s → %s", quark.NormalizePath(request.Path), name)
 	}
+	data := map[string]any{"fid": fid, "name": result.Name, "skipped": result.Skipped}
+	if parentPath != "" {
+		data["path"] = strings.TrimSuffix(parentPath, "/") + "/" + result.Path
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
-		"data": map[string]any{
-			"fid":     fid,
-			"name":    result.Name,
-			"path":    strings.TrimSuffix(quark.NormalizePath(dirPath), "/") + "/" + result.Path,
-			"skipped": result.Skipped,
-		},
+		"data":    data,
 	})
 }
 
-// parentOf returns the directory that holds the target named by path or fid.
-// With a path it is simply the path's directory; with only a fid the caller
-// must supply the path too, because the drive offers no fid-to-path lookup
-// here.
+// parentOf resolves the directory that holds the file named by path, returning
+// its path and fid. A caller with only a fid cannot use it: the drive offers
+// no fid-to-path lookup here, so the path has to be supplied too. The root
+// needs no lookup at all: its fid is always "0".
 func parentOf(client *quark.Client, path string) (string, string, error) {
-	if p := strings.TrimSpace(path); p != "" {
-		parent, _ := splitCloudPath(strings.TrimRight(quark.NormalizePath(p), "/"))
-		parent = quark.NormalizePath(parent)
-		resolved, err := client.GetFids([]string{parent})
-		if err != nil {
-			return "", "", err
-		}
-		for _, item := range resolved {
-			if item.FilePath == parent && item.FID != "" {
-				return parent, item.FID, nil
-			}
-		}
-		if parent == "/" {
-			return "/", "0", nil
-		}
-		return "", "", fmt.Errorf("路径不存在：%s", parent)
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return "", "", errors.New("按 fid 改名到子目录时需要同时提供 path")
 	}
-	return "", "", errors.New("按 fid 改名到子目录时需要同时提供 path")
+	parent, _ := splitCloudPath(strings.TrimRight(quark.NormalizePath(p), "/"))
+	parent = quark.NormalizePath(parent)
+	if parent == "/" {
+		return "/", "0", nil
+	}
+	resolved, err := client.GetFids([]string{parent})
+	if err != nil {
+		return "", "", err
+	}
+	for _, item := range resolved {
+		if item.FilePath == parent && item.FID != "" {
+			return parent, item.FID, nil
+		}
+	}
+	return "", "", fmt.Errorf("路径不存在：%s", parent)
 }
 
 func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {

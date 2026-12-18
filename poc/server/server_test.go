@@ -727,7 +727,10 @@ func newFileTestServer(t *testing.T) (*Server, *httptest.Server, *fileAPIRecorde
 		"/video/剧集": "fid-video-剧集",
 	}
 	entries := map[string][]map[string]any{
-		"0": {{"fid": "fid-video", "file_name": "video", "dir": true}},
+		"0": {
+			{"fid": "fid-video", "file_name": "video", "dir": true},
+			{"fid": "fid-root/r.mp4", "file_name": "r.mp4", "size": 7},
+		},
 		"fid-video": {
 			{"fid": "fid-video/a.mp4", "file_name": "a.mp4", "size": 12},
 			{"fid": "fid-video-剧集", "file_name": "剧集", "dir": true},
@@ -904,6 +907,42 @@ func TestRenameFile(t *testing.T) {
 	}
 	if len(recorder.moved) != 0 {
 		t.Fatalf("plain rename moved the file: %v", recorder.moved)
+	}
+	var payload struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Data["name"] != "b.mp4" || payload.Data["path"] != "/video/b.mp4" || payload.Data["skipped"] != false {
+		t.Fatalf("plain rename data = %#v", payload.Data)
+	}
+}
+
+// A file sitting in the drive root can be moved into a new sub-directory too:
+// the root's fid is "0" and needs no lookup.
+func TestRenameFileInRootCreatesSubdirectory(t *testing.T) {
+	_, ts, recorder := newFileTestServer(t)
+	client := loginClient(t, ts.URL)
+
+	response, body := postJSON(t, client, ts.URL+"/api/files/rename", map[string]any{"path": "/r.mp4", "name": "Archive/r.mp4"})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("rename = %d: %s", response.StatusCode, body)
+	}
+	if recorder.mkdir != "/Archive" {
+		t.Fatalf("mkdir = %q, want /Archive", recorder.mkdir)
+	}
+	if len(recorder.moved) != 1 || recorder.moved[0] != "fid-root/r.mp4" || recorder.moveTo != "dir-1" {
+		t.Fatalf("move = %v -> %q", recorder.moved, recorder.moveTo)
+	}
+	var payload struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Data["path"] != "/Archive/r.mp4" || payload.Data["skipped"] != false {
+		t.Fatalf("data = %#v", payload.Data)
 	}
 }
 
