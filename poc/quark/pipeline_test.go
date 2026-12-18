@@ -380,6 +380,9 @@ type resaveAPI struct {
 
 func (f *resaveAPI) Delete(fids []string) (string, error) {
 	f.deletes = append(f.deletes, fids...)
+	for _, fid := range fids {
+		f.fakeAPI.removeDestFID(fid)
+	}
 	return "task-0", nil
 }
 
