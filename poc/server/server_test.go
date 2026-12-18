@@ -712,6 +712,8 @@ type fileAPIRecorder struct {
 	deleted []string
 	renamed string
 	mkdir   string
+	moved   []string
+	moveTo  string
 }
 
 func newFileTestServer(t *testing.T) (*Server, *httptest.Server, *fileAPIRecorder) {
@@ -765,6 +767,14 @@ func newFileTestServer(t *testing.T) (*Server, *httptest.Server, *fileAPIRecorde
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": 200, "code": 0, "data": map[string]any{"task_id": "t-1"}})
 		case "/1/clouddrive/file/rename":
 			recorder.renamed = body["file_name"].(string)
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": 200, "code": 0, "data": map[string]any{}})
+		case "/1/clouddrive/file/move":
+			if raw, ok := body["filelist"].([]any); ok {
+				for _, item := range raw {
+					recorder.moved = append(recorder.moved, item.(string))
+				}
+			}
+			recorder.moveTo, _ = body["to_pdir_fid"].(string)
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": 200, "code": 0, "data": map[string]any{}})
 		case "/1/clouddrive/file":
 			recorder.mkdir = body["dir_path"].(string)
@@ -878,7 +888,7 @@ func TestRenameFile(t *testing.T) {
 	_, ts, recorder := newFileTestServer(t)
 	client := loginClient(t, ts.URL)
 
-	for _, name := range []string{"", "a/b", ".."} {
+	for _, name := range []string{"", "..", ".", `a\b`, "a/../b", "/", "Season 01/"} {
 		response, _ := postJSON(t, client, ts.URL+"/api/files/rename", map[string]any{"path": "/video/a.mp4", "name": name})
 		if response.StatusCode != http.StatusBadRequest {
 			t.Fatalf("rename %q = %d, want 400", name, response.StatusCode)
@@ -891,6 +901,98 @@ func TestRenameFile(t *testing.T) {
 	}
 	if recorder.renamed != "b.mp4" {
 		t.Fatalf("renamed = %q", recorder.renamed)
+	}
+	if len(recorder.moved) != 0 {
+		t.Fatalf("plain rename moved the file: %v", recorder.moved)
+	}
+}
+
+// A new name with "/" puts the file in a sub-directory of its own directory:
+// the missing directory is created, the file is moved there and renamed.
+func TestRenameFileCreatesSubdirectoryAndMoves(t *testing.T) {
+	_, ts, recorder := newFileTestServer(t)
+	client := loginClient(t, ts.URL)
+
+	response, body := postJSON(t, client, ts.URL+"/api/files/rename", map[string]any{"path": "/video/a.mp4", "name": "Season 01/E01.mp4"})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("rename = %d: %s", response.StatusCode, body)
+	}
+	if recorder.mkdir != "/video/Season 01" {
+		t.Fatalf("mkdir = %q, want /video/Season 01", recorder.mkdir)
+	}
+	if len(recorder.moved) != 1 || recorder.moved[0] != "fid-video/a.mp4" || recorder.moveTo != "dir-1" {
+		t.Fatalf("move = %v -> %q", recorder.moved, recorder.moveTo)
+	}
+	if recorder.renamed != "E01.mp4" {
+		t.Fatalf("renamed = %q, want E01.mp4", recorder.renamed)
+	}
+	var payload struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil || !payload.Success {
+		t.Fatalf("payload = %s (%v)", body, err)
+	}
+	if payload.Data["name"] != "E01.mp4" || payload.Data["path"] != "/video/Season 01/E01.mp4" || payload.Data["skipped"] != false {
+		t.Fatalf("data = %#v", payload.Data)
+	}
+}
+
+// An existing sub-directory is reused rather than created again.
+func TestRenameFileReusesExistingSubdirectory(t *testing.T) {
+	_, ts, recorder := newFileTestServer(t)
+	client := loginClient(t, ts.URL)
+
+	response, body := postJSON(t, client, ts.URL+"/api/files/rename", map[string]any{"path": "/video/a.mp4", "name": "剧集/E01.mp4"})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("rename = %d: %s", response.StatusCode, body)
+	}
+	if recorder.mkdir != "" {
+		t.Fatalf("existing directory was re-created: %q", recorder.mkdir)
+	}
+	if recorder.moveTo != "fid-video-剧集" || len(recorder.moved) != 1 {
+		t.Fatalf("move = %v -> %q", recorder.moved, recorder.moveTo)
+	}
+	if recorder.renamed != "E01.mp4" {
+		t.Fatalf("renamed = %q", recorder.renamed)
+	}
+}
+
+// A same-named file already at the target leaves the source untouched and is
+// reported as skipped.
+func TestRenameFileIntoSubdirectorySkipsWhenTargetExists(t *testing.T) {
+	_, ts, recorder := newFileTestServer(t)
+	client := loginClient(t, ts.URL)
+
+	response, body := postJSON(t, client, ts.URL+"/api/files/rename", map[string]any{"path": "/video/a.mp4", "name": "剧集/b.mkv"})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("rename = %d: %s", response.StatusCode, body)
+	}
+	if len(recorder.moved) != 0 || recorder.renamed != "" || recorder.mkdir != "" {
+		t.Fatalf("skipped rename wrote: mkdir=%q moved=%v renamed=%q", recorder.mkdir, recorder.moved, recorder.renamed)
+	}
+	var payload struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Data["skipped"] != true || payload.Data["name"] != "a.mp4" || payload.Data["path"] != "/video/a.mp4" {
+		t.Fatalf("data = %#v", payload.Data)
+	}
+}
+
+// Renaming by fid alone cannot resolve a sub-directory, and says so.
+func TestRenameFileIntoSubdirectoryNeedsPathForFID(t *testing.T) {
+	_, ts, recorder := newFileTestServer(t)
+	client := loginClient(t, ts.URL)
+
+	response, body := postJSON(t, client, ts.URL+"/api/files/rename", map[string]any{"fid": "fid-video/a.mp4", "name": "Season 01/E01.mp4"})
+	if response.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "path") {
+		t.Fatalf("rename by fid = %d: %s", response.StatusCode, body)
+	}
+	if recorder.renamed != "" || len(recorder.moved) != 0 {
+		t.Fatalf("rejected request wrote: renamed=%q moved=%v", recorder.renamed, recorder.moved)
 	}
 }
 

@@ -88,13 +88,16 @@ type batchItemRequest struct {
 }
 
 type batchItemResult struct {
-	Index  int    `json:"index"`
-	Path   string `json:"path,omitempty"`
-	FID    string `json:"fid,omitempty"`
-	Name   string `json:"name,omitempty"`
-	OK     bool   `json:"ok"`
-	TaskID string `json:"task_id,omitempty"`
-	Error  string `json:"error,omitempty"`
+	Index int    `json:"index"`
+	Path  string `json:"path,omitempty"`
+	FID   string `json:"fid,omitempty"`
+	Name  string `json:"name,omitempty"`
+	// Skipped marks a rename whose target position already held a same-named
+	// file: the item counts as handled, but nothing was changed.
+	Skipped bool   `json:"skipped,omitempty"`
+	OK      bool   `json:"ok"`
+	TaskID  string `json:"task_id,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 // resolveBatchTarget resolves move/copy destinations. Both spellings are
@@ -232,16 +235,38 @@ func (s *Server) handleBatchFiles(w http.ResponseWriter, r *http.Request) {
 			if name == "" {
 				name = shared
 			}
-			if message := validateRenameName(name); message != "" {
+			if message := validateCloudRenameName(name); message != "" {
 				results[index].Error = message
 				continue
 			}
-			if err := client.Rename(fids[index], name); err != nil {
+			// A name with "/" is relative to the item's own directory, so
+			// the directory has to be known; an item named only by fid
+			// cannot take one.
+			var dirPath, dirFID string
+			origName := ""
+			if p := strings.TrimSpace(item.Path); p != "" {
+				_, origName = splitCloudPath(strings.TrimRight(quark.NormalizePath(p), "/"))
+			}
+			if strings.Contains(name, "/") {
+				var err error
+				dirPath, dirFID, err = parentOf(client, item.Path)
+				if err != nil {
+					results[index].Error = err.Error()
+					continue
+				}
+			} else {
+				dirPath, dirFID = "/", "0"
+			}
+			result, err := renameInto(client, dirPath, dirFID, fids[index], origName, name, func(format string, args ...any) {
+				s.logger.Printf("批量改名 "+format, args...)
+			})
+			if err != nil {
 				results[index].Error = apiMessage(err)
 				continue
 			}
 			results[index].OK = true
-			results[index].Name = name
+			results[index].Name = result.Name
+			results[index].Skipped = result.Skipped
 		}
 	case "move", "copy":
 		targetFID, err := s.resolveBatchTarget(client, request.TargetDir, request.TargetFID)

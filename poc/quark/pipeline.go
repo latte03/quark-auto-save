@@ -18,6 +18,7 @@ type API interface {
 	SaveFile(fidList, fidTokenList []string, toPdirFID, pwdID, stoken string) (string, error)
 	QueryTask(taskID string) ([]string, error)
 	LsDir(pdirFID string) ([]ShareFile, error)
+	MoveFiles(fids []string, toPdirFID string) error
 	Rename(fid, fileName string) error
 	Delete(fids []string) (string, error)
 	RecycleList() ([]RecycleItem, error)
@@ -737,14 +738,141 @@ func (r *Runner) doRename(tree *Tree) {
 		if file.FileNameRe == "" || file.FileNameRe == file.FileName {
 			continue
 		}
-		r.logf("重命名：%s → %s", file.FileName, file.FileNameRe)
-		if r.DryRun {
+		// A new name with "/" places the file in a sub-directory of the save
+		// path: "Season 01/E01.mkv" lands in <savepath>/Season 01/E01.mkv. The
+		// rename API rejects "/" in a name, so the move is a separate step.
+		subdir, name, ok := SplitRenamedName(file.FileNameRe)
+		if !ok {
+			r.logf("      ↑ 新名字 %q 无效（不能包含 ..），跳过该项", file.FileNameRe)
 			continue
 		}
-		if err := r.api.Rename(file.FID, file.FileNameRe); err != nil {
+		// The tree root carries the save path in its name; Data.Path is only
+		// set on the file nodes below it.
+		savepath := tree.root.Name
+		// keep makes the node describe where the file really is and what it
+		// is called after a step that skipped or stopped the rename.
+		keep := func(rel string) {
+			child.Data.Path = strings.TrimSuffix(savepath, "/") + "/" + rel
+			child.Data.FileNameRe = rel
+			child.Name = iconFor(&ShareFile{Dir: false, ObjCategory: file.ObjCategory}) + rel
+		}
+		if subdir == "" {
+			r.logf("重命名：%s → %s", file.FileName, name)
+		} else {
+			r.logf("移动并重命名：%s → %s/%s", file.FileName, subdir, name)
+		}
+		if r.DryRun {
+			if subdir != "" {
+				r.logf("（演练）将确保子目录存在：%s/%s", savepath, subdir)
+			}
+			continue
+		}
+
+		targetFID := ""
+		if subdir != "" {
+			targetFID = r.ensureSubdir(savepath, subdir)
+			if targetFID == "" {
+				r.logf("      ↑ 子目录不可用，跳过该项")
+				keep(file.FileName)
+				continue
+			}
+			entries, err := r.api.LsDir(targetFID)
+			if err != nil {
+				r.logf("      ↑ 读取子目录失败，跳过该项：%v", err)
+				keep(file.FileName)
+				continue
+			}
+			if findEntry(entries, name) != "" {
+				r.logf("      ↑ 子目录已有同名文件 %q，跳过（保留原文件，不覆盖）", name)
+				keep(file.FileName)
+				continue
+			}
+			if err := r.api.MoveFiles([]string{file.FID}, targetFID); err != nil {
+				r.logf("      ↑ 移动失败，跳过改名：%v", err)
+				keep(file.FileName)
+				continue
+			}
+		}
+		if err := r.api.Rename(file.FID, name); err != nil {
 			r.logf("      ↑ 失败，%v", err)
+			if subdir != "" {
+				// The move went through; the file keeps its old name inside
+				// the sub-directory.
+				keep(subdir + "/" + file.FileName)
+			}
+		} else if subdir != "" {
+			keep(subdir + "/" + name)
 		}
 	}
+}
+
+// SplitRenamedName splits a new name that names a sub-directory:
+// "Season 01/E01.mkv" -> ("Season 01", "E01.mkv"); "E01.mkv" -> ("", "E01.mkv").
+// Empty segments and "." are dropped. A ".." segment would escape the task's
+// save path, so the name is reported unusable through ok=false.
+func SplitRenamedName(name string) (subdir, base string, ok bool) {
+	var segs []string
+	for _, seg := range strings.Split(name, "/") {
+		switch seg {
+		case "":
+		case ".":
+		case "..":
+			return "", "", false
+		default:
+			segs = append(segs, seg)
+		}
+	}
+	if len(segs) == 0 {
+		return "", "", false
+	}
+	return strings.Join(segs[:len(segs)-1], "/"), segs[len(segs)-1], true
+}
+
+// findEntry returns the name of the entry called name, or "".
+func findEntry(entries []ShareFile, name string) string {
+	for _, entry := range entries {
+		if entry.FileName == name {
+			return entry.FileName
+		}
+	}
+	return ""
+}
+
+// ensureSubdir resolves dir under base segment by segment, creating the
+// segments that do not exist yet, and returns its fid. It returns "" when a
+// lookup or creation fails; every created directory is remembered in the
+// save-path cache so later files in the same run reuse it.
+func (r *Runner) ensureSubdir(base, dir string) string {
+	current := normalizePath(base)
+	fid := r.savepathFID[current]
+	if fid == "" {
+		known, err := r.api.GetFids([]string{current})
+		if err != nil || len(known) == 0 {
+			return ""
+		}
+		fid = known[0].FID
+		r.savepathFID[current] = fid
+	}
+	for _, seg := range strings.Split(dir, "/") {
+		current = strings.TrimSuffix(current, "/") + "/" + seg
+		if fid = r.savepathFID[current]; fid != "" {
+			continue
+		}
+		known, err := r.api.GetFids([]string{current})
+		if err != nil {
+			return ""
+		}
+		if len(known) > 0 && known[0].FID != "" {
+			fid = known[0].FID
+		} else if fid, err = r.api.Mkdir(current); err != nil {
+			r.logf("      ↑ 创建子目录失败 %s：%v", current, err)
+			return ""
+		} else {
+			r.logf("创建子目录：%s", current)
+		}
+		r.savepathFID[current] = fid
+	}
+	return fid
 }
 
 func iconFor(file *ShareFile) string {
