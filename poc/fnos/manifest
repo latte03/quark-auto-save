@@ -1,5 +1,5 @@
 appname=qas-console
-version=0.5.5
+version=0.5.6
 display_name=QAS 控制台
 desc=自托管夸克自动转存控制台（Go + React）。
 source=thirdparty
@@ -15,4 +15,4 @@ desktop_applaunchname=qas-console.main
 service_port=8710
 checkport=true
 ctl_stop=true
-changelog=子目录提示里的链接补全：顶层只有子目录、0 文件可转存时，运行日志直接给出填好真实分享 id 的完整链接（https://pan.quark.cn/s/<id>#/list/share/<fid>-<名字>）与要填的 startfid，可复制即用。沿用 0.5.4 的三处提示修复（probe 数据目录来源与 -appdata 警告、media/index 404 带数据目录、鉴权拆 503/401 两态）与全部能力。
+changelog=追更与 MCP 改名支持「子目录/文件名」写法：子目录不存在自动创建，目标位置已有同名文件时跳过并写日志（MCP 返回 skipped=true），支持多级子目录、resave 替换子目录旧文件及 {I}/{II} 序号续编。修复子目录改名第二次追更重复转存、{I}/{II} 序号从 1 重来冲突、单文件改名返回 path 对普通改名算错、同一次运行重复映射同一目标及根目录文件改名查询等问题。
