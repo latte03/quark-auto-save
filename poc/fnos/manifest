@@ -1,5 +1,5 @@
 appname=qas-console
-version=0.5.6
+version=0.5.7
 display_name=QAS 控制台
 desc=自托管夸克自动转存控制台（Go + React）。
 source=thirdparty
@@ -15,4 +15,4 @@ desktop_applaunchname=qas-console.main
 service_port=8710
 checkport=true
 ctl_stop=true
-changelog=追更与 MCP 改名支持「子目录/文件名」写法：子目录不存在自动创建，目标位置已有同名文件时跳过并写日志（MCP 返回 skipped=true），支持多级子目录、resave 替换子目录旧文件及 {I}/{II} 序号续编。修复子目录改名第二次追更重复转存、{I}/{II} 序号从 1 重来冲突、单文件改名返回 path 对普通改名算错、同一次运行重复映射同一目标及根目录文件改名查询等问题。
+changelog=新增任务归档：支持手动归档/取消归档，可开启一次性任务成功后自动归档（默认关闭）；归档任务不参与调度、运行与统计，不删除任何网盘文件；MCP 新增 archive_task 工具。内置 PanSou 插件由 21 个扩到 73 个，默认启用、可逐个关闭；修复内置/自动模式下盘搜页误判未就绪及归档状态边界问题。本版同时包含 0.5.5–0.5.6 的子目录提示、子目录改名及重复转存、序号冲突、返回路径问题的修复。
