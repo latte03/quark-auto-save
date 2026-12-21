@@ -9,7 +9,7 @@ import { ApiError, request } from "./client";
 export type PansouHealthEmbedded = {
   ready?: boolean;
   initialized?: boolean;
-  /** 编译进二进制的全部插件（task-22 新增，21 个）。老后端可能没有。 */
+  /** 编译进二进制的全部插件（当前 73 个）。老后端可能没有。 */
   available_plugins?: string[];
   /** 本次实际生效的插件（= 白名单 ∩ available）。 */
   plugins?: string[];

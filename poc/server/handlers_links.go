@@ -57,7 +57,7 @@ const (
 	defaultPansouBatchTimeout      = 20 * time.Second
 	defaultPansouPluginTimeout     = 10 * time.Second
 	// defaultPansouAsyncTimeout 与 pansoubridge 的 defaultAsyncResponseTimeout、
-	// defaultSources() 里的 embedded 默认值是同一个数：21 个插件共用 8 路出口，
+	// defaultSources() 里的 embedded 默认值是同一个数：73 个插件共用 8 路出口，
 	// 上游独立部署默认的 4 秒窗口收不齐，先拿回已回来的、其余后台补缓存。
 	defaultPansouAsyncTimeout = 8 * time.Second
 	// pansouHealthProbeTimeout 是 remote 健康探测的墙钟上限（docs/qas-next.md §3.7：3s）。

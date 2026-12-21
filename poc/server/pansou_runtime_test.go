@@ -251,7 +251,7 @@ func TestPansouConfigDefaultsMergeIntoLegacyConfig(t *testing.T) {
 			t.Fatalf("embedded.%s = %v, want %v (embedded=%v)", key, got, value, embedded)
 		}
 	}
-	// plugins 默认空数组 = 全部可启用（内置 21 个）：不许替用户预勾一堆名字，
+	// plugins 默认空数组 = 全部可启用（内置 73 个）：不许替用户预勾一堆名字，
 	// 否则以后加插件时老配置会被"冻"在旧名单上。
 	if plugins, ok := embedded["plugins"].([]any); !ok || len(plugins) != 0 {
 		t.Fatalf("embedded.plugins = %v, want []", embedded["plugins"])
@@ -1083,7 +1083,7 @@ func TestHealthEmbeddedReportsBridgeInfoAndWarnsOnEnvProxy(t *testing.T) {
 	}
 }
 
-// 部分白名单：available_plugins 仍是编译全集（21），plugins 是本次生效的交集，
+// 部分白名单：available_plugins 仍是编译全集（73），plugins 是本次生效的交集，
 // whitelist 原样回显，missing 列出白名单里没编进二进制的名字。UI 画"能开哪些源"
 // 只能读 available_plugins——读 plugins 会把"关掉了"误画成"这台机器没有"。
 func TestHealthEmbeddedExposesAvailablePluginsAndWhitelist(t *testing.T) {
@@ -1113,7 +1113,7 @@ func TestHealthEmbeddedExposesAvailablePluginsAndWhitelist(t *testing.T) {
 		t.Fatalf("embedded.available_plugins 缺失: %v", embedded)
 	}
 	availableJSON, _ := embedded["available_plugins"].([]any)
-	if len(availableJSON) != len(pansoubridge.DefaultPlugins) || len(availableJSON) != 21 {
+	if len(availableJSON) != len(pansoubridge.DefaultPlugins) || len(availableJSON) != 73 {
 		t.Fatalf("available_plugins = %v（%d 个），want %d 个",
 			embedded["available_plugins"], len(availableJSON), len(pansoubridge.DefaultPlugins))
 	}

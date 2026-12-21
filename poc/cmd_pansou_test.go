@@ -4,7 +4,7 @@ package main
 // 缓存目录也不该在单测里建），只喂 HealthInfo 给排版函数。
 //
 // 守的是一条产品语义：健康检查必须同时说清"可启用 / 本次生效 / 未编译"三个数。
-// 只报"生效 N 个"分不清"这台机器上没有这个源"和"用户把它关了"——21 个插件之后
+// 只报"生效 N 个"分不清"这台机器上没有这个源"和"用户把它关了"——73 个插件之后
 // 这两件事的概率都变高了。
 
 import (
@@ -44,11 +44,11 @@ func TestPrintPansouHealthShowsAvailableAndActive(t *testing.T) {
 	printPansouHealth(&out, info)
 	text := out.String()
 
-	if len(pansoubridge.DefaultPlugins) != 21 {
-		t.Fatalf("DefaultPlugins = %d 个，期望 21", len(pansoubridge.DefaultPlugins))
+	if len(pansoubridge.DefaultPlugins) != 73 {
+		t.Fatalf("DefaultPlugins = %d 个，期望 73", len(pansoubridge.DefaultPlugins))
 	}
 	for _, want := range []string{
-		"可启用 21 个 / 本次生效 21 个 / 未编译 0 个",
+		"可启用 73 个 / 本次生效 73 个 / 未编译 0 个",
 		"可启用      " + strings.Join(pansoubridge.DefaultPlugins, "  "),
 		"生效        " + strings.Join(pansoubridge.DefaultPlugins, "  "),
 		"白名单      空（= 全部可启用）",
@@ -72,7 +72,7 @@ func TestPrintPansouHealthShowsPartialWhitelist(t *testing.T) {
 	text := out.String()
 
 	for _, want := range []string{
-		"可启用 21 个 / 本次生效 2 个 / 未编译 1 个",
+		"可启用 73 个 / 本次生效 2 个 / 未编译 1 个",
 		"白名单      quark4k  melost  didiuan",
 		"生效        melost  quark4k",
 		"缺失        didiuan（白名单里有，但这次编译没导入）",

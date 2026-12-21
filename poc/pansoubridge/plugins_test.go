@@ -27,8 +27,8 @@ const (
 	// pluginsChildMark 后面跟一行 JSON（HealthInfo）：Init 自己的日志会混进 stdout，
 	// 用标记行把要读的数据摘出来。
 	pluginsChildMark = "PLUGINS-CHILD-JSON:"
-	// pluginsWantCount 是这一版的插件档位：老班底 8 + Tier1 8 + Tier2 5。
-	pluginsWantCount = 21
+	// pluginsWantCount 是这一版的插件档位：上游 main.go 全量减去 diduan / gying。
+	pluginsWantCount = 73
 	// partialWhitelist 故意混进一个没编进二进制的名字：Missing 必须报出来，
 	// 而且不能拖累另外两个生效。
 	partialWhitelistRaw = "quark4k,melost,no-such-source"
@@ -70,7 +70,7 @@ func TestDefaultPluginsMatchCompiled(t *testing.T) {
 	}
 }
 
-// 内置默认（Options 零值）必须给出 8 秒异步窗口：21 个插件共用 8 路出口时，
+// 内置默认（Options 零值）必须给出 8 秒异步窗口：73 个插件共用 8 路出口时，
 // 上游默认的 4 秒收不齐主力源；这个数还要与 defaultSources() 里的默认值一致。
 func TestAsyncResponseTimeoutDefaults(t *testing.T) {
 	if got := (Options{}).normalized().AsyncResponseTimeout; got != 8*time.Second {
@@ -87,7 +87,7 @@ func TestAsyncResponseTimeoutDefaults(t *testing.T) {
 	}
 }
 
-// 部分白名单：Plugins 是交集、AvailablePlugins 仍是 21、Whitelist 原样、Missing 正确。
+// 部分白名单：Plugins 是交集、AvailablePlugins 仍是 73、Whitelist 原样、Missing 正确。
 func TestPartialWhitelistIsIntersection(t *testing.T) {
 	if os.Getenv(pluginsChildEnvVar) == "1" {
 		runPartialWhitelistChild(t)

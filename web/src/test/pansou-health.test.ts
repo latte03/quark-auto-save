@@ -286,7 +286,7 @@ describe("内置 PanSou 状态面板", () => {
 
 /* ─────────────────── 可启用 / 生效 / 未编译 计数 ─────────────────── */
 
-/** 假装二进制里编译了 21 个插件（task-22 的 available_plugins）。 */
+/** 测试夹具：假装二进制里编译了 21 个插件（数量与实际编译集无关）。 */
 const AVAILABLE = Array.from({ length: 21 }, (_, index) => `plugin${index + 1}`);
 
 describe("插件计数", () => {

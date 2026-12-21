@@ -223,9 +223,9 @@ func TestHealth(t *testing.T) {
 	if info.ImportedCount < len(DefaultPlugins) {
 		t.Errorf("ImportedCount = %d，至少应有 %d 个插件被导入", info.ImportedCount, len(DefaultPlugins))
 	}
-	// 可启用集合是"编译全集"，DefaultPlugins 就是它；21 个是这一版的档位。
-	if len(info.AvailablePlugins) != 21 {
-		t.Errorf("AvailablePlugins 数 = %d，期望 21（Tier1 8 + Tier2 5 + 老班底 8）",
+	// 可启用集合是"编译全集"，DefaultPlugins 就是它；73 个是这一版的档位。
+	if len(info.AvailablePlugins) != 73 {
+		t.Errorf("AvailablePlugins 数 = %d，期望 73（上游 main.go 全量 − diduan/gying）",
 			len(info.AvailablePlugins))
 	}
 	if info.ImportedCount != len(info.AvailablePlugins) {
@@ -233,7 +233,7 @@ func TestHealth(t *testing.T) {
 			info.ImportedCount, len(info.AvailablePlugins))
 	}
 	// 这份 Init 没配白名单（Options{}），所以 Whitelist 必须原样为空 =
-	// "没指定/全部可启用"，而不是兜底后的 21 个名字。
+	// "没指定/全部可启用"，而不是兜底后的 73 个名字。
 	if len(info.Whitelist) != 0 {
 		t.Errorf("Whitelist = %v，配置没写白名单时应为空（空 = 全部可启用）", info.Whitelist)
 	}
@@ -247,8 +247,8 @@ func TestHealth(t *testing.T) {
 	if strings.Join(want, ",") != strings.Join(got, ",") {
 		t.Errorf("生效插件 = %v，期望白名单 %v", info.Plugins, DefaultPlugins)
 	}
-	if len(info.Plugins) != 21 {
-		t.Errorf("插件数 = %d，这一版的白名单档位是 21 个", len(info.Plugins))
+	if len(info.Plugins) != 73 {
+		t.Errorf("插件数 = %d，这一版的白名单档位是 73 个", len(info.Plugins))
 	}
 	if info.Appdata != testAppdata {
 		t.Errorf("Appdata = %s，期望 %s", info.Appdata, testAppdata)

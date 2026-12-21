@@ -50,7 +50,7 @@ func pansouUsage() {
 公共参数:
   -appdata DIR   数据目录（默认 QAS_APPDATA / TRIM_PKGVAR / 用户缓存目录/qas-pansou）；
                  缓存落在 <appdata>/pansou-cache
-  -plugins LIST  插件白名单，逗号分隔（默认内置 21 个；空 = 全部可启用）
+  -plugins LIST  插件白名单，逗号分隔（默认内置 73 个；空 = 全部可启用）
   -conc N        出口并发总闸（默认 8）
   -cache-mb N    两级磁盘缓存上限，单位 MB（默认 64）
   -proxy URL     出口代理（默认直连，不继承环境里的 HTTP(S)_PROXY）
@@ -86,7 +86,7 @@ type pansouOptions struct {
 
 func (o *pansouOptions) bind(fs *flag.FlagSet) {
 	fs.StringVar(&o.appdata, "appdata", "", "数据目录（缓存落在 <appdata>/pansou-cache）")
-	fs.StringVar(&o.plugins, "plugins", "", "插件白名单，逗号分隔（默认内置 21 个；空 = 全部可启用）")
+	fs.StringVar(&o.plugins, "plugins", "", "插件白名单，逗号分隔（默认内置 73 个；空 = 全部可启用）")
 	fs.IntVar(&o.conc, "conc", 0, "出口并发总闸（默认 8）")
 	fs.IntVar(&o.cacheMB, "cache-mb", 0, "缓存上限 MB（默认 64）")
 	fs.StringVar(&o.proxy, "proxy", "", "出口代理 URL（默认直连）")

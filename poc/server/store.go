@@ -261,9 +261,9 @@ func defaultSources() map[string]any {
 // 这些键必须出现在 defaultSources() 里，UI 的「设置 → 搜索源」才有东西可渲染；
 // 老配置缺这些键时由 server 侧 buildPansouOptions 兜同样的默认值，不报错。
 //
-// plugins 默认空数组 = 全部可启用插件（内置 21 个）。这既是"别替用户做裁剪"，
+// plugins 默认空数组 = 全部可启用插件（内置 73 个）。这既是"别替用户做裁剪"，
 // 也让老配置（从来没有这个键）升级后自动拿到新增的源；async_response_timeout_seconds
-// 是 8 秒：21 个插件共用 8 路出口，上游独立部署默认的 4 秒窗口收不齐。
+// 是 8 秒：73 个插件共用 8 路出口，上游独立部署默认的 4 秒窗口收不齐。
 func defaultPanSouEmbedded() map[string]any {
 	return map[string]any{
 		"plugins":                        []any{},

@@ -46,7 +46,7 @@ const (
 	defaultAsyncBackgroundWorkers = 8
 	defaultAsyncBackgroundTasks   = 32
 	// defaultAsyncResponseTimeout 是插件异步窗口。上游默认 4 秒，是给"独立部署 +
-	// 自己挑几个插件"定的；内置模式一次挂 21 个插件、共用一个 8 路出口，4 秒内
+	// 自己挑几个插件"定的；内置模式一次挂 73 个插件、共用一个 8 路出口，4 秒内
 	// 能回来的源明显偏少，所以内置默认抬到 8 秒（先拿到已回来的，其它后台补）。
 	// 超过这个窗口的插件不丢结果：返回"处理中"，后台补跑完再并进主缓存。
 	defaultAsyncResponseTimeout   = 8 * time.Second
@@ -235,7 +235,7 @@ func Init(appdata string, opts Options) error {
 	cachePath := filepath.Join(abs, CacheDirName)
 	n := opts.normalized()
 	// requested 是配置原样：空 = 没指定（下面用 DefaultPlugins 兜），不能把兜底后的
-	// 名单当成"用户勾了 21 个"回显给 UI。
+	// 名单当成"用户勾了 73 个"回显给 UI。
 	requested := dedupeTrimmed(opts.Plugins)
 
 	// 代理必须在动手之前就校验：非法地址要在这里就报错，而不是等到第一次搜索
@@ -335,7 +335,7 @@ func Init(appdata string, opts Options) error {
 //	ENABLED_PLUGINS         → 白名单（上游"不设置就一个插件都不注册"）
 //	OUTBOUND_MAX_CONCURRENCY→ 8（上游默认 128）
 //	ASYNC_MAX_BACKGROUND_WORKERS/TASKS → 8/32
-//	ASYNC_RESPONSE_TIMEOUT  → 8s（上游默认 4s；21 个插件共用 8 路出口，4s 收不齐）
+//	ASYNC_RESPONSE_TIMEOUT  → 8s（上游默认 4s；73 个插件共用 8 路出口，4s 收不齐）
 //	GC_PERCENT/OPTIMIZE_MEMORY → 还原宿主的 GC 设置
 //
 // 没有覆盖的：GOMEMLIMIT。它只被 util/memlimit.ApplyFromCgroup 读取，而那条路
