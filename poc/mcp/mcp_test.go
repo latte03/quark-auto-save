@@ -24,6 +24,7 @@ type fakeAPI struct {
 	downloadOps     []string
 	batchBodies     []map[string]any
 	sharePosts      []fakePost
+	archivePosts    []fakePost
 	searchQueries   []url.Values
 	checkBodies     []map[string]any
 	// checkStatus forces the "embedded pansou not ready" 503 the console
@@ -99,6 +100,15 @@ func (f *fakeAPI) handler(t *testing.T) http.HandlerFunc {
 			f.taskPosts++
 			f.mu.Unlock()
 			write(w, map[string]any{"tasks": []any{}})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/tasks/") && strings.HasSuffix(r.URL.Path, "/archive"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.mu.Lock()
+			f.archivePosts = append(f.archivePosts, fakePost{path: r.URL.Path, body: body})
+			f.mu.Unlock()
+			write(w, map[string]any{"tasks": []map[string]any{
+				{"index": 0, "taskname": "剧A", "status": body["archived"].(bool)},
+			}})
 		case r.Method == http.MethodPut && r.URL.Path == "/api/config":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -318,7 +328,7 @@ func TestToolsListAndReadOnly(t *testing.T) {
 	for _, tool := range tools {
 		names[tool["name"].(string)] = true
 	}
-	for _, want := range []string{"get_status", "list_tasks", "run_tasks", "delete_file", "sign_in", "add_task"} {
+	for _, want := range []string{"get_status", "list_tasks", "run_tasks", "delete_file", "sign_in", "add_task", "archive_task"} {
 		if !names[want] {
 			t.Fatalf("missing tool %s", want)
 		}
@@ -329,9 +339,13 @@ func TestToolsListAndReadOnly(t *testing.T) {
 	result, _ = response.Result.(map[string]any)
 	tools, _ = result["tools"].([]map[string]any)
 	for _, tool := range tools {
-		if name := tool["name"].(string); name == "run_tasks" || name == "delete_file" || name == "add_task" {
+		if name := tool["name"].(string); name == "run_tasks" || name == "delete_file" || name == "add_task" || name == "archive_task" {
 			t.Fatalf("read-only list contains %s", name)
 		}
+	}
+	blockedArchive := callTool(t, readOnlyServer, "archive_task", map[string]any{"index": 0})
+	if !blockedArchive.IsError || !strings.Contains(resultText(t, blockedArchive), "只读") {
+		t.Fatalf("read-only archive_task = %#v", blockedArchive)
 	}
 	blocked := callTool(t, readOnlyServer, "run_tasks", map[string]any{})
 	if !blocked.IsError || !strings.Contains(resultText(t, blocked), "只读") {
@@ -449,6 +463,31 @@ func TestDeleteTaskRequiresConfirm(t *testing.T) {
 	blocked := callTool(t, server, "delete_task", map[string]any{"index": 0})
 	if !blocked.IsError {
 		t.Fatal("delete task without confirm should fail")
+	}
+}
+
+func TestArchiveTaskForwardsFlagAndDefaults(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	first := callTool(t, server, "archive_task", map[string]any{"index": 1})
+	if first.IsError {
+		t.Fatal(resultText(t, first))
+	}
+	second := callTool(t, server, "archive_task", map[string]any{"index": 1, "archived": false})
+	if second.IsError {
+		t.Fatal(resultText(t, second))
+	}
+	if len(fake.archivePosts) != 2 {
+		t.Fatalf("archive posts = %#v", fake.archivePosts)
+	}
+	if fake.archivePosts[0].path != "/api/tasks/1/archive" || fake.archivePosts[0].body["archived"] != true {
+		t.Fatalf("default archive = %#v", fake.archivePosts[0])
+	}
+	if fake.archivePosts[1].body["archived"] != false {
+		t.Fatalf("undo archive = %#v", fake.archivePosts[1])
+	}
+	missing := callTool(t, server, "archive_task", map[string]any{})
+	if !missing.IsError {
+		t.Fatal("archive_task without index should fail")
 	}
 }
 
@@ -670,12 +709,13 @@ func TestToolsListExposesDownloadBatchAndShareTools(t *testing.T) {
 	server, _, _ := newTestServer(t, false)
 	catalog := toolCatalog(t, server)
 	// 22 original tools + 8 queue/batch/share tools + 2 pansou tools
-	// + local_batch and media_index.
-	if len(catalog) != 34 {
-		t.Fatalf("tool count = %d, want 34", len(catalog))
+	// + local_batch and media_index + archive_task.
+	if len(catalog) != 35 {
+		t.Fatalf("tool count = %d, want 35", len(catalog))
 	}
 	for _, name := range []string{
 		"get_status", "list_tasks", "run_tasks", "delete_file", "add_task", "notify_test",
+		"archive_task",
 		"list_downloads", "pause_download", "resume_download", "cancel_download", "clear_downloads",
 		"batch_files", "share_tree", "share_summary",
 		"search_shares", "check_links", "pansou_health",

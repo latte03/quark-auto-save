@@ -20,7 +20,7 @@ func (s *Server) buildTools() []*Tool {
 		},
 		{
 			Name:        "list_tasks",
-			Description: "列出全部转存任务（含序号、状态、下次运行、失效原因；已归档任务 status=archived），序号可直接用于 update_task / delete_task / run_tasks。",
+			Description: "列出全部转存任务（含序号、状态、下次运行、失效原因；已归档任务 status=archived），序号可直接用于 update_task / delete_task / archive_task / run_tasks。",
 			Schema:      objectSchema(nil),
 			Handler:     s.toolListTasks,
 		},
@@ -177,6 +177,16 @@ func (s *Server) buildTools() []*Tool {
 			Write:       true,
 			Destructive: true,
 			Handler:     s.toolDeleteTask,
+		},
+		{
+			Name:        "archive_task",
+			Description: "归档任务：从默认列表隐藏并退出调度与「运行全部」，保留任务与历史；归档后任务只读（不可编辑/运行）。传 archived=false 取消归档、恢复可用。",
+			Schema: objectSchema(map[string]any{
+				"index":    integerSchema("任务序号，从 0 开始"),
+				"archived": booleanSchema("true 归档（默认）；false 取消归档"),
+			}, "index"),
+			Write:   true,
+			Handler: s.toolArchiveTask,
 		},
 		{
 			Name:        "set_crontab",
@@ -736,6 +746,26 @@ func (s *Server) toolDeleteTask(ctx context.Context, args map[string]any) (any, 
 	}
 	var data map[string]any
 	if err := s.api.delete(ctx, fmt.Sprintf("/api/tasks/%d", index), &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (s *Server) toolArchiveTask(ctx context.Context, args map[string]any) (any, error) {
+	index, err := intArg(args, "index", -1)
+	if err != nil {
+		return nil, err
+	}
+	if index < 0 {
+		return nil, errors.New("index 不能为空")
+	}
+	archived := true
+	if _, present := args["archived"]; present {
+		archived = boolArg(args, "archived")
+	}
+	var data map[string]any
+	path := fmt.Sprintf("/api/tasks/%d/archive", index)
+	if err := s.api.post(ctx, path, map[string]any{"archived": archived}, &data); err != nil {
 		return nil, err
 	}
 	return data, nil
