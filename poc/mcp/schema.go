@@ -47,7 +47,7 @@ func taskSchema(description string) map[string]any {
 		"ignore_extension":          booleanSchema("比较已存在文件时忽略后缀"),
 		"download_only":             booleanSchema("true 时为仅下载任务：savepath 是网盘源目录，不做分享转存，只把云端新增文件下载到 local_download.dir；shareurl 留空"),
 		"disabled":                  booleanSchema("true 时停用任务：不参与定时调度与「运行全部」，仍可手动运行"),
-		"archived_at":               stringSchema("非空表示任务已归档（RFC3339）：不出现在默认列表、不参与调度与运行全部，只读不可编辑/运行；取消归档需走归档接口"),
+		"archived_at":               stringSchema("已归档标记，由服务端/archive_task 维护（非空=已归档：不出现在默认列表、不参与调度与运行全部、只读）。新建与更新任务时不要传，传了会被拒绝；归档/取消归档用 archive_task"),
 		"runweek": map[string]any{
 			"type":        "array",
 			"items":       map[string]any{"type": "integer"},

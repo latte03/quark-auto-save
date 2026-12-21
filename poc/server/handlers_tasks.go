@@ -61,7 +61,6 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task.OnceDoneAt = ""
-	task.ArchivedAt = ""
 	if err := s.store.MutateTasks(func(tasks []*quark.Task) ([]*quark.Task, error) {
 		return append(tasks, task), nil
 	}); err != nil {
@@ -96,7 +95,6 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		if previous.Archived() {
 			return nil, errors.New("任务已归档，请先取消归档再编辑")
 		}
-		task.ArchivedAt = ""
 		// Editing a finished one-shot task gives it a new run, so the
 		// completion mark only survives an unchanged save.
 		if task.IsOnce() && sameTaskContent(previous, task) {
@@ -236,6 +234,11 @@ func readTask(r *http.Request) (*quark.Task, error) {
 }
 
 func validateTask(task *quark.Task) error {
+	if task.ArchivedAt != "" {
+		// 归档标记只由 POST /api/tasks/{index}/archive 维护。静默清掉会让调用方
+		// 以为归档成功，直接报错更不容易误导。
+		return errors.New("archived_at 不能通过新建、编辑或临时任务传入：已归档状态由归档接口维护（POST /api/tasks/{index}/archive）")
+	}
 	if strings.TrimSpace(task.TaskName) == "" {
 		return errors.New("任务名称不能为空")
 	}

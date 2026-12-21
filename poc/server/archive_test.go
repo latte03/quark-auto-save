@@ -232,3 +232,188 @@ func TestTaskArchiveConfigAPI(t *testing.T) {
 		t.Fatalf("saved task_archive = %v", data["task_archive"])
 	}
 }
+
+func archiveRequest(t *testing.T, client *http.Client, base, method, path string, payload any) (int, map[string]any) {
+	t.Helper()
+	var body io.Reader
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body = bytes.NewReader(encoded)
+	}
+	request, err := http.NewRequest(method, base+path, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var decoded map[string]any
+	_ = json.NewDecoder(response.Body).Decode(&decoded)
+	return response.StatusCode, decoded
+}
+
+// configWithTasks 把 testConfig 的空 tasklist 换成给定任务，复用同一套 WebUI 口令。
+func configWithTasks(tasks string) string {
+	return strings.Replace(testConfig, `"tasklist": []`, `"tasklist": `+tasks, 1)
+}
+
+func TestArchivedAtOnlyViaArchiveEndpoint(t *testing.T) {
+	_, ts := newTestServer(t)
+	client := loginClient(t, ts.URL)
+	base := map[string]any{
+		"taskname": "拒绝归档字段",
+		"shareurl": "https://pan.quark.cn/s/abcdef",
+		"savepath": "video/reject",
+		"runweek":  []int{1, 2, 3, 4, 5, 6, 7},
+		"runtime":  []string{"08:00"},
+		"addition": map[string]any{},
+	}
+	withArchived := map[string]any{}
+	for key, value := range base {
+		withArchived[key] = value
+	}
+	withArchived["archived_at"] = "2026-12-21T10:00:00+08:00"
+
+	if code, payload := archiveRequest(t, client, ts.URL, http.MethodPost, "/api/tasks", map[string]any{"task": withArchived}); code != http.StatusBadRequest || !strings.Contains(fmt.Sprint(payload["message"]), "archived_at") {
+		t.Fatalf("create with archived_at = %d: %v", code, payload)
+	}
+	if code, payload := archiveRequest(t, client, ts.URL, http.MethodPost, "/api/tasks", map[string]any{"task": base}); code != http.StatusOK {
+		t.Fatalf("create = %d: %v", code, payload)
+	}
+	if code, payload := archiveRequest(t, client, ts.URL, http.MethodPut, "/api/tasks/0", map[string]any{"task": withArchived}); code != http.StatusBadRequest || !strings.Contains(fmt.Sprint(payload["message"]), "archived_at") {
+		t.Fatalf("update with archived_at = %d: %v", code, payload)
+	}
+	if code, payload := archiveRequest(t, client, ts.URL, http.MethodPost, "/api/run", map[string]any{"task": withArchived, "write": false}); code != http.StatusBadRequest || !strings.Contains(fmt.Sprint(payload["message"]), "archived_at") {
+		t.Fatalf("inline run with archived_at = %d: %v", code, payload)
+	}
+}
+
+func TestUnarchiveKeepsOnceDone(t *testing.T) {
+	instance, ts := newTestServer(t)
+	client := loginClient(t, ts.URL)
+	task := map[string]any{
+		"taskname": "已完成单次",
+		"shareurl": "https://pan.quark.cn/s/abcdef",
+		"savepath": "video/once",
+		"mode":     "once",
+		"addition": map[string]any{},
+	}
+	if code, payload := archiveRequest(t, client, ts.URL, http.MethodPost, "/api/tasks", map[string]any{"task": task}); code != http.StatusOK {
+		t.Fatalf("create = %d: %v", code, payload)
+	}
+	if err := instance.store.ApplyRunResults(nil, nil, map[int]bool{0: true}); err != nil {
+		t.Fatal(err)
+	}
+	if code, payload := archiveRequest(t, client, ts.URL, http.MethodPost, "/api/tasks/0/archive", map[string]any{"archived": true}); code != http.StatusOK {
+		t.Fatalf("archive = %d: %v", code, payload)
+	}
+	code, payload := archiveRequest(t, client, ts.URL, http.MethodPost, "/api/tasks/0/archive", map[string]any{"archived": false})
+	if code != http.StatusOK {
+		t.Fatalf("unarchive = %d: %v", code, payload)
+	}
+	data, _ := payload["data"].(map[string]any)
+	tasks, _ := data["tasks"].([]any)
+	if len(tasks) != 1 {
+		t.Fatalf("tasks = %v", tasks)
+	}
+	restored, _ := tasks[0].(map[string]any)
+	if restored["status"] != "once_done" || restored["once_done_at"] == nil || restored["once_done_at"] == "" {
+		t.Fatalf("restored = status %v once_done_at %v（取消归档必须保留完成标记）", restored["status"], restored["once_done_at"])
+	}
+}
+
+func TestAutoArchiveOnceApplyRunResults(t *testing.T) {
+	for _, auto := range []bool{true, false} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		config := fmt.Sprintf(`{"tasklist":[{"taskname":"once","mode":"once"}],"task_archive":{"auto_once":%v}}`, auto)
+		if err := os.WriteFile(path, []byte(config), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		store, _, err := OpenStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.ApplyRunResults(nil, nil, map[int]bool{0: true}); err != nil {
+			t.Fatal(err)
+		}
+		task := store.Tasks()[0]
+		if task.OnceDoneAt == "" {
+			t.Fatalf("auto=%v: once_done_at missing", auto)
+		}
+		if auto && task.ArchivedAt != task.OnceDoneAt {
+			t.Fatalf("auto=%v: archived_at = %q, want %q", auto, task.ArchivedAt, task.OnceDoneAt)
+		}
+		if !auto && task.Archived() {
+			t.Fatalf("auto=%v: archived_at = %q, want empty", auto, task.ArchivedAt)
+		}
+	}
+}
+
+func TestRunAllSkipsArchivedTask(t *testing.T) {
+	config := configWithTasks(`[{
+	  "taskname": "归档任务",
+	  "shareurl": "https://pan.quark.cn/s/old",
+	  "savepath": "/video/old",
+	  "runtime": ["08:00"],
+	  "archived_at": "2026-12-20T10:00:00+08:00",
+	  "addition": {}
+	}]`)
+	instance, ts := newTestServerWithConfig(t, config)
+	client := loginClient(t, ts.URL)
+	response, body := postJSON(t, client, ts.URL+"/api/run", map[string]any{"write": false})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("run-all = %d: %s", response.StatusCode, body)
+	}
+	var payload struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(waitRun(t, instance, payload.RunID), "\n")
+	if !strings.Contains(joined, "执行 0 个任务") {
+		t.Fatalf("run-all must skip archived tasks:\n%s", joined)
+	}
+	if strings.Contains(joined, "归档任务") {
+		t.Fatalf("run-all touched an archived task:\n%s", joined)
+	}
+}
+
+func TestUpgradeRejectsArchivedTask(t *testing.T) {
+	config := configWithTasks(`[{
+	  "taskname": "归档任务",
+	  "shareurl": "https://pan.quark.cn/s/old",
+	  "savepath": "/video/old",
+	  "archived_at": "2026-12-20T10:00:00+08:00",
+	  "addition": {}
+	}]`)
+	_, ts := newTestServerWithConfig(t, config)
+	client := loginClient(t, ts.URL)
+	response, body := postJSON(t, client, ts.URL+"/api/tasks/0/upgrade", map[string]any{"confirm": true})
+	if response.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "已归档") {
+		t.Fatalf("upgrade archived = %d: %s", response.StatusCode, body)
+	}
+}
+
+func TestStatusCountsExcludeArchived(t *testing.T) {
+	config := configWithTasks(`[
+	  {"taskname":"归档任务","shareurl":"https://pan.quark.cn/s/old","savepath":"/video/old","shareurl_ban":"分享失效","archived_at":"2026-12-20T10:00:00+08:00","addition":{}},
+	  {"taskname":"活跃任务","shareurl":"https://pan.quark.cn/s/new","savepath":"/video/new","addition":{}}
+	]`)
+	_, ts := newTestServerWithConfig(t, config)
+	client := loginClient(t, ts.URL)
+	status, payload := getAPI(t, client, ts.URL, nil, "/api/status")
+	if status != http.StatusOK {
+		t.Fatalf("status = %d: %v", status, payload)
+	}
+	data, _ := payload["data"].(map[string]any)
+	if data["task_count"] != float64(1) || data["archived_count"] != float64(1) || data["banned_count"] != float64(0) {
+		t.Fatalf("status counts = task:%v archived:%v banned:%v", data["task_count"], data["archived_count"], data["banned_count"])
+	}
+}

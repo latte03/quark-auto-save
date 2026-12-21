@@ -217,8 +217,13 @@ func (s *Server) handleRunStream(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	snapshot := s.store.Snapshot()
 	banned := 0
+	archived := 0
 	for _, task := range snapshot.Tasks {
-		if task.ShareURLBan != "" && !task.Archived() {
+		if task.Archived() {
+			archived++
+			continue
+		}
+		if task.ShareURLBan != "" {
 			banned++
 		}
 	}
@@ -229,8 +234,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"data": map[string]any{
-			"task_count":   len(snapshot.Tasks),
-			"banned_count": banned,
+			// task_count 与 banned_count 一样不含已归档任务（归档不计入活跃统计），
+			// 归档数量单独放在 archived_count。
+			"task_count":     len(snapshot.Tasks) - archived,
+			"archived_count": archived,
+			"banned_count":   banned,
 			"crontab":      snapshot.Crontab,
 			"version":      s.opts.Version,
 			"active_run":   s.runs.ActiveID(),

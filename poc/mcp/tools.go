@@ -14,7 +14,7 @@ func (s *Server) buildTools() []*Tool {
 	return []*Tool{
 		{
 			Name:        "get_status",
-			Description: "查看 QAS 控制台状态：任务数、失效链接数、crontab、正在运行的任务和最近一次运行。",
+			Description: "查看 QAS 控制台状态：任务数（不含已归档）、已归档数、失效链接数、crontab、正在运行的任务和最近一次运行。",
 			Schema:      objectSchema(nil),
 			Handler:     s.toolGetStatus,
 		},
