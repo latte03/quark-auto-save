@@ -2,7 +2,7 @@
 .vscode
 /dist/
 
-# 签名材料绝不入库：私钥在 ~/.fnos-signing，见 docs/fpk-signing.md
+# 签名材料绝不入库：私钥在 ~/.fnos-signing（签名说明见私有文档仓 quark-auto-save-docs）
 developer.key
 developer.csr
 developer.crt
@@ -16,7 +16,7 @@ developer.crt
 .playwright-cli/
 
 # 本机运维备忘与热部署脚本（含 NAS 路径）
-/agent.local.md
+/agents.local.md
 /scripts/deploy.sh
 
 # Python 缓存
