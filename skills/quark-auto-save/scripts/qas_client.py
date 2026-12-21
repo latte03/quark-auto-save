@@ -228,6 +228,16 @@ def cmd_update(client, args):
     ok(next((item for item in tasks if item.get("taskname") == merged.get("taskname")), None))
 
 
+def cmd_archive(client, args):
+    task = client.find_task(args.name)
+    archived = not args.undo
+    data = client.call(
+        "POST", f"/api/tasks/{task['index']}/archive", {"archived": archived}
+    )
+    updated = next((item for item in data["tasks"] if item.get("taskname") == task["taskname"]), None)
+    ok(updated or {"archived": archived})
+
+
 def cmd_rm(client, args):
     task = client.find_task(args.name)
     if not args.yes:
@@ -422,6 +432,11 @@ def build_parser():
     rm.add_argument("name")
     rm.add_argument("--yes", action="store_true", help="确认删除")
     rm.set_defaults(func=cmd_rm)
+
+    archive = sub.add_parser("archive", help="归档任务（只读保留；--undo 取消归档）")
+    archive.add_argument("name")
+    archive.add_argument("--undo", action="store_true", help="取消归档，恢复可编辑/可运行")
+    archive.set_defaults(func=cmd_archive)
 
     run = sub.add_parser("run", help="运行任务（默认演练）")
     run.add_argument("target", nargs="?", help="任务名；省略时配合 --all")

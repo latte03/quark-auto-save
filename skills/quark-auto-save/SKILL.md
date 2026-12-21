@@ -43,6 +43,7 @@ python3 qas_client.py validate "<shareurl>"       # 链接是否还能打开
 python3 qas_client.py add '{"taskname": "...", ...}' [--run --write]
 python3 qas_client.py update "任务名" '{"savepath": "/new/path"}'
 python3 qas_client.py rm "任务名" --yes
+python3 qas_client.py archive "任务名" [--undo]   # 归档 / 取消归档（只读保留，不删任务）
 python3 qas_client.py run "任务名" [--write] [--wait]
 python3 qas_client.py run --all [--write]
 python3 qas_client.py run --payload @task.json [--write --wait]   # 临时任务，不入库
@@ -93,7 +94,8 @@ JSON 参数都可写成 `@文件路径`。
 - `enddate`：`YYYY-MM-DD` 截止日期（含当天），过了日期任务停止运行。
 - `download_only`：`true` 时为**仅下载任务**：`savepath` 变为网盘**源目录**（必须已存在），`shareurl` 留空，魔法正则与插件不参与；每次运行递归扫描源目录，把云端有、本地缺的文件下载到 `local_download.dir`（必须开启）。适合把手动转存好或其他途径进入网盘的文件自动落到 NAS。
 - `disabled`：`true` 时停用任务——不参与定时调度与「运行全部」，但仍可手动指定运行；停用任务的 `status` 显示为 `paused`。
-- 任务列表里的 `status`：`tracking`（追更中）/ `waiting`（今天不在运行日）/ `once`（待执行的一次性）/ `once_done`（已完成的一次性）/ `banned`（分享失效）/ `done`（过了截止日）/ `paused`（已停用）。`index`、`next_run`、`next_run_at`、`latest`、`progress`、`magic_name` 都是服务端派生的显示字段，回传任务时不要带上。
+- `archived_at`：由归档接口（`archive` 命令）写入，**不要手工设置**。非空表示任务**已归档**：从默认列表隐藏、退出调度与「运行全部」，且**只读**——编辑（`update`）与运行（`run`）都会被服务端拒绝；先 `archive "任务名" --undo` 取消归档才能恢复可编辑/可运行。归档只保留任务与历史，不删除文件；对应 `status` 为 `archived`。若服务端开启 `task_archive.auto_once`（见配置一节），一次性任务成功完成后会自动写入 `archived_at`。
+- 任务列表里的 `status`：`tracking`（追更中）/ `waiting`（今天不在运行日）/ `once`（待执行的一次性）/ `once_done`（已完成的一次性）/ `banned`（分享失效）/ `done`（过了截止日）/ `paused`（已停用）/ `archived`（已归档）。`archived` 优先级最高：任务同时被停用、失效或已完成时，归档后也显示 `archived`。`index`、`next_run`、`next_run_at`、`latest`、`progress`、`magic_name` 都是服务端派生的显示字段，回传任务时不要带上。
 - `magic_id` + `pattern`/`replace`：二选一。用规则时只填 `magic_id`，`pattern` 留空；`pattern` 里写裸正则（不是规则名）。改名规则只改 `name`，不会影响任务。
 - `update_subdir`：只追某个子目录（如 `S02`）；`ignore_extension`：判断「已存在」时忽略扩展名。
 - `local_download`：任务级本地下载开关、目录与 `overwrite`（同名覆盖，默认关），目录需在管理员已授权范围内。开启后每次运行做两次增量：先转存网盘里新增的文件，再扫描保存目录，把云端有、本地没有的文件补下载。一次性任务要等下载队列跑完才会标记完成。
@@ -133,6 +135,7 @@ JSON 参数都可写成 `@文件路径`。
 
 - 连载、会更新 → 不设 `mode`，给 `runtime`（通常与同类任务一致）。
 - 完结合集、单部电影 → `"mode": "once"`，`add` 时直接 `--run --write`。
+- 一次性任务跑完后会变成 `once_done`：**不用删**，用 `archive "任务名"` 收进「已归档」（只读保留，以后想改/重跑先 `--undo`）；或设置 `task_archive.auto_once` 让它完成后自动归档。
 - 拿不准就问一句：完结/连载决定它会不会长期占一条排程。
 
 ### 3. 修复失效链接
@@ -159,7 +162,10 @@ JSON 参数都可写成 `@文件路径`。
 
 ### 6. 配置
 
-可写键：`cookie`、`crontab`、`push_config`、`plugins`、`magic_regex`、`source`、`local_download`、`run_logs`。`cookie` 一律不通过 CLI 写（脚本会拒绝），扫码登录在控制台做。
+可写键：`cookie`、`crontab`、`push_config`、`plugins`、`magic_regex`、`source`、`local_download`、`run_logs`、`task_archive`。`cookie` 一律不通过 CLI 写（脚本会拒绝），扫码登录在控制台做。
+
+- `task_archive`：`{"auto_once": true}` 表示一次性任务成功完成后自动归档（默认 `false`）。
+- `source`：搜索源。`pansou.mode` 为 `auto` / `embedded` / `remote`：`remote` 时搜索请求（含 `search` 命令）走远程 PanSou 实例，`embedded`/`auto` 走进程内置 pansou（内置已编译 **73 个源**，默认全启用；用 `pansou.embedded.plugins` 白名单裁剪，改完需重启服务端才生效）。`cloudsaver` 的账号/Token 按现有结构填写即可。
 
 ## 输出
 
