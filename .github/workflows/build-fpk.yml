@@ -1,7 +1,6 @@
 name: Build fnOS FPK
 
 on:
-  workflow_dispatch:
   push:
     tags:
       - 'v*'
@@ -13,8 +12,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     # 签名材料放在 release environment 的 secrets 里（FNOS_SIGN_KEY_B64 /
-    # FNOS_SIGN_CERT_B64）。推 v* 标签后需要无人值守发布，因此 release 不设
-    # required reviewers；部署规则仅允许 main / v* tag 使用这些 secrets。
+    # FNOS_SIGN_CERT_B64）。无人值守发布不设 required reviewers；部署规则
+    # 只允许 v* tag 使用这些 secrets，workflow 也只由 v* tag push 触发。
     environment: release
     timeout-minutes: 20
     steps:
@@ -75,7 +74,7 @@ jobs:
       - name: Package fpk
         id: package
         env:
-          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          RELEASE_TAG: ${{ github.ref_name }}
           # Frontend was built in the step above; build.sh would rebuild it.
           QAS_SKIP_WEB: "1"
           # 不设 QAS_SIGN：build.sh 默认必须签名，签名材料由上一步解码到
@@ -83,12 +82,10 @@ jobs:
         run: |
           ./poc/fnos/build.sh
           version="$(sed -n 's/^version=//p' poc/fnos/manifest)"
-          if [ -n "$RELEASE_TAG" ]; then
-            tag="${RELEASE_TAG#v}"
-            if [ "$tag" != "$version" ]; then
-              echo "release tag $RELEASE_TAG does not match manifest version $version" >&2
-              exit 1
-            fi
+          tag="${RELEASE_TAG#v}"
+          if [ "$tag" != "$version" ]; then
+            echo "release tag $RELEASE_TAG does not match manifest version $version" >&2
+            exit 1
           fi
           (cd dist && sha256sum "qas_${version}_x86.fpk" > "qas_${version}_x86.fpk.sha256")
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -126,7 +123,6 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
