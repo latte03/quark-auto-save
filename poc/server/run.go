@@ -416,7 +416,7 @@ func (s *Scheduler) Reload() error {
 	clocks := map[string]bool{}
 	legacy := false
 	for _, task := range snapshot.Tasks {
-		if task.IsOnce() || task.Disabled {
+		if task.IsOnce() || task.Disabled || task.Archived() {
 			continue
 		}
 		times := taskTimes(task, snapshot.Crontab)

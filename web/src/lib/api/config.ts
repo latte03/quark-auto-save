@@ -35,6 +35,10 @@ function normalizeConfig(raw: AppConfig): AppConfig {
       keep: 20,
       ...((raw.run_logs ?? {}) as Partial<AppConfig["run_logs"]>),
     },
+    task_archive: {
+      auto_once: false,
+      ...((raw.task_archive ?? {}) as Partial<AppConfig["task_archive"]>),
+    },
   };
 }
 

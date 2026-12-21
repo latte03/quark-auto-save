@@ -61,6 +61,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task.OnceDoneAt = ""
+	task.ArchivedAt = ""
 	if err := s.store.MutateTasks(func(tasks []*quark.Task) ([]*quark.Task, error) {
 		return append(tasks, task), nil
 	}); err != nil {
@@ -91,6 +92,11 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 			return nil, errors.New("任务不存在")
 		}
 		previous := tasks[index]
+		// 归档是只读状态：只能通过 /archive 取消归档，不能带着改动直接保存。
+		if previous.Archived() {
+			return nil, errors.New("任务已归档，请先取消归档再编辑")
+		}
+		task.ArchivedAt = ""
 		// Editing a finished one-shot task gives it a new run, so the
 		// completion mark only survives an unchanged save.
 		if task.IsOnce() && sameTaskContent(previous, task) {
@@ -106,6 +112,49 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.logger.Printf("更新任务: %s", task.TaskName)
+	s.respondTasks(w)
+}
+
+// handleArchiveTask toggles the archived mark. Archiving is a pure state
+// switch: it never edits the task, and the read-only guard on update/run is
+// lifted by unarchiving here.
+func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
+	index, err := strconv.Atoi(r.PathValue("index"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "任务序号无效")
+		return
+	}
+	var request struct {
+		Archived *bool `json:"archived"`
+	}
+	if err := decodeJSON(r, &request); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if request.Archived == nil {
+		writeError(w, http.StatusBadRequest, "缺少 archived 字段")
+		return
+	}
+	archived := *request.Archived
+	err = s.store.MutateTasks(func(tasks []*quark.Task) ([]*quark.Task, error) {
+		if index < 0 || index >= len(tasks) {
+			return nil, errors.New("任务不存在")
+		}
+		task := tasks[index]
+		if archived {
+			if !task.Archived() {
+				task.ArchivedAt = time.Now().Format(time.RFC3339)
+			}
+		} else {
+			task.ArchivedAt = ""
+		}
+		s.logger.Printf("%s任务: %s", map[bool]string{true: "归档", false: "取消归档"}[archived], task.TaskName)
+		return tasks, nil
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	s.respondTasks(w)
 }
 
@@ -323,6 +372,9 @@ func taskView(index int, task *quark.Task, now time.Time, crontab string, stats 
 }
 
 func statusOf(task *quark.Task, now time.Time) string {
+	if task.Archived() {
+		return "archived"
+	}
 	if task.Disabled {
 		return "paused"
 	}
@@ -377,7 +429,7 @@ var weekdayLabels = []string{"周日", "周一", "周二", "周三", "周四", "
 // nextRunInfo renders the human label and the instant behind it, so the console
 // can sort by absolute time instead of re-parsing localized weekday text.
 func nextRunInfo(task *quark.Task, crontab string, now time.Time) (string, time.Time) {
-	if task.IsOnce() || task.Disabled {
+	if task.IsOnce() || task.Disabled || task.Archived() {
 		return "—", time.Time{}
 	}
 	var next time.Time

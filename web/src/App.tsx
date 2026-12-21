@@ -137,6 +137,7 @@ export default function App() {
     refresh: refreshTasks,
     save: saveTask,
     remove: removeTask,
+    setArchived,
   } = taskStore;
   const {
     runTasks,
@@ -304,6 +305,21 @@ export default function App() {
     }
   };
 
+  // 归档/取消归档：归档后任务只读，默认列表不显示；取消归档恢复可用。
+  const archiveTask = async (task: Task, archived: boolean): Promise<boolean> => {
+    try {
+      await setArchived(task, archived);
+      notify(
+        archived ? "任务已归档，不再出现在默认列表" : "已取消归档，可重新编辑与运行",
+        "ok",
+      );
+      return true;
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : "操作失败", "error");
+      return false;
+    }
+  };
+
   const handleSettingsSave = async () => {
     await settings.save();
     // 配置已经落盘；任务列表刷新失败不该把这次保存报成失败。
@@ -414,6 +430,7 @@ export default function App() {
                         onDeleteTask={handleDelete}
                         onRepairTask={repairTask}
                         onToggleTask={toggleTask}
+                        onArchiveTask={archiveTask}
                         onOpenLog={() => void runs.openLog()}
                         onRunAll={() => void runTasks([], true)}
                         onGoTasks={goTasks}
@@ -435,6 +452,7 @@ export default function App() {
                         onDeleteTask={handleDelete}
                         onRepairTask={repairTask}
                         onToggleTask={toggleTask}
+                        onArchiveTask={archiveTask}
                       />
                     ) : null}
 
@@ -504,6 +522,7 @@ export default function App() {
             onSave={handleSave}
             onTry={runInline}
             onDelete={handleDelete}
+            onArchive={archiveTask}
             initialSearch={taskSheet.autoSearch}
           />
         </Suspense>

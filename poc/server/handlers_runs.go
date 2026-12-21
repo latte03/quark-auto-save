@@ -52,6 +52,10 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "任务序号无效")
 			return
 		}
+		if snapshot.Tasks[index].Archived() {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("任务《%s》已归档，请先取消归档再运行", snapshot.Tasks[index].TaskName))
+			return
+		}
 	}
 	label := "全部任务"
 	switch {
@@ -214,7 +218,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	snapshot := s.store.Snapshot()
 	banned := 0
 	for _, task := range snapshot.Tasks {
-		if task.ShareURLBan != "" {
+		if task.ShareURLBan != "" && !task.Archived() {
 			banned++
 		}
 	}

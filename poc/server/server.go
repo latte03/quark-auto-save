@@ -146,6 +146,7 @@ func (s *Server) routes() {
 	mux.HandleFunc("GET /api/tasks", s.auth(s.handleTasks))
 	mux.HandleFunc("POST /api/tasks", s.auth(s.handleCreateTask))
 	mux.HandleFunc("PUT /api/tasks/{index}", s.auth(s.handleUpdateTask))
+	mux.HandleFunc("POST /api/tasks/{index}/archive", s.auth(s.handleArchiveTask))
 	mux.HandleFunc("DELETE /api/tasks/{index}", s.auth(s.handleDeleteTask))
 
 	mux.HandleFunc("POST /api/run", s.auth(s.handleRun))

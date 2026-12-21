@@ -22,7 +22,8 @@ export type TaskStatus =
   | "banned"
   | "once"
   | "once_done"
-  | "paused";
+  | "paused"
+  | "archived";
 
 export type TaskProgress = {
   saved: number;
@@ -61,6 +62,8 @@ export type Task = {
   runtime?: string[];
   mode?: "scheduled" | "once";
   once_done_at?: string;
+  /** 归档时间；非空表示已归档（只读，不进默认列表与调度）。 */
+  archived_at?: string;
   addition: Record<string, Record<string, string | number | boolean>>;
   shareurl_ban?: string;
   local_download?: TaskDownload;
@@ -238,6 +241,11 @@ export type RunLogSettings = {
   keep: number;
 };
 
+export type TaskArchiveSettings = {
+  /** 一次性任务成功完成后自动归档。 */
+  auto_once: boolean;
+};
+
 export type AppConfig = {
   cookie: string[];
   crontab: string;
@@ -253,6 +261,7 @@ export type AppConfig = {
   source: SourceConfig;
   local_download: LocalDownload;
   run_logs: RunLogSettings;
+  task_archive: TaskArchiveSettings;
 };
 
 export type TasksPayload = {

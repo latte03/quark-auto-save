@@ -4,6 +4,7 @@ import {
   Cookie,
   FileText,
   HardDrive,
+  ListChecks,
   Palette,
   Plug,
   Search,
@@ -15,6 +16,7 @@ export type SettingsSection =
   | "appearance"
   | "cookie"
   | "logs"
+  | "tasks"
   | "notify"
   | "download"
   | "plugins"
@@ -31,6 +33,7 @@ export const sections: {
   { id: "appearance", label: "外观", icon: Palette, description: "浅色与深色" },
   { id: "cookie", label: "Cookie", icon: Cookie, description: "账号与签到" },
   { id: "logs", label: "日志", icon: FileText, description: "运行记录" },
+  { id: "tasks", label: "任务", icon: ListChecks, description: "归档与自动化" },
   { id: "notify", label: "通知", icon: Bell, description: "推送渠道" },
   { id: "download", label: "下载", icon: HardDrive, description: "本地落盘" },
   { id: "plugins", label: "插件", icon: Plug, description: "媒体库与下载" },

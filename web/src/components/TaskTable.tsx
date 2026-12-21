@@ -1,4 +1,6 @@
 import {
+  Archive,
+  ArchiveRestore,
   MoreHorizontal,
   Pencil,
   Play,
@@ -33,6 +35,7 @@ type TaskTableProps = {
   onDelete: (task: Task) => void;
   onRepair: (task: Task) => void;
   onToggle: (task: Task, disabled: boolean) => void;
+  onArchive: (task: Task, archived: boolean) => void;
   className?: string;
 };
 
@@ -62,13 +65,16 @@ function ActionMenu({
   onRun,
   onDelete,
   onToggle,
+  onArchive,
 }: {
   task: Task;
   onOpenTask: (task: Task) => void;
   onRun: (task: Task) => void;
   onDelete: (task: Task) => void;
   onToggle: (task: Task, disabled: boolean) => void;
+  onArchive: (task: Task, archived: boolean) => void;
 }) {
+  const archived = task.status === "archived";
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -83,22 +89,35 @@ function ActionMenu({
         }
       />
       <DropdownMenuContent align="end">
-        <DropdownMenuItem onClick={() => onOpenTask(task)}>
-          <Pencil className="h-3.5 w-3.5" />
-          编辑任务
-        </DropdownMenuItem>
-        <DropdownMenuItem onClick={() => onRun(task)}>
-          <Play className="h-3.5 w-3.5" />
-          立即运行
-        </DropdownMenuItem>
-        <DropdownMenuItem onClick={() => onToggle(task, !task.disabled)}>
-          {task.disabled ? (
-            <Power className="h-3.5 w-3.5" />
-          ) : (
-            <PowerOff className="h-3.5 w-3.5" />
-          )}
-          {task.disabled ? "启用任务" : "停用任务"}
-        </DropdownMenuItem>
+        {archived ? (
+          <DropdownMenuItem onClick={() => onArchive(task, false)}>
+            <ArchiveRestore className="h-3.5 w-3.5" />
+            取消归档
+          </DropdownMenuItem>
+        ) : (
+          <>
+            <DropdownMenuItem onClick={() => onOpenTask(task)}>
+              <Pencil className="h-3.5 w-3.5" />
+              编辑任务
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => onRun(task)}>
+              <Play className="h-3.5 w-3.5" />
+              立即运行
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => onToggle(task, !task.disabled)}>
+              {task.disabled ? (
+                <Power className="h-3.5 w-3.5" />
+              ) : (
+                <PowerOff className="h-3.5 w-3.5" />
+              )}
+              {task.disabled ? "启用任务" : "停用任务"}
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => onArchive(task, true)}>
+              <Archive className="h-3.5 w-3.5" />
+              归档任务
+            </DropdownMenuItem>
+          </>
+        )}
         <DropdownMenuSeparator />
         <DropdownMenuItem
           className="text-danger focus:bg-danger-soft focus:text-danger"
@@ -119,6 +138,7 @@ export function TaskTable({
   onDelete,
   onRepair,
   onToggle,
+  onArchive,
   className,
 }: TaskTableProps) {
   return (
@@ -245,32 +265,61 @@ export function TaskTable({
                       className="inline-flex items-center"
                       onClick={(event) => event.stopPropagation()}
                     >
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <Switch
-                              size="sm"
-                              aria-label={
-                                task.disabled
-                                  ? `启用任务 ${task.taskname}`
-                                  : `停用任务 ${task.taskname}`
-                              }
-                              checked={!task.disabled}
-                              onCheckedChange={(checked) =>
-                                onToggle(task, !checked)
-                              }
-                            />
-                          }
-                        />
-                        <TooltipContent>
-                          {task.disabled ? "已停用：不参与定时调度" : "参与定时调度"}
-                        </TooltipContent>
-                      </Tooltip>
+                      {task.status === "archived" ? (
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Switch
+                                size="sm"
+                                aria-label={`任务 ${task.taskname} 已归档`}
+                                checked={false}
+                                disabled
+                              />
+                            }
+                          />
+                          <TooltipContent>已归档：取消归档后才能启用</TooltipContent>
+                        </Tooltip>
+                      ) : (
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Switch
+                                size="sm"
+                                aria-label={
+                                  task.disabled
+                                    ? `启用任务 ${task.taskname}`
+                                    : `停用任务 ${task.taskname}`
+                                }
+                                checked={!task.disabled}
+                                onCheckedChange={(checked) =>
+                                  onToggle(task, !checked)
+                                }
+                              />
+                            }
+                          />
+                          <TooltipContent>
+                            {task.disabled ? "已停用：不参与定时调度" : "参与定时调度"}
+                          </TooltipContent>
+                        </Tooltip>
+                      )}
                     </div>
                   </td>
                   <td className="px-3 py-2.5">
                     <div className="flex items-center justify-end gap-0.5">
-                      {task.status === "banned" ? (
+                      {task.status === "archived" ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          className="h-7 px-2 text-[12px]"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onArchive(task, false);
+                          }}
+                        >
+                          <ArchiveRestore className="h-3.5 w-3.5" />
+                          取消归档
+                        </Button>
+                      ) : task.status === "banned" ? (
                         <Button
                           variant="secondary"
                           size="sm"
@@ -329,6 +378,7 @@ export function TaskTable({
                           onRun={onRun}
                           onDelete={onDelete}
                           onToggle={onToggle}
+                          onArchive={onArchive}
                         />
                       </div>
                     </div>
@@ -379,14 +429,27 @@ export function TaskTable({
                 <Switch
                   size="sm"
                   aria-label={
-                    task.disabled
-                      ? `启用任务 ${task.taskname}`
-                      : `停用任务 ${task.taskname}`
+                    task.status === "archived"
+                      ? `任务 ${task.taskname} 已归档`
+                      : task.disabled
+                        ? `启用任务 ${task.taskname}`
+                        : `停用任务 ${task.taskname}`
                   }
-                  checked={!task.disabled}
+                  checked={task.status !== "archived" && !task.disabled}
+                  disabled={task.status === "archived"}
                   onCheckedChange={(checked) => onToggle(task, !checked)}
                 />
-                {task.status === "banned" ? (
+                {task.status === "archived" ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="h-7 px-2 text-[12px]"
+                    onClick={() => onArchive(task, false)}
+                  >
+                    <ArchiveRestore className="h-3.5 w-3.5" />
+                    取消归档
+                  </Button>
+                ) : task.status === "banned" ? (
                   <Button
                     variant="secondary"
                     size="sm"
@@ -421,6 +484,7 @@ export function TaskTable({
                   onRun={onRun}
                   onDelete={onDelete}
                   onToggle={onToggle}
+                  onArchive={onArchive}
                 />
               </div>
             </div>

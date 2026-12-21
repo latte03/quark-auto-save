@@ -23,7 +23,8 @@ export type TaskFilter =
   | "waiting"
   | "done"
   | "banned"
-  | "paused";
+  | "paused"
+  | "archived";
 type Sort = "recent" | "name" | "next" | "status";
 
 const filterLabels: Record<TaskFilter, string> = {
@@ -33,6 +34,7 @@ const filterLabels: Record<TaskFilter, string> = {
   done: "已完结",
   banned: "失效",
   paused: "已停用",
+  archived: "已归档",
 };
 
 const SORT_OPTIONS: { value: Sort; label: string }[] = [
@@ -50,13 +52,18 @@ const statusOrder: Record<Task["status"], number> = {
   tracking: 4,
   done: 5,
   once_done: 6,
+  archived: 7,
 };
 
-// One-shot tasks count as "waiting" until they run and as "done" afterwards.
-function inFilter(status: Task["status"], filter: TaskFilter): boolean {
+// Archived tasks are kept out of the default list; they only show under the
+// "已归档" filter. One-shot tasks count as "waiting" until they run and as
+// "done" afterwards.
+export function inFilter(status: Task["status"], filter: TaskFilter): boolean {
   switch (filter) {
     case "all":
-      return true;
+      return status !== "archived";
+    case "archived":
+      return status === "archived";
     case "waiting":
       return status === "waiting" || status === "once";
     case "done":
@@ -89,6 +96,7 @@ type TasksPageProps = {
   onDeleteTask: (task: Task) => void;
   onRepairTask: (task: Task) => void;
   onToggleTask: (task: Task, disabled: boolean) => void;
+  onArchiveTask: (task: Task, archived: boolean) => void;
 };
 
 export function TasksPage({
@@ -102,6 +110,7 @@ export function TasksPage({
   onDeleteTask,
   onRepairTask,
   onToggleTask,
+  onArchiveTask,
 }: TasksPageProps) {
   const [filter, setFilter] = useState<TaskFilter>(initialFilter);
   const [sort, setSort] = useState<Sort>("recent");
@@ -142,14 +151,20 @@ export function TasksPage({
 
   const counts = useMemo<Record<TaskFilter, number>>(() => {
     const next: Record<TaskFilter, number> = {
-      all: tasks.length,
+      all: 0,
       tracking: 0,
       waiting: 0,
       done: 0,
       banned: 0,
       paused: 0,
+      archived: 0,
     };
     for (const task of tasks) {
+      if (task.status === "archived") {
+        next.archived += 1;
+        continue;
+      }
+      next.all += 1;
       if (task.status === "tracking") next.tracking += 1;
       if (inFilter(task.status, "waiting")) next.waiting += 1;
       if (inFilter(task.status, "done")) next.done += 1;
@@ -158,6 +173,8 @@ export function TasksPage({
     }
     return next;
   }, [tasks]);
+
+  const visibleTotal = filter === "archived" ? counts.archived : counts.all;
 
   return (
     <div className="space-y-4">
@@ -258,17 +275,18 @@ export function TasksPage({
             onDelete={onDeleteTask}
             onRepair={onRepairTask}
             onToggle={onToggleTask}
+            onArchive={onArchiveTask}
           />
         )}
 
         <div className="px-3 py-2 font-mono text-[12px] text-subtle">
-          显示 {filtered.length} / {tasks.length} 个任务
+          显示 {filtered.length} / {visibleTotal} 个任务
         </div>
       </section>
 
       <footer className="flex flex-col gap-1 pb-2 font-mono text-[12px] text-subtle sm:flex-row sm:items-center sm:justify-between">
         <span>
-          {tasks.length} 个订阅 · {counts.tracking} 追更 ·{" "}
+          {counts.all} 个订阅 · {counts.tracking} 追更 ·{" "}
           {latestRun ? `最近运行 ${formatDateTime(latestRun.started_at)}` : "还没有运行记录"}
         </span>
         <span>quark-auto-save · self-hosted</span>

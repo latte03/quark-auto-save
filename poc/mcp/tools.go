@@ -20,7 +20,7 @@ func (s *Server) buildTools() []*Tool {
 		},
 		{
 			Name:        "list_tasks",
-			Description: "列出全部转存任务（含序号、状态、下次运行、失效原因），序号可直接用于 update_task / delete_task / run_tasks。",
+			Description: "列出全部转存任务（含序号、状态、下次运行、失效原因；已归档任务 status=archived），序号可直接用于 update_task / delete_task / run_tasks。",
 			Schema:      objectSchema(nil),
 			Handler:     s.toolListTasks,
 		},

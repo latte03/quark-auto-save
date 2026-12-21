@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { createTask, deleteTask, getTasks, updateTask } from "../lib/api";
+import { createTask, deleteTask, getTasks, setTaskArchived, updateTask } from "../lib/api";
 import type { PluginConfig, Task, TasksPayload } from "../lib/types";
 
 export function useTaskCollection(polling: boolean) {
@@ -35,6 +35,12 @@ export function useTaskCollection(polling: boolean) {
     setTasks(payload.tasks);
   }, []);
 
+  const setArchived = useCallback(async (task: Task, archived: boolean) => {
+    if (task.index == null) return;
+    const payload = await setTaskArchived(task.index, archived);
+    setTasks(payload.tasks);
+  }, []);
+
   const clear = useCallback(() => {
     setTasks([]);
     setPluginDefaults({});
@@ -51,5 +57,5 @@ export function useTaskCollection(polling: boolean) {
     return () => window.clearInterval(timer);
   }, [polling, refresh]);
 
-  return { tasks, pluginDefaults, pluginStatus, apply, refresh, save, remove, clear };
+  return { tasks, pluginDefaults, pluginStatus, apply, refresh, save, remove, setArchived, clear };
 }

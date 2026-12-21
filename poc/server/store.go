@@ -148,6 +148,16 @@ func ensureDefaults(cfg *quark.Config) (defaultsNotice, error) {
 	if err := cfg.SetKey("run_logs", runLogs); err != nil {
 		return notice, err
 	}
+	taskArchive := defaultTaskArchive()
+	if value := cfg.Raw("task_archive"); len(value) > 0 {
+		var stored map[string]any
+		if err := json.Unmarshal(value, &stored); err == nil && stored != nil {
+			taskArchive = mergeLocalDownload(taskArchive, stored)
+		}
+	}
+	if err := cfg.SetKey("task_archive", taskArchive); err != nil {
+		return notice, err
+	}
 	return notice, nil
 }
 
@@ -161,6 +171,29 @@ func defaultLocalDownload() map[string]any {
 
 func defaultRunLogs() map[string]any {
 	return map[string]any{"keep": 20}
+}
+
+// defaultTaskArchive holds the task lifecycle switches. auto_once is off by
+// default: a finished one-shot task stays visible as "已完成" until the
+// operator archives it (or opts in to automatic archiving here).
+func defaultTaskArchive() map[string]any {
+	return map[string]any{"auto_once": false}
+}
+
+// autoArchiveOnce reports whether a one-shot task that just finished should
+// also be archived. Callers hold the store lock.
+func autoArchiveOnce(cfg *quark.Config) bool {
+	raw := cfg.Raw("task_archive")
+	if len(raw) == 0 {
+		return false
+	}
+	var stored struct {
+		AutoOnce bool `json:"auto_once"`
+	}
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		return false
+	}
+	return stored.AutoOnce
 }
 
 func mergeLocalDownload(defaults, stored map[string]any) map[string]any {
@@ -399,6 +432,7 @@ func (s *Store) ConfigView(version string, apiToken string) map[string]any {
 		"source":         defaultSources(),
 		"local_download": defaultLocalDownload(),
 		"run_logs":       defaultRunLogs(),
+		"task_archive":   defaultTaskArchive(),
 	} {
 		value := fallback
 		if raw := cfg.Raw(key); len(raw) > 0 {
@@ -418,6 +452,11 @@ func (s *Store) ConfigView(version string, apiToken string) map[string]any {
 		if key == "run_logs" {
 			if stored, ok := value.(map[string]any); ok {
 				value = mergeLocalDownload(defaultRunLogs(), stored)
+			}
+		}
+		if key == "task_archive" {
+			if stored, ok := value.(map[string]any); ok {
+				value = mergeLocalDownload(defaultTaskArchive(), stored)
 			}
 		}
 		view[key] = value
@@ -475,6 +514,7 @@ func (s *Store) Update(partial map[string]json.RawMessage) error {
 		"plugins": true, "magic_regex": true, "source": true,
 		"local_download": true,
 		"run_logs":       true,
+		"task_archive":   true,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -574,6 +614,9 @@ func (s *Store) ApplyRunResults(bans map[int]string, additions map[int]json.RawM
 		task := s.cfg.Tasks[index]
 		if task.IsOnce() && task.OnceDoneAt == "" {
 			task.OnceDoneAt = doneAt
+			if autoArchiveOnce(s.cfg) {
+				task.ArchivedAt = doneAt
+			}
 		}
 	}
 	return s.cfg.Save()
@@ -593,6 +636,9 @@ func (s *Store) MarkOnceDone(name string) error {
 			return nil
 		}
 		task.OnceDoneAt = time.Now().Format(time.RFC3339)
+		if autoArchiveOnce(s.cfg) {
+			task.ArchivedAt = task.OnceDoneAt
+		}
 		return s.cfg.Save()
 	}
 	return nil

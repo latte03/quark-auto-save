@@ -29,6 +29,7 @@ type OverviewPageProps = {
   onDeleteTask: (task: Task) => void;
   onRepairTask: (task: Task) => void;
   onToggleTask: (task: Task, disabled: boolean) => void;
+  onArchiveTask: (task: Task, archived: boolean) => void;
   onOpenLog: () => void;
   onRunAll: () => void;
   onGoTasks: (filter?: "banned") => void;
@@ -108,17 +109,19 @@ export function OverviewPage({
   onDeleteTask,
   onRepairTask,
   onToggleTask,
+  onArchiveTask,
   onOpenLog,
   onRunAll,
   onGoTasks,
 }: OverviewPageProps) {
-  const banned = tasks.filter((task) => task.status === "banned");
-  const upcoming = tasks
+  const activeTasks = tasks.filter((task) => task.status !== "archived");
+  const banned = activeTasks.filter((task) => task.status === "banned");
+  const upcoming = activeTasks
     .filter((task) => task.status === "tracking" || task.status === "waiting")
     .slice(0, 4);
-  const recent = tasks.slice(0, 5);
-  const tracking = tasks.filter((task) => task.status === "tracking").length;
-  const done = tasks.filter(
+  const recent = activeTasks.slice(0, 5);
+  const tracking = activeTasks.filter((task) => task.status === "tracking").length;
+  const done = activeTasks.filter(
     (task) => task.status === "done" || task.status === "once_done",
   ).length;
   const seconds = runSeconds(latestRun);
@@ -151,7 +154,7 @@ export function OverviewPage({
 
   const metrics = [
     { label: "最近新增", value: latestRun?.saved_total ?? 0, hint: "个文件" },
-    { label: "追更中", value: tracking, hint: `共 ${tasks.length} 个任务` },
+    { label: "追更中", value: tracking, hint: `共 ${activeTasks.length} 个任务` },
     { label: "已完结", value: done, hint: "不再定期运行" },
     {
       label: "失效链接",
@@ -271,7 +274,7 @@ export function OverviewPage({
 
       <PageSection
         title="最近任务"
-        description={`配置中的前 5 个 · 共 ${tasks.length} 个`}
+        description={`配置中的前 5 个 · 共 ${activeTasks.length} 个`}
         action={
           <Button variant="ghost" size="sm" onClick={() => onGoTasks()}>
             查看全部
@@ -292,6 +295,7 @@ export function OverviewPage({
             onDelete={onDeleteTask}
             onRepair={onRepairTask}
             onToggle={onToggleTask}
+            onArchive={onArchiveTask}
           />
         )}
       </PageSection>
@@ -384,7 +388,7 @@ export function OverviewPage({
       <footer className="flex flex-col gap-1 pb-2 font-mono text-[12px] text-subtle sm:flex-row sm:items-center sm:justify-between">
         <span className="flex items-center gap-1.5">
           <CalendarClock className="h-3 w-3" />
-          {tasks.length} 个订阅 · {tracking} 追更 ·{" "}
+          {activeTasks.length} 个订阅 · {tracking} 追更 ·{" "}
           {latestRun
             ? `最近运行 ${formatDateTime(latestRun.started_at)}`
             : "还没有运行记录"}

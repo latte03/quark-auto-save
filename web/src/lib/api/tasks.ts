@@ -21,3 +21,7 @@ export function deleteTask(index: number) {
     method: "DELETE",
   });
 }
+
+export function setTaskArchived(index: number, archived: boolean) {
+  return post<{ tasks: Task[] }>(`/api/tasks/${index}/archive`, { archived });
+}

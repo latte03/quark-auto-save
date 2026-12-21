@@ -22,6 +22,9 @@ import (
 // so a leftover schedule from the task they were converted from must not skip
 // the run.
 func runnableTask(task *quark.Task, now time.Time) (bool, error) {
+	if task.Archived() {
+		return false, nil
+	}
 	if task.IsOnce() {
 		return true, nil
 	}
@@ -77,8 +80,8 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		for index, task := range snapshot.Tasks {
 			// Finished one-shot tasks stay in the list as a record but are
 			// not part of "run everything" anymore; disabled tasks leave the
-			// schedule but stay runnable by hand.
-			if task.OnceFinished() || task.Disabled {
+			// schedule but stay runnable by hand; archived tasks are read-only.
+			if task.OnceFinished() || task.Disabled || task.Archived() {
 				continue
 			}
 			selected = append(selected, index)

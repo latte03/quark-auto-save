@@ -9,6 +9,7 @@ import { SaveBar } from "./settings/SaveBar";
 import { AppearanceSection } from "./settings/AppearanceSection";
 import { CookieSection } from "./settings/CookieSection";
 import { LogsSection } from "./settings/LogsSection";
+import { TasksSection } from "./settings/TasksSection";
 import { NotifySection } from "./settings/NotifySection";
 import { DownloadSection } from "./settings/DownloadSection";
 import { PluginsSection } from "./settings/PluginsSection";
@@ -100,6 +101,7 @@ export function SettingsPage({
             <AppearanceSection />
             <CookieSection />
             <LogsSection />
+            <TasksSection />
             <NotifySection />
             <DownloadSection />
             <PluginsSection />

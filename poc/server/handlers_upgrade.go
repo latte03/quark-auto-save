@@ -71,6 +71,10 @@ func (s *Server) handleTaskUpgrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	template := snapshot.Tasks[index]
+	if template.Archived() {
+		writeError(w, http.StatusBadRequest, "任务已归档，请先取消归档再操作")
+		return
+	}
 	if template.DownloadOnly {
 		writeError(w, http.StatusBadRequest, "仅下载任务没有分享链接，不能 upgrade")
 		return

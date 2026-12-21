@@ -1,11 +1,13 @@
 import { useState } from "react";
 import {
   AlertTriangle,
+  ArchiveRestore,
   FlaskConical,
   Play,
   Trash2,
 } from "lucide-react";
 import type { AppConfig, PluginConfig, Task, TaskSeed } from "../lib/types";
+import { cn } from "../lib/utils";
 import { Button } from "../components/ui/button";
 import {
   Sheet,
@@ -50,6 +52,7 @@ type TaskSheetProps = {
   onSave: (task: Task, runAfter: boolean) => Promise<boolean>;
   onTry: (task: Task) => Promise<boolean>;
   onDelete: (task: Task) => void;
+  onArchive: (task: Task, archived: boolean) => Promise<boolean>;
 };
 
 export function TaskSheet({
@@ -65,6 +68,7 @@ export function TaskSheet({
   onSave,
   onTry,
   onDelete,
+  onArchive,
 }: TaskSheetProps) {
   const notify = useToast();
   const { draft, setDraft, dirty, update, updateAddition } = useTaskDraft({
@@ -81,6 +85,8 @@ export function TaskSheet({
   const [saving, setSaving] = useState(false);
 
   const isNew = !task;
+  // 归档任务是只读的：字段禁用，底部只留关闭/取消归档/删除。
+  const readOnly = Boolean(task?.archived_at);
   const banned = Boolean(draft.shareurl_ban);
   const onceMode = draft.mode === "once";
   const downloadOnly = Boolean(draft.download_only);
@@ -173,6 +179,18 @@ export function TaskSheet({
     }
   };
 
+  const unarchive = async () => {
+    if (!task || saving) return;
+    setSaving(true);
+    try {
+      if (await onArchive(task, false)) onOpenChange(false);
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : "操作失败", "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <TaskDraftProvider
       value={{
@@ -205,25 +223,36 @@ export function TaskSheet({
             <SheetDescription>
               {isNew
                 ? "填写分享链接与保存规则；保存后可立即运行。"
-                : "编辑任务配置，或修复失效链接后立即重跑。"}
+                : readOnly
+                  ? "任务已归档（只读）。取消归档后才能编辑或运行。"
+                  : "编辑任务配置，或修复失效链接后立即重跑。"}
             </SheetDescription>
           </SheetHeader>
 
           <SheetBody className="space-y-4 [&_[data-slot=field-label]]:text-muted-ink">
-            <BasicInfoSection />
-            <ScheduleSection open={open} />
-            {downloadOnly ? (
-              <p className="rounded-md border border-line bg-line-soft/40 px-3 py-2.5 text-[12px] leading-5 text-muted-ink">
-                仅下载任务按网盘目录与本地目录的差集增量下载，命名规则与插件不参与。
-              </p>
-            ) : (
-              <>
-                <MatchSection open={open} />
-                <PluginsSection open={open} />
-              </>
-            )}
-            {/* 高级分组两种任务都显示：队列优先级对仅下载任务同样生效。 */}
-            <AdvancedSection />
+            <fieldset
+              disabled={readOnly}
+              inert={readOnly || undefined}
+              className={cn(
+                "m-0 min-w-0 space-y-4 border-0 p-0",
+                readOnly && "pointer-events-none",
+              )}
+            >
+              <BasicInfoSection />
+              <ScheduleSection open={open} />
+              {downloadOnly ? (
+                <p className="rounded-md border border-line bg-line-soft/40 px-3 py-2.5 text-[12px] leading-5 text-muted-ink">
+                  仅下载任务按网盘目录与本地目录的差集增量下载，命名规则与插件不参与。
+                </p>
+              ) : (
+                <>
+                  <MatchSection open={open} />
+                  <PluginsSection open={open} />
+                </>
+              )}
+              {/* 高级分组两种任务都显示：队列优先级对仅下载任务同样生效。 */}
+              <AdvancedSection />
+            </fieldset>
           </SheetBody>
 
           <SheetFooter className="flex-row items-center justify-between gap-2">
@@ -247,34 +276,48 @@ export function TaskSheet({
               </Button>
             )}
             <div className="flex items-center gap-2">
-              <Button variant="secondary" size="sm" onClick={requestClose}>
-                取消
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={saving}
-                onClick={() => void tryRun()}
-              >
-                <FlaskConical className="h-3.5 w-3.5" />
-                试运行
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={saving}
-                onClick={() => void submit(false)}
-              >
-                保存
-              </Button>
-              <Button size="sm" disabled={saving} onClick={() => void submit(true)}>
-                {banned ? (
-                  <AlertTriangle className="h-3.5 w-3.5" />
-                ) : (
-                  <Play className="h-3.5 w-3.5" />
-                )}
-                {onceMode ? "保存并执行" : "保存并运行"}
-              </Button>
+              {readOnly ? (
+                <>
+                  <Button variant="secondary" size="sm" onClick={requestClose}>
+                    关闭
+                  </Button>
+                  <Button size="sm" disabled={saving} onClick={() => void unarchive()}>
+                    <ArchiveRestore className="h-3.5 w-3.5" />
+                    取消归档
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button variant="secondary" size="sm" onClick={requestClose}>
+                    取消
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={saving}
+                    onClick={() => void tryRun()}
+                  >
+                    <FlaskConical className="h-3.5 w-3.5" />
+                    试运行
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={saving}
+                    onClick={() => void submit(false)}
+                  >
+                    保存
+                  </Button>
+                  <Button size="sm" disabled={saving} onClick={() => void submit(true)}>
+                    {banned ? (
+                      <AlertTriangle className="h-3.5 w-3.5" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5" />
+                    )}
+                    {onceMode ? "保存并执行" : "保存并运行"}
+                  </Button>
+                </>
+              )}
             </div>
           </SheetFooter>
         </SheetContent>

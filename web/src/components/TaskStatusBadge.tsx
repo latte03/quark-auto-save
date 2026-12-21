@@ -13,6 +13,7 @@ const statusMap: Record<
   once: { label: "待执行", variant: "info" },
   once_done: { label: "已完成", variant: "neutral" },
   paused: { label: "已停用", variant: "neutral" },
+  archived: { label: "已归档", variant: "neutral" },
 };
 
 export function TaskStatusBadge({ status }: { status: TaskStatus }) {

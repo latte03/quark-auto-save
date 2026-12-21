@@ -61,6 +61,7 @@ function configWith(overrides: Overrides = {}): AppConfig {
     },
     local_download: { dir: "", concurrency: 2, min_free_gb: 5 },
     run_logs: { keep: 20 },
+    task_archive: { auto_once: false },
   };
 }
 

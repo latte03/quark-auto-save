@@ -62,6 +62,10 @@ type Task struct {
 	runTimeSet             bool
 	Mode                   string
 	OnceDoneAt             string
+	// ArchivedAt marks a task as archived: it stays in the config as a record
+	// but leaves the default list, the scheduler and "run everything", and is
+	// read-only until it is unarchived.
+	ArchivedAt             string
 	UpdateSubdir           string
 	UpdateSubdirResaveMode bool
 	IgnoreExtension        bool
@@ -400,6 +404,7 @@ func (t *Task) UnmarshalJSON(data []byte) error {
 	t.ShareURLBan = stringField(m, "shareurl_ban")
 	t.Mode = stringField(m, "mode")
 	t.OnceDoneAt = stringField(m, "once_done_at")
+	t.ArchivedAt = stringField(m, "archived_at")
 	t.IgnoreExtension = boolField(m, "ignore_extension")
 	t.UpdateSubdirResaveMode = boolField(m, "update_subdir_resave_mode")
 	t.Verify = stringField(m, "verify")
@@ -469,6 +474,11 @@ func (t *Task) MarshalJSON() ([]byte, error) {
 		setString(m, "once_done_at", t.OnceDoneAt)
 	} else {
 		delete(m, "once_done_at")
+	}
+	if t.ArchivedAt != "" {
+		setString(m, "archived_at", t.ArchivedAt)
+	} else {
+		delete(m, "archived_at")
 	}
 	if t.runWeekSet || len(t.RunWeek) > 0 {
 		encoded, err := json.Marshal(t.RunWeek)
@@ -614,6 +624,10 @@ func (t *Task) ClearSchedule() {
 
 // OnceFinished reports a one-shot task that already completed a real run.
 func (t *Task) OnceFinished() bool { return t.IsOnce() && t.OnceDoneAt != "" }
+
+// Archived reports a task that was put away as a record: hidden from the
+// default list, out of the scheduler and read-only until unarchived.
+func (t *Task) Archived() bool { return t.ArchivedAt != "" }
 
 // RemoveFields drops UI-only or derived keys so they are not written back.
 func (t *Task) RemoveFields(names ...string) {
