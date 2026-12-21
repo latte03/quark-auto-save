@@ -26,6 +26,7 @@ import { ScrollArea } from "./components/ui/scroll-area";
 import { SidebarInset, SidebarProvider } from "./components/ui/sidebar";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { OverviewPage } from "./features/OverviewPage";
+import { pansouSearchReady } from "./features/settings/pansouConfig";
 import type { TaskFilter } from "./features/TasksPage";
 import { LoginPage } from "./features/LoginPage";
 import { DeleteTaskDialog } from "./features/DeleteTaskDialog";
@@ -374,9 +375,7 @@ export default function App() {
     (cloudSaver.token.trim() ||
       (cloudSaver.username.trim() && cloudSaver.password.trim())),
   );
-  const panReady = Boolean(
-    config?.source.pansou.enable && config.source.pansou.server.trim(),
-  );
+  const panReady = config ? pansouSearchReady(config.source.pansou) : false;
   const searchReady = cloudReady || panReady;
 
   return (

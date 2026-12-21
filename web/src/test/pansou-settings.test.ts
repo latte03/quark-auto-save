@@ -10,6 +10,7 @@ import {
   EMBEDDED_RESTART_HINT,
   LAST_PLUGIN_HINT,
   PANSOU_MODE_OPTIONS,
+  pansouSearchReady,
   parseNumberInput,
   pluginCatalog,
   pluginPayload,
@@ -471,5 +472,39 @@ describe("启用的插件：清单来源与降级", () => {
     expect(html).toContain("清单用的是已保存的白名单");
     // 已有的重启提示还在（参数块里那条）。
     expect(html).toContain("只在第一次初始化时生效");
+  });
+});
+
+describe("pansouSearchReady", () => {
+  it("内置/自动模式只看开关，server 留空也算就绪", () => {
+    expect(pansouSearchReady(configWith({ pansou: { enable: false } }).source.pansou)).toBe(false);
+    expect(
+      pansouSearchReady(configWith({ pansou: { mode: "embedded", server: "" } }).source.pansou),
+    ).toBe(true);
+    expect(
+      pansouSearchReady(configWith({ pansou: { mode: "", server: "" } }).source.pansou),
+    ).toBe(true);
+    expect(pansouSearchReady(configWith().source.pansou)).toBe(true);
+  });
+
+  it("远程模式必须有远程实例地址", () => {
+    expect(
+      pansouSearchReady(configWith({ pansou: { mode: "remote", server: "" } }).source.pansou),
+    ).toBe(false);
+    expect(
+      pansouSearchReady(
+        configWith({ pansou: { mode: "remote", server: "   " } }).source.pansou,
+      ),
+    ).toBe(false);
+    expect(
+      pansouSearchReady(configWith({ pansou: { mode: "remote" } }).source.pansou),
+    ).toBe(true);
+    expect(
+      pansouSearchReady(
+        configWith({
+          pansou: { mode: "remote", server: "", servers: ["http://127.0.0.1:8888"] },
+        }).source.pansou,
+      ),
+    ).toBe(true);
   });
 });

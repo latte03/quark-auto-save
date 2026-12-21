@@ -118,6 +118,25 @@ export function resolvePansouMode(
   return mode === "embedded" || mode === "remote" ? mode : "auto";
 }
 
+/**
+ * 侧边栏盘搜 / 任务面板搜索是否可用。
+ * remote 必须有至少一个远程实例地址；auto / embedded 只看启用开关——内置能否
+ * 初始化由服务端决定（不可用时 /api/search 会给出明确错误），不能因为 server
+ * 留空就把内置模式误判成「未配置搜索源」。
+ */
+export function pansouSearchReady(
+  pansou: AppConfig["source"]["pansou"],
+): boolean {
+  if (!pansou.enable) return false;
+  if (resolvePansouMode(pansou.mode) === "remote") {
+    const endpoints = [pansou.server, ...(pansou.servers ?? [])];
+    return endpoints.some(
+      (value) => typeof value === "string" && value.trim() !== "",
+    );
+  }
+  return true;
+}
+
 const EMPTY_EMBEDDED: PansouEmbeddedConfig = {};
 
 /** 配置落位是 `source.pansou`（mode + embedded 嵌套），见 `poc/server/store.go`。 */
