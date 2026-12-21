@@ -165,7 +165,7 @@ JSON 参数都可写成 `@文件路径`。
 可写键：`cookie`、`crontab`、`push_config`、`plugins`、`magic_regex`、`source`、`local_download`、`run_logs`、`task_archive`。`cookie` 一律不通过 CLI 写（脚本会拒绝），扫码登录在控制台做。
 
 - `task_archive`：`{"auto_once": true}` 表示一次性任务成功完成后自动归档（默认 `false`）。
-- `source`：搜索源。`pansou.mode` 为 `auto` / `embedded` / `remote`：`remote` 时搜索请求（含 `search` 命令）走远程 PanSou 实例，`embedded`/`auto` 走进程内置 pansou（内置已编译 **73 个源**，默认全启用；用 `pansou.embedded.plugins` 白名单裁剪，改完需重启服务端才生效）。`cloudsaver` 的账号/Token 按现有结构填写即可。
+- `source`：搜索源。`pansou.mode` 为 `auto` / `embedded` / `remote`：`remote` 时搜索请求（含 `search` 命令）走远程 PanSou 实例；`embedded` 只用进程内置 pansou；`auto` 内置优先、内置不可用且配置了远程实例时降级到远程（内置已编译 **73 个源**，默认全启用；用 `pansou.embedded.plugins` 白名单裁剪，改完需重启服务端才生效）。`cloudsaver` 的账号/Token 按现有结构填写即可。
 
 ## 输出
 

@@ -73,8 +73,8 @@ const (
 // （64MB / 出口 8 / 后台 8+32 / 批任务 20s / 单插件 10s / 异步窗口 8s），
 // 不会回落到 pansou 独立部署的默认值。
 type PanSouEmbeddedConfig struct {
-	// Plugins 是插件白名单；空表示用 bridge 的内置白名单（73 个插件，见
-	// poc/pansoubridge/plugins.go：8 个夸克专用源 + melost 等 13 个实测有夸克产出的源）。
+	// Plugins 是插件白名单；空表示用 bridge 的内置白名单（73 个插件，
+	// 上游 main.go 全量减去 diduan / gying；见 poc/pansoubridge/plugins.go）。
 	Plugins []string `json:"plugins,omitempty"`
 	// Channels 是要搜索的 TG 频道；内置模式默认空（只用插件，不打 t.me）。
 	Channels []string `json:"channels,omitempty"`
