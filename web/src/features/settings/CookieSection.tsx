@@ -34,12 +34,17 @@ import {
 import { Textarea } from "../../components/ui/textarea";
 import { PageSection } from "../../components/PageSection";
 import { useToast } from "../../components/ToastProvider";
-import { useSettings } from "./SettingsContext";
+import { useDocumentVisible } from "../../hooks/useDocumentVisible";
+import { useSettingsSelector } from "./SettingsContext";
 
 type QRState = "waiting" | "confirmed" | "expired" | "error";
 
 export function CookieSection() {
-  const { config, update, running, onSign, onAdoptPatch } = useSettings();
+  const cookie = useSettingsSelector((value) => value.config.cookie);
+  const update = useSettingsSelector((value) => value.update);
+  const running = useSettingsSelector((value) => value.running);
+  const onSign = useSettingsSelector((value) => value.onSign);
+  const onAdoptPatch = useSettingsSelector((value) => value.onAdoptPatch);
   const notify = useToast();
   const [account, setAccount] = useState<QuarkAccount | null>(null);
   const [checkingAccount, setCheckingAccount] = useState(false);
@@ -49,6 +54,7 @@ export function CookieSection() {
   const [qrNote, setQrNote] = useState("");
   const [qrNick, setQrNick] = useState("");
   const [startingQR, setStartingQR] = useState(false);
+  const visible = useDocumentVisible();
 
   const checkAccount = useCallback(async () => {
     setCheckingAccount(true);
@@ -87,7 +93,7 @@ export function CookieSection() {
   };
 
   useEffect(() => {
-    if (!qrOpen || !qr || qrState !== "waiting") return;
+    if (!qrOpen || !qr || qrState !== "waiting" || !visible) return;
     let active = true;
     const timer = window.setInterval(() => {
       pollQuarkQR(qr.id)
@@ -128,7 +134,7 @@ export function CookieSection() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [qrOpen, qr, qrState, onAdoptPatch, notify]);
+  }, [qrOpen, qr, qrState, visible, onAdoptPatch, notify]);
 
   return (
     <PageSection
@@ -158,7 +164,7 @@ export function CookieSection() {
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => update("cookie", [...config.cookie, ""])}
+            onClick={() => update("cookie", [...cookie, ""])}
           >
             <Plus className="h-3.5 w-3.5" />
             添加账号
@@ -167,7 +173,7 @@ export function CookieSection() {
       }
     >
       <div className="space-y-2.5">
-        {config.cookie.length > 0 ? (
+        {cookie.length > 0 ? (
           <div className="flex flex-wrap items-center gap-2 rounded-md bg-line-soft/60 px-3 py-2.5 text-[12px]">
             <span className="text-muted-ink">当前账号</span>
             {account?.ok ? (
@@ -205,7 +211,7 @@ export function CookieSection() {
             </Button>
           </div>
         ) : null}
-        {config.cookie.map((value, index) => (
+        {cookie.map((value, index) => (
           <div key={index}>
             <div className="mb-1.5 flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -224,7 +230,7 @@ export function CookieSection() {
                 onClick={() =>
                   update(
                     "cookie",
-                    config.cookie.filter((_, itemIndex) => itemIndex !== index),
+                    cookie.filter((_, itemIndex) => itemIndex !== index),
                   )
                 }
               >
@@ -235,7 +241,7 @@ export function CookieSection() {
             <Textarea
               value={value}
               onChange={(event) => {
-                const next = [...config.cookie];
+                const next = [...cookie];
                 next[index] = event.target.value;
                 update("cookie", next);
               }}

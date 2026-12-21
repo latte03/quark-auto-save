@@ -282,6 +282,7 @@ func (s *Server) collectLocalCopies(client *quark.Client, task *quark.Task, root
 
 	var candidates []downloadItem
 	visited := map[string]bool{}
+	var visitLog []string
 	walked := 0
 	truncated := false
 	var walk func(fid, prefix string, depth int)
@@ -295,29 +296,51 @@ func (s *Server) collectLocalCopies(client *quark.Client, task *quark.Task, root
 		}
 		walked++
 		visited[fid] = true
-		entries, err := client.LsDir(fid)
-		if err != nil {
-			logf("✗ 读取云端目录失败 %s：%v", savepath+prefix, err)
-			return
-		}
-		for _, entry := range entries {
+		visitLog = append(visitLog, fid)
+		// LsDir used to return all pages atomically, so an error on a later
+		// page dropped that directory's whole result. Keep the same boundary:
+		// if the streaming walk fails, undo entries and visits from this call.
+		mark := len(visitLog)
+		startWalked, startTruncated, startCandidates := walked, truncated, len(candidates)
+		more, err := client.LsDirEach(fid, func(entry quark.ShareFile) bool {
+			if truncated {
+				return false
+			}
 			rel := entry.FileName
 			if prefix != "" {
 				rel = prefix + "/" + entry.FileName
 			}
 			if entry.Dir {
 				walk(entry.FID, rel, depth+1)
-				continue
+				// Stop paging at the file boundary that exhausted the budget.
+				// If this directory has siblings left, LsDirEach reports them
+				// through more without paying for another page.
+				return !truncated && walked < missingWalkBudget
 			}
 			walked++
 			if walked > missingWalkBudget {
 				truncated = true
-				return
+				return false
 			}
 			if entry.FID == "" || skip[entry.FID] {
-				continue
+				return walked < missingWalkBudget
 			}
 			candidates = append(candidates, downloadItem{RelPath: rel, FID: entry.FID, Size: entry.Size})
+			return walked < missingWalkBudget
+		})
+		if err != nil {
+			candidates = candidates[:startCandidates]
+			walked = startWalked
+			truncated = startTruncated
+			for _, added := range visitLog[mark:] {
+				delete(visited, added)
+			}
+			visitLog = visitLog[:mark]
+			logf("✗ 读取云端目录失败 %s：%v", savepath+prefix, err)
+			return
+		}
+		if more {
+			truncated = true
 		}
 	}
 	walk(rootFID, "", 0)

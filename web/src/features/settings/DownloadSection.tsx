@@ -18,10 +18,19 @@ import { PageSection } from "../../components/PageSection";
 import { useToast } from "../../components/ToastProvider";
 import { LocalDirDialog } from "../LocalDirDialog";
 import { formatFree } from "./constants";
-import { useSettings } from "./SettingsContext";
+import { useSettingsSelector } from "./SettingsContext";
 
 export function DownloadSection() {
-  const { config, setConfig, updateLocalDownload, onAdoptDefaults } = useSettings();
+  const localDownload = useSettingsSelector(
+    (value) => value.config.local_download,
+  );
+  const setConfig = useSettingsSelector((value) => value.setConfig);
+  const updateLocalDownload = useSettingsSelector(
+    (value) => value.updateLocalDownload,
+  );
+  const onAdoptDefaults = useSettingsSelector(
+    (value) => value.onAdoptDefaults,
+  );
   const notify = useToast();
   const [pickingDir, setPickingDir] = useState(false);
   const [checkingDir, setCheckingDir] = useState(false);
@@ -33,23 +42,23 @@ export function DownloadSection() {
   const checkSeq = useRef(0);
   // 数字输入保留本地草稿，只在失焦/回车时写回配置，避免每次按键都钳制。
   const [concurrencyText, setConcurrencyText] = useState(
-    String(config.local_download.concurrency),
+    String(localDownload.concurrency),
   );
   const [minFreeText, setMinFreeText] = useState(
-    String(config.local_download.min_free_gb),
+    String(localDownload.min_free_gb),
   );
   useEffect(() => {
-    setConcurrencyText(String(config.local_download.concurrency));
-  }, [config.local_download.concurrency]);
+    setConcurrencyText(String(localDownload.concurrency));
+  }, [localDownload.concurrency]);
   useEffect(() => {
-    setMinFreeText(String(config.local_download.min_free_gb));
-  }, [config.local_download.min_free_gb]);
+    setMinFreeText(String(localDownload.min_free_gb));
+  }, [localDownload.min_free_gb]);
   // 授权列表回调要读「当前」目录，但 setConfig 的 updater 到下次渲染才执行，
   // 所以在副作用里同步一份 ref，避免拿旧闭包里的值做判断。
-  const dirRef = useRef(config.local_download.dir);
+  const dirRef = useRef(localDownload.dir);
   useEffect(() => {
-    dirRef.current = config.local_download.dir;
-  }, [config.local_download.dir]);
+    dirRef.current = localDownload.dir;
+  }, [localDownload.dir]);
 
   // 多次校验可能同时在飞（失焦、点授权目录、选目录），只认最新一次的结果。
   const checkDirectory = useCallback(
@@ -117,7 +126,7 @@ export function DownloadSection() {
   const commitConcurrency = () => {
     const next = Number.parseInt(concurrencyText, 10);
     if (!Number.isFinite(next)) {
-      setConcurrencyText(String(config.local_download.concurrency));
+      setConcurrencyText(String(localDownload.concurrency));
       return;
     }
     const clamped = Math.min(8, Math.max(1, next));
@@ -129,7 +138,7 @@ export function DownloadSection() {
     const raw = minFreeText.trim();
     const next = raw === "" ? 0 : Number.parseInt(raw, 10);
     if (!Number.isFinite(next)) {
-      setMinFreeText(String(config.local_download.min_free_gb));
+      setMinFreeText(String(localDownload.min_free_gb));
       return;
     }
     const clamped = Math.max(0, next);
@@ -197,14 +206,14 @@ export function DownloadSection() {
                 <button
                   key={path}
                   type="button"
-                  aria-pressed={config.local_download.dir === path}
+                  aria-pressed={localDownload.dir === path}
                   onClick={() => {
                     handleDirChange(path);
                     void checkDirectory(path);
                   }}
                   className={cn(
                     "max-w-full truncate rounded border px-1.5 py-0.5 font-mono text-[11px] transition-colors",
-                    config.local_download.dir === path
+                    localDownload.dir === path
                       ? "border-brand-ink/30 bg-brand-soft text-brand-ink"
                       : "border-line text-subtle hover:bg-line-soft hover:text-ink",
                   )}
@@ -219,9 +228,9 @@ export function DownloadSection() {
             <div className="flex flex-wrap items-center gap-2">
               <Input
                 id="download-dir"
-                value={config.local_download.dir}
+                value={localDownload.dir}
                 onChange={(event) => handleDirChange(event.target.value)}
-                onBlur={() => void checkDirectory(config.local_download.dir)}
+                onBlur={() => void checkDirectory(localDownload.dir)}
                 className="min-w-0 flex-1 font-mono text-[12px]"
                 placeholder="/vol1/1000/Media"
                 aria-label="默认下载目录"
@@ -250,8 +259,8 @@ export function DownloadSection() {
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={checkingDir || !config.local_download.dir.trim()}
-                onClick={() => void checkDirectory(config.local_download.dir)}
+                disabled={checkingDir || !localDownload.dir.trim()}
+                onClick={() => void checkDirectory(localDownload.dir)}
               >
                 {checkingDir ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -318,7 +327,7 @@ export function DownloadSection() {
 
       <LocalDirDialog
         open={dirPickerOpen}
-        initial={config.local_download.dir}
+        initial={localDownload.dir}
         onOpenChange={setDirPickerOpen}
         onSelect={(path) => {
           handleDirChange(path);

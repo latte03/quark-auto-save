@@ -1,10 +1,13 @@
 import { SwitchField } from "../../components/SwitchField";
 import { PageSection } from "../../components/PageSection";
-import { useSettings } from "./SettingsContext";
+import { useSettingsSelector } from "./SettingsContext";
 
 export function TasksSection() {
-  const { config, update } = useSettings();
-  const autoOnce = config.task_archive?.auto_once ?? false;
+  const taskArchive = useSettingsSelector(
+    (value) => value.config.task_archive,
+  );
+  const update = useSettingsSelector((value) => value.update);
+  const autoOnce = taskArchive?.auto_once ?? false;
   return (
     <PageSection
       id="settings-tasks"
@@ -17,7 +20,7 @@ export function TasksSection() {
           description="开启后，一次性任务成功完成后直接进入「已归档」，不出现在默认任务列表；可在任务页筛选器「已归档」里查看或取消归档。"
           checked={autoOnce}
           onCheckedChange={(checked) =>
-            update("task_archive", { ...config.task_archive, auto_once: checked })
+            update("task_archive", { ...taskArchive, auto_once: checked })
           }
         />
       </div>

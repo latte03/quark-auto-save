@@ -8,6 +8,7 @@ import { Button } from "../components/ui/button";
 import { EmptyState } from "../components/EmptyState";
 import { PageHeader } from "../components/PageHeader";
 import { RunLogDialog } from "./RunLogDialog";
+import { toLogLines, type LogLine } from "../lib/runLogBuffer";
 
 type RunsPageProps = {
   running: boolean;
@@ -43,7 +44,7 @@ export function RunsPage({ running, initialRunId, onConsumeRunId, onOpenActive }
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [openRun, setOpenRun] = useState<RunView | null>(null);
-  const [lines, setLines] = useState<string[]>([]);
+  const [lines, setLines] = useState<LogLine[]>([]);
   const [logLoading, setLogLoading] = useState(false);
   const [logError, setLogError] = useState("");
   const logSeq = useRef(0);
@@ -98,7 +99,7 @@ export function RunsPage({ running, initialRunId, onConsumeRunId, onOpenActive }
     setLogLoading(true);
     try {
       const result = await getRunLog(run.id);
-      if (requestId === logSeq.current) setLines(result.lines ?? []);
+      if (requestId === logSeq.current) setLines(toLogLines(result.lines ?? []));
     } catch (cause) {
       if (requestId === logSeq.current) {
         setLogError(cause instanceof Error ? cause.message : "读取日志失败");

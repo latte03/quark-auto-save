@@ -2,7 +2,7 @@ import { Monitor, Moon, Sun } from "lucide-react";
 import { PageSection } from "../../components/PageSection";
 import { Tabs, TabsList, TabsTrigger } from "../../components/ui/tabs";
 import { themeLabels, type ThemeMode } from "../../lib/theme";
-import { useSettings } from "./SettingsContext";
+import { useSettingsSelector } from "./SettingsContext";
 
 const themeIcons = {
   system: Monitor,
@@ -11,7 +11,8 @@ const themeIcons = {
 } as const;
 
 export function AppearanceSection() {
-  const { theme, onThemeChange } = useSettings();
+  const theme = useSettingsSelector((value) => value.theme);
+  const onThemeChange = useSettingsSelector((value) => value.onThemeChange);
 
   return (
     <PageSection

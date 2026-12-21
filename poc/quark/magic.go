@@ -270,6 +270,96 @@ func (m *Magic) Exists(filename string, filenames []string, ignoreExt bool) stri
 	return ""
 }
 
+// NameIndex is a directory listing prepared once for repeated existence
+// checks. It is independent of Magic's numbering state, so it can be kept
+// across SetDirFileList/SortFileList calls. Exact and ignore-extension lookups
+// are O(1); {I+} still uses the original prefix regex, cached per pattern.
+//
+// Unlike the legacy Magic.Exists helper (whose stripped-name return is pinned
+// by the Python parity fixture), NameIndex returns the matching name as it
+// appears in the original listing.
+type NameIndex struct {
+	names    []string
+	stems    []string
+	exact    map[string]string
+	byStem   map[string]string
+	patterns map[string]*regexp2.Regexp
+}
+
+// NewNameIndex snapshots filenames and builds exact and extensionless lookup
+// tables. The first occurrence wins for duplicate or several names that only
+// differ by extension.
+func NewNameIndex(filenames []string) *NameIndex {
+	idx := &NameIndex{
+		names:    append([]string(nil), filenames...),
+		stems:    make([]string, len(filenames)),
+		exact:    make(map[string]string, len(filenames)),
+		byStem:   make(map[string]string, len(filenames)),
+		patterns: map[string]*regexp2.Regexp{},
+	}
+	for i, name := range idx.names {
+		stem := splitExt(name)
+		idx.stems[i] = stem
+		if _, ok := idx.exact[name]; !ok {
+			idx.exact[name] = name
+		}
+		if _, ok := idx.byStem[stem]; !ok {
+			idx.byStem[stem] = name
+		}
+	}
+	return idx
+}
+
+// Exists returns the first matching entry from the indexed listing, or "".
+// Matching is identical to Magic.Exists: ignoreExt compares splitExt forms,
+// and {I+} matches digits of the same width at each placeholder with the
+// original prefix-only semantics.
+func (idx *NameIndex) Exists(filename string, ignoreExt bool) string {
+	if idx == nil {
+		return ""
+	}
+	query := filename
+	if ignoreExt {
+		query = splitExt(query)
+	}
+	if match := reIPlus.FindString(query); match != "" {
+		patternI := strings.Repeat(`\d`, strings.Count(match, "I"))
+		pattern := strings.ReplaceAll(pyEscape(query), pyEscape(match), patternI)
+		fullPattern := "^(?:" + pattern + ")"
+		re := idx.patterns[fullPattern]
+		if re == nil {
+			compiled, err := compileMagic(fullPattern)
+			if err != nil {
+				return ""
+			}
+			if idx.patterns == nil {
+				idx.patterns = map[string]*regexp2.Regexp{}
+			}
+			idx.patterns[fullPattern] = compiled
+			re = compiled
+		}
+		for i, name := range idx.names {
+			candidate := name
+			if ignoreExt {
+				candidate = idx.stems[i]
+			}
+			if ok, err := re.MatchString(candidate); err == nil && ok {
+				return name
+			}
+		}
+		return ""
+	}
+	if ignoreExt {
+		return idx.byStem[query]
+	}
+	return idx.exact[query]
+}
+
+// ExistsIndex is the Magic-facing entry point for a prebuilt directory index.
+func (m *Magic) ExistsIndex(index *NameIndex, filename string, ignoreExt bool) string {
+	return index.Exists(filename, ignoreExt)
+}
+
 // SetDirFileList mirrors set_dir_file_list: it reads the numbering already
 // present in the destination so {I+} continues instead of restarting.
 func (m *Magic) SetDirFileList(files []ShareFile, replace string) error {

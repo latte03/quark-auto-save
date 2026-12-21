@@ -31,7 +31,7 @@ import {
 } from "./pansouConfig";
 import { PansouPluginsField } from "./PansouPluginsField";
 import { useAsyncAction } from "./useAsyncAction";
-import { useSettings } from "./SettingsContext";
+import { useSettingsSelector } from "./SettingsContext";
 
 /** 服务端可能把提示下发成数组，也可能只给一条字符串。 */
 function pansouNotices(value: string[] | string | undefined): string[] {
@@ -165,20 +165,32 @@ function PansouChannelsField({
 }
 
 export function SourceSection() {
-  const { config, updateSource, setConfig, detection, pansouHealth } = useSettings();
+  const source = useSettingsSelector((value) => value.config.source);
+  const updateSource = useSettingsSelector((value) => value.updateSource);
+  const setConfig = useSettingsSelector((value) => value.setConfig);
+  const searchBusy = useSettingsSelector(
+    (value) => value.detection.searchBusy,
+  );
+  const searchNote = useSettingsSelector(
+    (value) => value.detection.searchNote,
+  );
+  const runSearch = useSettingsSelector(
+    (value) => value.detection.runSearch,
+  );
+  const pansouHealth = useSettingsSelector((value) => value.pansouHealth);
   const notify = useToast();
   const [testing, runTest] = useAsyncAction();
   const modeId = useId();
   // mode/embedded 可能落在 source.pansou（今天）或 search.pansou（task-13 契约）：
   // readPansou 负责挑一处读，writePansou 写回同一处，老后端不会丢字段。
-  const shelf = readPansou(config);
+  const shelf = readPansou({ source });
   const mode = shelf.mode;
   const embedded: PansouEmbeddedConfig = shelf.embedded;
   const modeOption =
     PANSOU_MODE_OPTIONS.find((option) => option.value === mode) ??
     PANSOU_MODE_OPTIONS[0];
-  const notices = pansouNotices(config.source.pansou.notices);
-  const servers = config.source.pansou.servers ?? [];
+  const notices = pansouNotices(source.pansou.notices);
+  const servers = source.pansou.servers ?? [];
   // 勾选清单：health 的 available_plugins 优先，读不到时退到本地已保存的白名单。
   const pluginsCatalog = pluginCatalog(pansouHealth.health?.embedded, embedded.plugins);
 
@@ -241,10 +253,10 @@ export function SourceSection() {
           <Button
             variant="ghost"
             size="sm"
-            disabled={detection.searchBusy}
-            onClick={() => void detection.runSearch()}
+            disabled={searchBusy}
+            onClick={() => void runSearch()}
           >
-            {detection.searchBusy ? (
+            {searchBusy ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <Radar className="h-3.5 w-3.5" />
@@ -268,16 +280,16 @@ export function SourceSection() {
       }
     >
       <div className="space-y-4">
-        {detection.searchNote ? (
+        {searchNote ? (
           <div className="rounded-md bg-line-soft/50 px-3 py-2 text-[12px] text-muted-ink">
-            {detection.searchNote}
+            {searchNote}
           </div>
         ) : null}
         <div className="rounded-md bg-line-soft/50 px-3 py-2.5">
           <SwitchField
             label="CloudSaver"
             description="需要服务器地址与账号；token 失效时自动重新登录。"
-            checked={config.source.cloudsaver.enable}
+            checked={source.cloudsaver.enable}
             onCheckedChange={(checked) =>
               updateSource("cloudsaver", "enable", checked)
             }
@@ -286,24 +298,24 @@ export function SourceSection() {
             <SourceTextField
               label="服务器"
               mono
-              value={config.source.cloudsaver.server}
+              value={source.cloudsaver.server}
               onChange={(next) => updateSource("cloudsaver", "server", next)}
             />
             <SourceTextField
               label="用户名"
-              value={config.source.cloudsaver.username}
+              value={source.cloudsaver.username}
               onChange={(next) => updateSource("cloudsaver", "username", next)}
             />
             <SourceTextField
               label="密码"
               secret
-              value={config.source.cloudsaver.password}
+              value={source.cloudsaver.password}
               onChange={(next) => updateSource("cloudsaver", "password", next)}
             />
             <SourceTextField
               label="Token"
               secret
-              value={config.source.cloudsaver.token}
+              value={source.cloudsaver.token}
               onChange={(next) => updateSource("cloudsaver", "token", next)}
             />
           </div>
@@ -312,7 +324,7 @@ export function SourceSection() {
           <SwitchField
             label="PanSou"
             description="按关键词返回夸克网盘分享；内置模式省掉独立服务，远程模式沿用现有 HTTP 适配器。"
-            checked={config.source.pansou.enable}
+            checked={source.pansou.enable}
             onCheckedChange={(checked) =>
               updateSource("pansou", "enable", checked)
             }
@@ -321,7 +333,7 @@ export function SourceSection() {
             <SourceTextField
               label="服务器"
               mono
-              value={config.source.pansou.server}
+              value={source.pansou.server}
               onChange={(next) => updateSource("pansou", "server", next)}
             />
             <Field>

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { memo, useRef, useState } from "react";
 import type { AppConfig } from "../lib/types";
 import { PageHeader } from "../components/PageHeader";
 import { useToast } from "../components/ToastProvider";
@@ -18,6 +18,19 @@ import { SourceSection } from "./settings/SourceSection";
 import { PansouHealthSection } from "./settings/PansouHealthSection";
 import { AccessSection } from "./settings/AccessSection";
 import type { SettingsSection } from "./settings/constants";
+
+// 分区无 props 且只经切片 selector 订阅 store；父页因保存态/导航重渲染时直接跳过。
+const MemoAppearanceSection = memo(AppearanceSection);
+const MemoCookieSection = memo(CookieSection);
+const MemoLogsSection = memo(LogsSection);
+const MemoTasksSection = memo(TasksSection);
+const MemoNotifySection = memo(NotifySection);
+const MemoDownloadSection = memo(DownloadSection);
+const MemoPluginsSection = memo(PluginsSection);
+const MemoMagicSection = memo(MagicSection);
+const MemoSourceSection = memo(SourceSection);
+const MemoPansouHealthSection = memo(PansouHealthSection);
+const MemoAccessSection = memo(AccessSection);
 
 type SettingsPageProps = {
   config: AppConfig;
@@ -98,17 +111,17 @@ export function SettingsPage({
         <div className="grid gap-4 lg:grid-cols-[172px_minmax(0,1fr)]">
           <SettingsNav section={section} onNavigate={go} />
           <div className="min-w-0 space-y-4">
-            <AppearanceSection />
-            <CookieSection />
-            <LogsSection />
-            <TasksSection />
-            <NotifySection />
-            <DownloadSection />
-            <PluginsSection />
-            <MagicSection />
-            <SourceSection />
-            <PansouHealthSection />
-            <AccessSection />
+            <MemoAppearanceSection />
+            <MemoCookieSection />
+            <MemoLogsSection />
+            <MemoTasksSection />
+            <MemoNotifySection />
+            <MemoDownloadSection />
+            <MemoPluginsSection />
+            <MemoMagicSection />
+            <MemoSourceSection />
+            <MemoPansouHealthSection />
+            <MemoAccessSection />
           </div>
         </div>
         <SaveBar dirty={dirty} saving={saving} onSave={() => void save()} />

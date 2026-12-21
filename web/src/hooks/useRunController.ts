@@ -9,8 +9,10 @@ import {
 } from "../lib/api";
 import type { RunView, Task, TasksPayload } from "../lib/types";
 import type { Notify } from "../components/ToastProvider";
+import { RunLogBuffer, type LogLine } from "../lib/runLogBuffer";
 
-const MAX_LOG_LINES = 2000;
+/** SSE 日志的合并发布间隔：把一阵连续输出压成一次 setState。 */
+const LOG_FLUSH_INTERVAL_MS = 60;
 
 type RunControllerParams = {
   notify: Notify;
@@ -24,13 +26,18 @@ export function useRunController({
   revalidate,
 }: RunControllerParams) {
   const [running, setRunning] = useState(false);
-  const [log, setLog] = useState<string[]>([]);
+  const [log, setLog] = useState<LogLine[]>([]);
   const [logLoading, setLogLoading] = useState(false);
-  const [logOpen, setLogOpen] = useState(false);
+  const [logOpen, setLogOpenState] = useState(false);
   const [dryRun, setDryRun] = useState(false);
   const [latestRun, setLatestRun] = useState<RunView | null>(null);
 
   const streamRef = useRef<EventSource | null>(null);
+  const bufferRef = useRef<RunLogBuffer | null>(null);
+  const logBuffer = (bufferRef.current ??= new RunLogBuffer());
+  const flushTimerRef = useRef<number | null>(null);
+  // state 要等渲染后才更新，SSE 回调和 openLog 都需要同步读弹窗状态。
+  const logOpenRef = useRef(false);
   // state 要等渲染后才更新，连点两下会同时通过 running 判断，用 ref 做同步锁。
   const runningRef = useRef(false);
   const lastRunRef = useRef<{
@@ -40,10 +47,47 @@ export function useRunController({
     sign?: boolean;
   }>({ indices: [], write: true });
 
+  const cancelFlush = useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+  }, []);
+
+  const flushLog = useCallback(() => {
+    cancelFlush();
+    const next = logBuffer.flush();
+    if (next) setLog(next);
+  }, [cancelFlush, logBuffer]);
+
+  const scheduleFlush = useCallback(() => {
+    // 弹窗关着时不发布，行继续留在 pending 里，打开时由 flushLog 一次放出。
+    if (flushTimerRef.current !== null || !logOpenRef.current) return;
+    flushTimerRef.current = window.setTimeout(() => {
+      flushTimerRef.current = null;
+      if (logOpenRef.current) flushLog();
+    }, LOG_FLUSH_INTERVAL_MS);
+  }, [flushLog]);
+
+  const setLogOpen = useCallback(
+    (open: boolean) => {
+      logOpenRef.current = open;
+      if (open) {
+        // 重新打开时立刻显示缓冲里尚未发布的全部行（含 running 时提前 return 的路径）。
+        flushLog();
+      } else {
+        cancelFlush();
+      }
+      setLogOpenState(open);
+    },
+    [cancelFlush, flushLog],
+  );
+
   const closeStream = useCallback(() => {
     streamRef.current?.close();
     streamRef.current = null;
-  }, []);
+    cancelFlush();
+  }, [cancelFlush]);
 
   const releaseRun = useCallback(() => {
     runningRef.current = false;
@@ -71,6 +115,7 @@ export function useRunController({
   const attach = useCallback(
     (id: string): boolean => {
       closeStream();
+      logBuffer.reset();
       setLog([]);
       runningRef.current = true;
       setRunning(true);
@@ -85,9 +130,13 @@ export function useRunController({
       }
       streamRef.current = source;
       source.onmessage = (event) => {
+        // 重复 attach 后旧连接即使还有排队事件，也不能写进新一轮的缓冲。
+        if (streamRef.current !== source) return;
         if (event.data === "[DONE]") {
+          // 先把定时器里攒着的行全部发布，再释放 running / 刷新任务。
+          flushLog();
           source.close();
-          if (streamRef.current === source) streamRef.current = null;
+          streamRef.current = null;
           releaseRun();
           void refreshTasks()
             .catch(() => undefined)
@@ -96,24 +145,34 @@ export function useRunController({
             });
           return;
         }
-        setLog((prev) =>
-          prev.length >= MAX_LOG_LINES
-            ? [...prev.slice(prev.length - MAX_LOG_LINES + 1), event.data]
-            : [...prev, event.data],
-        );
+        logBuffer.push(event.data);
+        scheduleFlush();
       };
       source.onerror = () => {
         // EventSource reconnects on its own with Last-Event-ID; only a closed
         // stream means it gave up (e.g. 401).
+        if (streamRef.current !== source) return;
         if (source.readyState === EventSource.CLOSED) {
-          if (streamRef.current === source) streamRef.current = null;
+          flushLog();
+          streamRef.current = null;
           releaseRun();
           revalidate();
         }
       };
       return true;
     },
-    [closeStream, loadLatest, notify, refreshTasks, releaseRun, revalidate],
+    [
+      closeStream,
+      flushLog,
+      loadLatest,
+      logBuffer,
+      notify,
+      refreshTasks,
+      releaseRun,
+      revalidate,
+      scheduleFlush,
+      setLogOpen,
+    ],
   );
 
   // 409 表示后端已经有一轮在跑：刷新任务并接管那轮的日志。
@@ -127,13 +186,15 @@ export function useRunController({
 
   const reset = useCallback(() => {
     closeStream();
+    logBuffer.reset();
+    logOpenRef.current = false;
     releaseRun();
     setLog([]);
     setLogLoading(false);
-    setLogOpen(false);
+    setLogOpenState(false);
     setDryRun(false);
     setLatestRun(null);
-  }, [closeStream, releaseRun]);
+  }, [closeStream, logBuffer, releaseRun]);
 
   const runTasks = useCallback(
     async (indices: number[], write: boolean) => {
@@ -211,7 +272,10 @@ export function useRunController({
 
   const openLog = useCallback(async () => {
     setLogOpen(true);
+    // running 时上面已经同步 flush 了缓冲，这里直接显示即可。
     if (runningRef.current) return;
+    closeStream();
+    logBuffer.reset();
     setLog([]);
     setLogLoading(true);
     try {
@@ -227,7 +291,10 @@ export function useRunController({
       // 已结束的运行没有 SSE 流可订阅，直接读落盘日志。
       const { lines } = await getRunLog(run.id);
       // 期间可能又起了新运行并接管了日志，别把它的输出覆盖掉。
-      if (!runningRef.current) setLog(lines);
+      if (!runningRef.current) {
+        logBuffer.replace(lines);
+        setLog(logBuffer.snapshot());
+      }
     } catch (cause) {
       if (!runningRef.current) {
         notify(cause instanceof Error ? cause.message : "读取运行记录失败", "error");
@@ -235,14 +302,9 @@ export function useRunController({
     } finally {
       setLogLoading(false);
     }
-  }, [attach, notify]);
+  }, [attach, closeStream, logBuffer, notify, setLogOpen]);
 
-  useEffect(
-    () => () => {
-      streamRef.current?.close();
-    },
-    [],
-  );
+  useEffect(() => () => closeStream(), [closeStream]);
 
   return {
     running,

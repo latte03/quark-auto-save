@@ -133,7 +133,6 @@ const DEFAULT_FILTERS: SearchFilters = {
  * 立刻按新条件重搜，省一次手动回车。
  */
 export function useSearchPage(searchReady: boolean) {
-  const [keyword, setKeyword] = useState("");
   const [submitted, setSubmitted] = useState("");
   const [filters, setFilters] = useState<SearchFilters>(DEFAULT_FILTERS);
   const runner = useSearchRunner();
@@ -152,12 +151,10 @@ export function useSearchPage(searchReady: boolean) {
     [reset, run, searchReady],
   );
 
-  /** 回车 / 点「搜索」。 */
+  /** 回车 / 点「搜索」。关键词草稿留在表单组件里，不再带动整页重渲染。 */
   const submit = useCallback(
-    (rawKeyword?: string) => {
-      search(rawKeyword ?? keyword, filters);
-    },
-    [filters, keyword, search],
+    (rawKeyword: string) => search(rawKeyword, filters),
+    [filters, search],
   );
 
   /** 筛选变更：更新界面状态；已经搜过就按新条件重搜。 */
@@ -213,8 +210,6 @@ export function useSearchPage(searchReady: boolean) {
   });
 
   return {
-    keyword,
-    setKeyword,
     submitted,
     filters,
     toggleCloudType,

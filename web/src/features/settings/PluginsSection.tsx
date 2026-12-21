@@ -9,7 +9,7 @@ import { SwitchField } from "../../components/SwitchField";
 import { PluginNumberField, PluginTextField } from "../../components/PluginField";
 import { PageSection } from "../../components/PageSection";
 import { isSecret, pluginFieldLabels } from "./constants";
-import { useSettings } from "./SettingsContext";
+import { useSettingsSelector } from "./SettingsContext";
 
 function fieldLabel(key: string) {
   return pluginFieldLabels[key] ?? key;
@@ -65,12 +65,23 @@ function PluginFields({
 }
 
 export function PluginsSection() {
-  const { config, updatePlugin, pluginStatus, detection } = useSettings();
+  const plugins = useSettingsSelector((value) => value.config.plugins);
+  const updatePlugin = useSettingsSelector((value) => value.updatePlugin);
+  const pluginStatus = useSettingsSelector((value) => value.pluginStatus);
+  const alistBusy = useSettingsSelector(
+    (value) => value.detection.alistBusy,
+  );
+  const alistNote = useSettingsSelector(
+    (value) => value.detection.alistNote,
+  );
+  const runAlist = useSettingsSelector(
+    (value) => value.detection.runAlist,
+  );
   const [openPlugin, setOpenPlugin] = useState<string | null>(
-    Object.keys(config.plugins)[0] ?? null,
+    Object.keys(plugins)[0] ?? null,
   );
 
-  const pluginNames = Object.keys(config.plugins);
+  const pluginNames = Object.keys(plugins);
   const activePlugins = pluginNames.filter((plugin) => pluginStatus[plugin]).length;
 
   return (
@@ -86,10 +97,10 @@ export function PluginsSection() {
           <Button
             variant="ghost"
             size="sm"
-            disabled={detection.alistBusy}
-            onClick={() => void detection.runAlist()}
+            disabled={alistBusy}
+            onClick={() => void runAlist()}
           >
-            {detection.alistBusy ? (
+            {alistBusy ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <Radar className="h-3.5 w-3.5" />
@@ -100,15 +111,15 @@ export function PluginsSection() {
       }
       bodyClassName="p-0"
     >
-      {detection.alistNote ? (
+      {alistNote ? (
         <div className="bg-line-soft/50 px-4 py-2 text-[12px] text-muted-ink">
-          {detection.alistNote}
+          {alistNote}
         </div>
       ) : null}
       <div className="divide-y divide-line-soft">
         {pluginNames.map((plugin) => {
           const open = openPlugin === plugin;
-          const values = config.plugins[plugin] ?? {};
+          const values = plugins[plugin] ?? {};
           return (
             <div key={plugin}>
               <button

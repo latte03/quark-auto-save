@@ -585,6 +585,63 @@ func (c *Client) LsDir(pdirFID string) ([]ShareFile, error) {
 	return out, nil
 }
 
+// LsDirEach walks a directory page by page in the same order as LsDir and
+// offers each entry to visit. Returning false from visit stops the walk before
+// the next entry is consumed or another page is requested. more reports
+// whether entries already known from the current page or its metadata remain.
+// It is only a reason to stop early (for example, a caller's scan budget), not
+// a complete directory listing: when the API omits the total, stopping on the
+// last entry of a full page cannot know whether another page exists without
+// making an extra request, so more is false in that case.
+func (c *Client) LsDirEach(pdirFID string, visit func(ShareFile) bool) (more bool, err error) {
+	if visit == nil {
+		return false, fmt.Errorf("ls walk: nil visitor")
+	}
+	seen := 0
+	for page := 1; page <= 500; page++ {
+		params := url.Values{
+			"pr":                   {"ucpro"},
+			"fr":                   {"pc"},
+			"uc_param_str":         {""},
+			"pdir_fid":             {pdirFID},
+			"_page":                {strconv.Itoa(page)},
+			"_size":                {"50"},
+			"_fetch_total":         {"1"},
+			"_fetch_sub_dirs":      {"0"},
+			"_sort":                {"file_type:asc,updated_at:desc"},
+			"_fetch_full_path":     {"0"},
+			"fetch_all_file":       {"1"},
+			"fetch_risk_file_name": {"1"},
+		}
+		env, raw, err := c.request(http.MethodGet, c.baseURL+"/1/clouddrive/file/sort", params, nil)
+		if err != nil {
+			return false, err
+		}
+		if env.Code != 0 {
+			return false, apiErr("ls", env, raw)
+		}
+		var data struct {
+			List []ShareFile `json:"list"`
+		}
+		if err := json.Unmarshal(env.Data, &data); err != nil {
+			return false, fmt.Errorf("ls decode: %w", err)
+		}
+		if len(data.List) == 0 {
+			return false, nil
+		}
+		for index, entry := range data.List {
+			seen++
+			if !visit(entry) {
+				return index+1 < len(data.List) || env.Metadata.Total > seen, nil
+			}
+		}
+		if env.Metadata.Total > 0 && seen >= env.Metadata.Total {
+			return false, nil
+		}
+	}
+	return false, nil
+}
+
 func (c *Client) Rename(fid, fileName string) error {
 	params := url.Values{"pr": {"ucpro"}, "fr": {"pc"}, "uc_param_str": {""}}
 	env, raw, err := c.request(http.MethodPost, c.baseURL+"/1/clouddrive/file/rename", params, map[string]string{

@@ -47,6 +47,11 @@ var pansouHooks = pansouBridgeHooks{
 	health: pansoubridge.Health,
 }
 
+// sourceSearchContext 是 searchEmbedded 走 source 包（CloudSaver / 远程 PanSou
+// 回退）的调用面。抽成变量与 pansouHooks 同理：单测可注入可控阻塞的假实现，
+// 稳定验证并行、合并与回退顺序，不依赖真实网络或计时。
+var sourceSearchContext = source.SearchContext
+
 // 内置默认档位，与 defaultSources() 里的 embedded 默认值、与 pansoubridge 的
 // 内置默认保持一致。老配置缺 embedded 这些键时由这里兜底，不需要报错。
 const (
@@ -253,18 +258,30 @@ func (s *Server) searchPansouBridge(ctx context.Context, keyword string, query s
 // searchEmbedded 组合内置 pansou 与 CloudSaver：CloudSaver 仍走 source 包，
 // 两路结果用 source.MergeResults 合并（与远程模式同序同形，前端不用分支）。
 func (s *Server) searchEmbedded(ctx context.Context, keyword string, query source.QueryOptions, options source.Options, cloudReady bool) ([]source.Result, []string) {
-	var messages []string
-	var cloudResults []source.Result
-
-	if cloudReady {
-		cloudOnly := options
-		cloudOnly.PanSou.Enable = false
-		items, notes, token := source.SearchContext(ctx, keyword, query, cloudOnly)
-		s.persistSourceToken(token)
-		cloudResults = items
-		messages = append(messages, notes...)
+	type cloudOutcome struct {
+		results []source.Result
+		notes   []string
+		token   string
 	}
 
+	var messages []string
+	var cloudResults []source.Result
+	var cloudCh chan cloudOutcome
+
+	if cloudReady {
+		// 缓冲 1：主 goroutine 收集后即便已提前返回，子 goroutine 的写入也不会阻塞，
+		// ctx 取消时也能正常退出。两路结果仍由主 goroutine 按固定顺序合并。
+		cloudCh = make(chan cloudOutcome, 1)
+		go func() {
+			cloudOnly := options
+			cloudOnly.PanSou.Enable = false
+			items, notes, token := sourceSearchContext(ctx, keyword, query, cloudOnly)
+			cloudCh <- cloudOutcome{results: items, notes: notes, token: token}
+		}()
+	}
+
+	var fallbackToken string
+	fallbackCalled := false
 	results, err := s.searchPansouBridge(ctx, keyword, query)
 	if err != nil {
 		messages = append(messages, "内置 PanSou: "+err.Error())
@@ -273,12 +290,25 @@ func (s *Server) searchEmbedded(ctx context.Context, keyword string, query sourc
 		if len(options.PanSou.Endpoints()) > 0 {
 			remoteOnly := options
 			remoteOnly.CloudSaver.Enable = false
-			items, notes, token := source.SearchContext(ctx, keyword, query, remoteOnly)
-			s.persistSourceToken(token)
+			items, notes, token := sourceSearchContext(ctx, keyword, query, remoteOnly)
+			fallbackCalled = true
+			fallbackToken = token
 			results = items
 			messages = append(messages, "内置 PanSou 本次失败，已回退远程实例")
 			messages = append(messages, notes...)
 		}
+	}
+
+	if cloudCh != nil {
+		cloud := <-cloudCh
+		// token 仍由主 goroutine 落库，且保持原有先后：CloudSaver 先、远程回退后。
+		s.persistSourceToken(cloud.token)
+		cloudResults = cloud.results
+		// CloudSaver 的 notes 始终排在 PanSou 侧 notes / 失败回退提示之前。
+		messages = append(append([]string(nil), cloud.notes...), messages...)
+	}
+	if fallbackCalled {
+		s.persistSourceToken(fallbackToken)
 	}
 	return source.MergeResults([][]source.Result{cloudResults, results}), messages
 }
@@ -352,7 +382,7 @@ type verifyOutcome struct {
 // verifyAvailable 报告当前是否有任何可用的校验器：夸克 Cookie，或已就绪的内置
 // pansou（非夸克链接的兜底校验）。它不触发任何上游请求。
 func (s *Server) verifyAvailable(cfg source.PanSouConfig) bool {
-	if len(s.store.Snapshot().Cookies) > 0 {
+	if len(s.store.Cookies()) > 0 {
 		return true
 	}
 	return s.resolvePansouMode(cfg) == source.PanSouModeEmbedded
@@ -618,7 +648,7 @@ func (s *Server) handleLinksCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg := s.store.Snapshot().Sources.PanSou
+	cfg := s.store.Sources().PanSou
 	if s.resolvePansouMode(cfg) != source.PanSouModeEmbedded {
 		writeError(w, http.StatusServiceUnavailable, s.linksCheckUnavailableMessage(cfg))
 		return
@@ -692,7 +722,7 @@ func (s *Server) linksCheckUnavailableMessage(cfg source.PanSouConfig) string {
 // handlePansouHealth 暴露内置/远程的 liveness。探测失败一律是 200 + reachable=false，
 // 用 5xx 表达"搜索源挂了"只会把控制台自己的健康检查一起拖红。
 func (s *Server) handlePansouHealth(w http.ResponseWriter, r *http.Request) {
-	cfg := s.store.Snapshot().Sources.PanSou
+	cfg := s.store.Sources().PanSou
 	mode := cfg.ModeOrDefault()
 	data := map[string]any{"mode": mode, "reachable": false}
 

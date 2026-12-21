@@ -256,7 +256,7 @@ func (s *Server) handleQuarkQRStatus(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
 		}
-		cookies := s.store.Snapshot().Cookies
+		cookies := s.store.Cookies()
 		if len(cookies) == 0 {
 			cookies = []string{cookie}
 		} else {
@@ -294,7 +294,7 @@ func (s *Server) handleQuarkQRStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleQuarkAccount(w http.ResponseWriter, r *http.Request) {
-	cookies := s.store.Snapshot().Cookies
+	cookies := s.store.Cookies()
 	if len(cookies) == 0 {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success": true,

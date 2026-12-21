@@ -385,6 +385,10 @@ func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath 
 	for i, file := range dirFiles {
 		dirNames[i] = file.FileName
 	}
+	dirIndex := NewNameIndex(dirNames)
+	// Numbering checks may revisit the same destination subdirectory for many
+	// files in this listing; keep its name index with the cached entries.
+	subdirIndexes := map[string]*NameIndex{}
 
 	tree.SetRoot(&TreeNode{ID: pdirFID, Name: savepath, Data: NodeData{IsDir: true}})
 	root := tree.Root()
@@ -403,6 +407,7 @@ func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath 
 			return "", err
 		}
 		dirFiles, dirNames = dropDirEntry(dirFiles, dirNames, removed)
+		dirIndex = NewNameIndex(dirNames)
 		return "", nil
 	}
 	for _, item := range shareFiles {
@@ -423,7 +428,7 @@ func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath 
 			r.matchedLeaves++
 		}
 		if matched {
-			existing := magic.Exists(shareFile.FileName, dirNames, task.IgnoreExtension && !shareFile.Dir)
+			existing := magic.ExistsIndex(dirIndex, shareFile.FileName, task.IgnoreExtension && !shareFile.Dir)
 			if existing != "" && task.Resave && !shareFile.Dir {
 				// The original name is already there: replace it, then plan the
 				// leaf as if the destination were empty.
@@ -443,7 +448,7 @@ func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath 
 					// The final name is what the destination actually holds, and
 					// it is the check that blocks an upgrade of an episode that
 					// is already there under its renamed form.
-					kept := magic.Exists(nameRe, dirNames, task.IgnoreExtension)
+					kept := magic.ExistsIndex(dirIndex, nameRe, task.IgnoreExtension)
 					subFull := ""
 					if kept == "" && !reIPlus.MatchString(nameRe) {
 						if subdir, base, ok := SplitRenamedName(nameRe); ok && subdir != "" {
@@ -460,14 +465,20 @@ func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath 
 							for i, entry := range entries {
 								names[i] = entry.FileName
 							}
-							kept = magic.Exists(base, names, task.IgnoreExtension)
+							subIndex := subdirIndexes[subFull]
+							if subIndex == nil {
+								subIndex = NewNameIndex(names)
+								subdirIndexes[subFull] = subIndex
+							}
+							kept = magic.ExistsIndex(subIndex, base, task.IgnoreExtension)
 							if kept != "" && task.Resave && !shareFile.Dir {
 								removed, err := r.resaveFile(entries, kept)
 								if err != nil {
 									return nil, err
 								}
-								entries, _ = dropDirEntry(entries, names, removed)
+								entries, names = dropDirEntry(entries, names, removed)
 								r.subdirFiles[subFull] = entries
+								subdirIndexes[subFull] = NewNameIndex(names)
 								kept = ""
 							}
 							if kept != "" {
@@ -796,6 +807,13 @@ func (r *Runner) addNode(parent *TreeNode, name, id string, data NodeData) {
 
 func (r *Runner) doRename(tree *Tree) {
 	placed := map[string]bool{}
+	type targetState struct {
+		// occupied counts names currently in the target directory. Counting
+		// instead of a bool keeps a pre-existing copy with the same name as a
+		// moved file intact when that moved file is renamed.
+		occupied map[string]int
+	}
+	targets := map[string]*targetState{}
 	for _, child := range tree.root.Children {
 		file := child.Data
 		if file.IsDir {
@@ -836,6 +854,7 @@ func (r *Runner) doRename(tree *Tree) {
 		}
 
 		targetFID := ""
+		var target *targetState
 		if subdir != "" {
 			if placed[subdir+"/"+name] {
 				r.logf("      ↑ 本次运行已放入 %s/%s，跳过该项", subdir, name)
@@ -848,13 +867,28 @@ func (r *Runner) doRename(tree *Tree) {
 				keep(file.FileName)
 				continue
 			}
-			entries, err := r.api.LsDir(targetFID)
-			if err != nil {
-				r.logf("      ↑ 读取子目录失败，跳过该项：%v", err)
-				keep(file.FileName)
-				continue
+			// Each target is listed once for this rename pass. Do not reuse the
+			// planning-time r.subdirFiles snapshot here: SaveFile runs between
+			// planning and rename and can leave a same-named file in the target
+			// (pinned by TestRenameWithSlashSkipsWhenTargetExists).
+			full := normalizePath(savepath + "/" + subdir)
+			target = targets[full]
+			if target == nil {
+				entries, err := r.api.LsDir(targetFID)
+				if err != nil {
+					// Do not memoize a failed listing: the next file gets the
+					// same retry chance the per-file implementation had.
+					r.logf("      ↑ 读取子目录失败，跳过该项：%v", err)
+					keep(file.FileName)
+					continue
+				}
+				target = &targetState{occupied: map[string]int{}}
+				for _, entry := range entries {
+					target.occupied[entry.FileName]++
+				}
+				targets[full] = target
 			}
-			if findEntry(entries, name) != "" {
+			if target.occupied[name] > 0 {
 				r.logf("      ↑ 子目录已有同名文件 %q，跳过（保留原文件，不覆盖）", name)
 				keep(file.FileName)
 				continue
@@ -864,6 +898,9 @@ func (r *Runner) doRename(tree *Tree) {
 				keep(file.FileName)
 				continue
 			}
+			// The moved file now sits in the target under its old name until
+			// Rename either succeeds or leaves it there.
+			target.occupied[file.FileName]++
 		}
 		if err := r.api.Rename(file.FID, name); err != nil {
 			r.logf("      ↑ 失败，%v", err)
@@ -875,6 +912,11 @@ func (r *Runner) doRename(tree *Tree) {
 				keep(file.FileName)
 			}
 		} else if subdir != "" {
+			target.occupied[file.FileName]--
+			if target.occupied[file.FileName] <= 0 {
+				delete(target.occupied, file.FileName)
+			}
+			target.occupied[name]++
 			keep(subdir + "/" + name)
 			placed[subdir+"/"+name] = true
 		}

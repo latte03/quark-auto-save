@@ -119,6 +119,9 @@ export default function App() {
     /** 盘搜结果的预填：只有 shareurl / taskname。 */
     seed?: TaskSeed;
   }>({ open: false, task: null });
+  // 两个 lazy 弹窗首次打开后才挂载；置位后即使关闭也留在树上（保留关闭动画与表单状态）。
+  const [taskSheetMounted, setTaskSheetMounted] = useState(false);
+  const [runLogMounted, setRunLogMounted] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Task | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -212,6 +215,8 @@ export default function App() {
     resetRuns();
     clearTasks();
     clearConfig();
+    setTaskSheetMounted(false);
+    setRunLogMounted(false);
     setTaskSheet({ open: false, task: null });
     setDeleteTarget(null);
     setDeleting(false);
@@ -220,6 +225,16 @@ export default function App() {
     setTaskFilter("all");
     setQuery("");
   }, [clearConfig, clearTasks, resetRoute, resetRuns, session?.authenticated]);
+
+  // 打开当帧就直接渲染（不必等 effect），之后由 mounted 标记保持挂载。
+  const taskSheetVisible = taskSheetMounted || taskSheet.open;
+  const runLogVisible = runLogMounted || runs.logOpen;
+  useEffect(() => {
+    if (taskSheet.open) setTaskSheetMounted(true);
+  }, [taskSheet.open]);
+  useEffect(() => {
+    if (runs.logOpen) setRunLogMounted(true);
+  }, [runs.logOpen]);
 
   useEffect(() => {
     const el = contentRef.current;
@@ -497,46 +512,50 @@ export default function App() {
           </SidebarInset>
         </SidebarProvider>
 
-        <Suspense fallback={null}>
-          <TaskSheet
-            open={taskSheet.open}
-            onOpenChange={(open) =>
-              // 关掉面板就丢掉预填，下次「新建任务」仍是干净的空表单。
-              setTaskSheet((prev) => ({
-                open,
-                task: open ? prev.task : null,
-                autoSearch: open ? prev.autoSearch : undefined,
-                seed: open ? prev.seed : undefined,
-              }))
-            }
-            task={taskSheet.task}
-            seed={taskSheet.seed}
-            magicRegex={config?.magic_regex ?? []}
-            pluginDefaults={taskStore.pluginDefaults}
-            searchReady={searchReady}
-            onOpenSettings={() => {
-              setTaskSheet({ open: false, task: null });
-              navigateHash("settings");
-            }}
-            onSave={handleSave}
-            onTry={runInline}
-            onDelete={handleDelete}
-            onArchive={archiveTask}
-            initialSearch={taskSheet.autoSearch}
-          />
-        </Suspense>
+        {taskSheetVisible ? (
+          <Suspense fallback={null}>
+            <TaskSheet
+              open={taskSheet.open}
+              onOpenChange={(open) =>
+                // 关掉面板就丢掉预填，下次「新建任务」仍是干净的空表单。
+                setTaskSheet((prev) => ({
+                  open,
+                  task: open ? prev.task : null,
+                  autoSearch: open ? prev.autoSearch : undefined,
+                  seed: open ? prev.seed : undefined,
+                }))
+              }
+              task={taskSheet.task}
+              seed={taskSheet.seed}
+              magicRegex={config?.magic_regex ?? []}
+              pluginDefaults={taskStore.pluginDefaults}
+              searchReady={searchReady}
+              onOpenSettings={() => {
+                setTaskSheet({ open: false, task: null });
+                navigateHash("settings");
+              }}
+              onSave={handleSave}
+              onTry={runInline}
+              onDelete={handleDelete}
+              onArchive={archiveTask}
+              initialSearch={taskSheet.autoSearch}
+            />
+          </Suspense>
+        ) : null}
 
-        <Suspense fallback={null}>
-          <RunLogDialog
-            open={runs.logOpen}
-            onOpenChange={runs.setLogOpen}
-            lines={runs.log}
-            loading={runs.logLoading}
-            running={runs.running}
-            dry={runs.dryRun || runs.latestRun?.dry}
-            onRunAgain={runs.rerun}
-          />
-        </Suspense>
+        {runLogVisible ? (
+          <Suspense fallback={null}>
+            <RunLogDialog
+              open={runs.logOpen}
+              onOpenChange={runs.setLogOpen}
+              lines={runs.log}
+              loading={runs.logLoading}
+              running={runs.running}
+              dry={runs.dryRun || runs.latestRun?.dry}
+              onRunAgain={runs.rerun}
+            />
+          </Suspense>
+        ) : null}
 
         <DeleteTaskDialog
           target={deleteTarget}

@@ -36,6 +36,8 @@ const itemStateVariants: Record<
 };
 
 export function DownloadQueue() {
+  const [showFinished, setShowFinished] = useState(false);
+  const [expanded, setExpanded] = useState<string[]>([]);
   const {
     jobs,
     details,
@@ -50,9 +52,7 @@ export function DownloadQueue() {
     resume,
     cancel,
     clearFinished,
-  } = useDownloadQueue();
-  const [showFinished, setShowFinished] = useState(false);
-  const [expanded, setExpanded] = useState<string[]>([]);
+  } = useDownloadQueue(expanded, showFinished);
 
   if (jobs.length === 0) return null;
 

@@ -6,6 +6,10 @@ import {
   pauseDownload,
   resumeDownload,
 } from "../../lib/api";
+import {
+  mergeDownloadDetails,
+  sameDownloadJobs,
+} from "../../lib/liveSnapshots";
 import type { DownloadItem, DownloadJob } from "../../lib/types";
 import { useToast } from "../../components/ToastProvider";
 
@@ -16,15 +20,34 @@ function isActive(job: DownloadJob) {
   return job.status === "queued" || job.status === "running";
 }
 
-export function useDownloadQueue() {
+function shownInActiveSection(job: DownloadJob) {
+  return (
+    job.status === "queued" ||
+    job.status === "running" ||
+    job.status === "paused"
+  );
+}
+
+export function useDownloadQueue(
+  openDetailIds: readonly string[] = [],
+  showFinished = false,
+) {
   const notify = useToast();
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   /** 仅 `?detail=1` 才有的逐文件明细，按 job id 缓存，轮询不会冲掉。 */
   const [details, setDetails] = useState<Record<string, DownloadItem[]>>({});
   const [detailBusy, setDetailBusy] = useState<Record<string, boolean>>({});
   const requestSeq = useRef(0);
-  // 展开过明细之后，轮询就带上 `?detail=1`，让逐文件状态跟着动。
-  const wantDetail = useRef(false);
+  // 只有当前确实有展开且可见的明细面板时，轮询才带 `?detail=1`。
+  const hasOpenDetail =
+    openDetailIds.length > 0 &&
+    jobs.some(
+      (job) =>
+        openDetailIds.includes(job.id) &&
+        (showFinished || shownInActiveSection(job)),
+    );
+  const detailOpenRef = useRef(false);
+  detailOpenRef.current = hasOpenDetail;
 
   const activeJobs = jobs.filter(
     (job) =>
@@ -48,21 +71,16 @@ export function useDownloadQueue() {
 
   // 只接受最新一次请求的结果，避免慢响应把新状态（如暂停/继续）覆盖回去；
   // 请求失败或被更新请求取代时返回 null，保留上一次的队列。
-  const load = useCallback(async () => {
+  const load = useCallback(async (forceDetail = false) => {
     const requestId = ++requestSeq.current;
+    const withDetail = forceDetail || detailOpenRef.current;
     try {
-      const result = await getDownloads(wantDetail.current);
+      const result = await getDownloads(withDetail);
       if (requestId !== requestSeq.current) return null;
       const next = result.jobs ?? [];
-      setJobs(next);
-      if (wantDetail.current) {
-        setDetails((prev) => {
-          const merged = { ...prev };
-          for (const job of next) {
-            if (job.items) merged[job.id] = job.items;
-          }
-          return merged;
-        });
+      setJobs((prev) => (sameDownloadJobs(prev, next) ? prev : next));
+      if (withDetail) {
+        setDetails((prev) => mergeDownloadDetails(prev, next));
       }
       return next;
     } catch {
@@ -71,22 +89,63 @@ export function useDownloadQueue() {
   }, []);
 
   // Poll fast while a job is running so the progress bar and speed move,
-  // and back off once the queue is idle.
+  // and back off once the queue is idle. Hidden tabs pause; returning to the
+  // tab pulls immediately before resuming the serial timeout chain.
   useEffect(() => {
     let timer = 0;
     let stopped = false;
-    const tick = async () => {
-      const next = await load();
-      if (stopped) return;
-      const active = (next ?? []).some(isActive);
-      timer = window.setTimeout(tick, active ? ACTIVE_POLL_MS : IDLE_POLL_MS);
+    let ticking = false;
+    let pullAgain = false;
+    const hidden = () => document.visibilityState === "hidden";
+    const clearTimer = () => {
+      if (!timer) return;
+      window.clearTimeout(timer);
+      timer = 0;
     };
+    const tick = async () => {
+      clearTimer();
+      if (stopped || hidden()) return;
+      if (ticking) {
+        pullAgain = true;
+        return;
+      }
+      ticking = true;
+      let next: DownloadJob[] | null = null;
+      try {
+        do {
+          pullAgain = false;
+          next = await load();
+        } while (
+          pullAgain &&
+          !stopped &&
+          !hidden()
+        );
+      } finally {
+        ticking = false;
+      }
+      if (stopped || hidden()) return;
+      const active = (next ?? []).some(isActive);
+      timer = window.setTimeout(
+        () => void tick(),
+        active ? ACTIVE_POLL_MS : IDLE_POLL_MS,
+      );
+    };
+    const onVisibility = () => {
+      if (hidden()) {
+        clearTimer();
+        return;
+      }
+      void tick();
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
     void tick();
     return () => {
       stopped = true;
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
       // 卸载后仍在飞的请求不再落状态。
       requestSeq.current += 1;
-      window.clearTimeout(timer);
     };
   }, [load]);
 
@@ -117,11 +176,16 @@ export function useDownloadQueue() {
    */
   const loadDetail = useCallback(
     async (id: string) => {
-      wantDetail.current = true;
-      setDetailBusy((prev) => ({ ...prev, [id]: true }));
-      await load();
-      setDetails((prev) => ({ ...prev, [id]: prev[id] ?? [] }));
-      setDetailBusy((prev) => ({ ...prev, [id]: false }));
+      setDetailBusy((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
+      // 展开动作发生在 render 提交之前，强制本次明细请求带 detail=1。
+      await load(true);
+      setDetails((prev) => (prev[id] ? prev : { ...prev, [id]: [] }));
+      setDetailBusy((prev) => {
+        if (!prev[id]) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
     },
     [load],
   );

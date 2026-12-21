@@ -10,6 +10,7 @@ import {
   Wrench,
 } from "lucide-react";
 import type { Task } from "../lib/types";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import { cn } from "../lib/utils";
 import { Badge } from "./ui/badge";
 import { TaskStatusBadge } from "./TaskStatusBadge";
@@ -141,10 +142,12 @@ export function TaskTable({
   onArchive,
   className,
 }: TaskTableProps) {
+  const desktop = useMediaQuery("(min-width: 768px)");
   return (
     <div className={cn(className)}>
-      {/* 宽屏表格 */}
-      <div className="hidden overflow-x-auto md:block">
+      {desktop ? (
+        /* 宽屏表格：只挂载命中的一套，CSS 隐藏会让两套都留在 fiber/DOM 中。 */
+        <div className="overflow-x-auto">
         <table
           className="w-full min-w-[860px] border-collapse text-left"
           aria-label="任务列表"
@@ -388,10 +391,10 @@ export function TaskTable({
             })}
           </tbody>
         </table>
-      </div>
-
-      {/* 窄屏卡片 */}
-      <div className="divide-y divide-line-soft md:hidden">
+        </div>
+      ) : (
+        /* 窄屏卡片 */
+        <div className="divide-y divide-line-soft">
         {tasks.map((task) => (
           <div
             key={task.index ?? task.taskname}
@@ -490,7 +493,8 @@ export function TaskTable({
             </div>
           </div>
         ))}
-      </div>
+        </div>
+      )}
     </div>
   );
 }

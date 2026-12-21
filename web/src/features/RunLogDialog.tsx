@@ -12,6 +12,7 @@ import {
 } from "../components/ui/dialog";
 import { Badge } from "../components/ui/badge";
 import { canCopyText } from "../lib/clipboard";
+import type { LogLine } from "../lib/runLogBuffer";
 
 function lineClass(line: string) {
   if (line.includes("❌") || line.includes("失败") || line.includes("失效")) {
@@ -45,7 +46,7 @@ export function RunLogDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  lines: string[];
+  lines: readonly LogLine[];
   error?: string;
   loading?: boolean;
   running: boolean;
@@ -80,7 +81,7 @@ export function RunLogDialog({
   const copyAll = async () => {
     if (!canCopy) return;
     try {
-      await navigator.clipboard.writeText(lines.join("\n"));
+      await navigator.clipboard.writeText(lines.map((line) => line.text).join("\n"));
     } catch {
       return;
     }
@@ -151,9 +152,9 @@ export function RunLogDialog({
                 )}
               </div>
             ) : (
-              lines.map((line, index) => (
-                <div key={`${index}-${line.slice(0, 12)}`} className={lineClass(line)}>
-                  {line || "\u00a0"}
+              lines.map((line) => (
+                <div key={line.id} className={lineClass(line.text)}>
+                  {line.text || "\u00a0"}
                 </div>
               ))
             )}

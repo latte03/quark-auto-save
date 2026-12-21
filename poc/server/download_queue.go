@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,23 @@ const (
 	itemDone    = "done"
 	itemSkipped = "skipped"
 	itemFailed  = "failed"
+
+	// downloadHistoryWindow is the number of finished batches kept for the UI.
+	// Active batches never count against it.
+	downloadHistoryWindow = 20
+
+	// execute clamps one batch to this many files at once. A segmented file may
+	// open segmentCountLarge Range workers, so this bounds both active and idle
+	// connections while leaving the download scheduling untouched.
+	downloadMaxConcurrentFiles = 8
+	// Batches are downloaded by a small pool of workers; each worker runs one
+	// batch and a batch keeps its own per-file concurrency above. Two workers
+	// avoid a second task waiting behind a paused/slow one without flooding the
+	// NAS uplink. QAS_DOWNLOAD_WORKERS can tune it (1 restores serial batches).
+	defaultDownloadWorkers = 2
+	maxDownloadWorkers     = 8
+	downloadWorkersEnv     = "QAS_DOWNLOAD_WORKERS"
+	downloadMaxIdleConns   = downloadMaxConcurrentFiles * segmentCountLarge * defaultDownloadWorkers
 )
 
 // downloadItemView is one file of a batch, only returned in the detailed view.
@@ -134,6 +152,8 @@ type downloadQueue struct {
 	queue  chan *downloadJob
 	logger *log.Logger
 	http   *http.Client
+	// workers is the size of the batch-level pool created at startup.
+	workers int
 
 	// inflight holds the dedup key (see fileKey) of every file a transfer is
 	// writing right now, whichever batch owns it; guarded by mu. Without it a
@@ -156,19 +176,58 @@ type downloadQueue struct {
 }
 
 func newDownloadQueue(logger *log.Logger) *downloadQueue {
+	return newDownloadQueueWithWorkers(logger, configuredDownloadWorkers())
+}
+
+// newDownloadQueueWithWorkers builds a queue with a bounded batch-level worker
+// pool. Each worker picks one runnable batch at a time, so paused/queued batches
+// never hold a slot; within a batch execute() still bounds file concurrency and
+// fetchSegmented() its Range concurrency (all existing knobs unchanged).
+func newDownloadQueueWithWorkers(logger *log.Logger, workers int) *downloadQueue {
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > maxDownloadWorkers {
+		workers = maxDownloadWorkers
+	}
 	queue := &downloadQueue{
-		jobs:   map[string]*downloadJob{},
-		queue:  make(chan *downloadJob, 32),
-		logger: logger,
+		jobs:    map[string]*downloadJob{},
+		queue:   make(chan *downloadJob, 32),
+		logger:  logger,
+		workers: workers,
 		http: &http.Client{
 			Transport: &http.Transport{
 				ResponseHeaderTimeout: 30 * time.Second,
 				IdleConnTimeout:       90 * time.Second,
+				// Keep enough idle sockets for the next bounded Range wave of a
+				// full-concurrency batch, without letting the pool grow unbounded.
+				MaxIdleConns:        downloadMaxIdleConns,
+				MaxIdleConnsPerHost: downloadMaxIdleConns,
 			},
 		},
 	}
-	go queue.worker()
+	for worker := 0; worker < workers; worker++ {
+		go queue.worker()
+	}
 	return queue
+}
+
+// configuredDownloadWorkers reads QAS_DOWNLOAD_WORKERS. Missing, malformed or
+// out-of-range values fall back to the safe default; the upper bound keeps a
+// misconfiguration from spawning an unbounded pool.
+func configuredDownloadWorkers() int {
+	raw := strings.TrimSpace(os.Getenv(downloadWorkersEnv))
+	if raw == "" {
+		return defaultDownloadWorkers
+	}
+	workers, err := strconv.Atoi(raw)
+	if err != nil || workers < 1 {
+		return defaultDownloadWorkers
+	}
+	if workers > maxDownloadWorkers {
+		return maxDownloadWorkers
+	}
+	return workers
 }
 
 func (q *downloadQueue) Enqueue(job *downloadJob) string {
@@ -430,26 +489,6 @@ func (q *downloadQueue) releaseFile(key string) {
 	q.mu.Unlock()
 }
 
-// releaseJobKeys forgets every reservation of one batch once the worker is done
-// with it, so a reservation that a failed transfer forgot cannot block a file
-// for the rest of the process.
-func (q *downloadQueue) releaseJobKeys(job *downloadJob) {
-	job.mu.Lock()
-	root := job.Root
-	items := make([]downloadItem, 0, len(job.Items)+len(job.pendingItems))
-	items = append(items, job.Items...)
-	items = append(items, job.pendingItems...)
-	job.mu.Unlock()
-
-	q.mu.Lock()
-	for _, item := range items {
-		if key, ok := fileKey(root, item.RelPath); ok {
-			delete(q.inflight, key)
-		}
-	}
-	q.mu.Unlock()
-}
-
 // batchBytes sums the sizes of a batch; a single unknown size makes the total
 // unknown, because the UI divides by it to show progress.
 func batchBytes(items []downloadItem) int64 {
@@ -584,24 +623,30 @@ func (q *downloadQueue) Cancel(id string) bool {
 	if status != "running" {
 		job.markFinished("canceled")
 		q.finishJob(job, "canceled")
+		// A queued batch canceled before the worker picks it never reaches
+		// drain's retire call. Enter the same terminal history path here.
+		q.retire(job)
 	}
 	q.persistSoon()
 	return true
 }
 
 func (q *downloadQueue) worker() {
-	for job := range q.queue {
+	for token := range q.queue {
 		// The waking batch only says "something may be runnable": which batch
 		// actually runs is decided from the queue state, because a higher
 		// priority batch may have arrived while this one waited.
-		job.inQueue.Store(false)
+		if token != nil {
+			token.inQueue.Store(false)
+		}
 		q.drain()
 	}
 }
 
-// drain starts waiting batches one after another, always choosing the highest
-// priority (then the oldest) one, until nothing is left to start. One batch at a
-// time is preserved: this loop is the only caller of run().
+// drain runs batches chosen from the shared queue until nothing is runnable.
+// Every worker runs its own drain loop; nextQueuedJob() claims the chosen batch
+// atomically so two workers can never own the same batch. A paused or queued
+// batch is not runnable and never holds up the batches behind it.
 func (q *downloadQueue) drain() {
 	for {
 		job := q.nextQueuedJob()
@@ -609,53 +654,72 @@ func (q *downloadQueue) drain() {
 			return
 		}
 		q.run(job)
-		// Every transfer of the batch has returned by now, so the reservations
-		// it held can be released as a whole.
-		q.releaseJobKeys(job)
+		// Per-transfer defers release each file reservation before wait.Wait()
+		// returns; do not bulk-delete here, because another worker may already
+		// have picked this yielded batch again and claimed one of its files.
 		q.persistSoon()
 		q.retire(job)
 	}
 }
 
-// nextQueuedJob claims the batch the worker should run next: highest priority
-// first, enqueue order inside one priority. It returns nil when nothing waits.
+// nextQueuedJob atomically claims the best runnable batch: highest priority
+// first, enqueue order inside one priority. Claiming sets processing while
+// holding q.mu, so a second worker sees the batch as owned and cannot run it.
+// Paused, running, canceled and already-owned batches are skipped.
 func (q *downloadQueue) nextQueuedJob() *downloadJob {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	var best *downloadJob
-	bestRank := 0
-	for _, id := range q.order {
-		job, ok := q.jobs[id]
-		if !ok || job.currentStatus() != "queued" {
+	for {
+		var best *downloadJob
+		bestRank := 0
+		for _, id := range q.order {
+			job, ok := q.jobs[id]
+			if !ok {
+				continue
+			}
+			job.mu.Lock()
+			runnable := job.status == "queued" &&
+				!job.processing &&
+				!job.paused.Load() &&
+				!job.canceled.Load() &&
+				!job.aborted.Load()
+			rank := quark.PriorityRank(job.Priority)
+			job.mu.Unlock()
+			if !runnable {
+				continue
+			}
+			if best == nil || rank > bestRank {
+				best, bestRank = job, rank
+			}
+		}
+		if best == nil {
+			return nil
+		}
+		best.mu.Lock()
+		// Pause/Cancel may have raced us between the eligibility check above
+		// and this lock. Re-check before claiming (retry the scan if it changed);
+		// run() will also observe a pause that arrives right after this point.
+		if best.status != "queued" || best.paused.Load() || best.canceled.Load() || best.aborted.Load() {
+			best.mu.Unlock()
 			continue
 		}
-		job.mu.Lock()
-		owned := job.processing
-		rank := quark.PriorityRank(job.Priority)
-		job.mu.Unlock()
-		// A batch the worker still owns is finishing its previous pass; Resume
-		// lets it continue there instead of starting a second run.
-		if owned {
-			continue
-		}
-		if best == nil || rank > bestRank {
-			best, bestRank = job, rank
-		}
-	}
-	if best != nil {
+		best.processing = true
+		best.mu.Unlock()
 		best.inQueue.Store(false)
+		return best
 	}
-	return best
 }
 
 // retire keeps a batch that ended in the list (the UI shows recent history) and
-// drops the oldest ended ones once the list grows past the display window. A
-// batch that only yielded or paused keeps its place: moving it to the end would
-// let a later batch of the same priority overtake it.
+// drops the oldest ended ones once their history grows past the display window.
+// Only terminal batches move to the tail as the newest history; queued/running
+// batches, including one that yielded or paused, keep their place so a later
+// batch of the same priority cannot overtake them. Active batches do not count
+// against the history window.
 func (q *downloadQueue) retire(job *downloadJob) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if job.currentStatus() != "queued" {
+	if job != nil && terminalDownloadStatus(job.currentStatus()) {
 		kept := q.order[:0]
 		for _, id := range q.order {
 			if id == job.ID {
@@ -665,19 +729,47 @@ func (q *downloadQueue) retire(job *downloadJob) {
 		}
 		q.order = append(kept, job.ID)
 	}
-	for len(q.order) > 20 {
-		oldest := q.order[0]
-		if old, ok := q.jobs[oldest]; ok {
-			switch old.currentStatus() {
-			case "queued", "running", "paused":
-			default:
-				delete(q.jobs, oldest)
-				q.order = q.order[1:]
-				continue
-			}
-		}
-		break
+	q.pruneFinishedLocked()
+}
+
+// terminalDownloadStatus reports whether a batch has permanently left the
+// runnable queue. Paused, queued and running batches are still active.
+func terminalDownloadStatus(status string) bool {
+	switch status {
+	case "done", "failed", "canceled":
+		return true
 	}
+	return false
+}
+
+// pruneFinishedLocked drops the oldest terminal batches until at most
+// downloadHistoryWindow remain. Active entries are kept in their original
+// order, and terminal entries keep their oldest-to-newest tail order.
+func (q *downloadQueue) pruneFinishedLocked() {
+	finished := 0
+	for _, id := range q.order {
+		if old, ok := q.jobs[id]; ok && terminalDownloadStatus(old.currentStatus()) {
+			finished++
+		}
+	}
+	drop := finished - downloadHistoryWindow
+	if drop <= 0 {
+		return
+	}
+	kept := q.order[:0]
+	for _, id := range q.order {
+		old, ok := q.jobs[id]
+		if !ok {
+			continue
+		}
+		if drop > 0 && terminalDownloadStatus(old.currentStatus()) {
+			delete(q.jobs, id)
+			drop--
+			continue
+		}
+		kept = append(kept, id)
+	}
+	q.order = kept
 }
 
 func (q *downloadQueue) Snapshot() []downloadJobView {
@@ -1331,8 +1423,8 @@ func (q *downloadQueue) execute(job *downloadJob, ctx context.Context) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
-	if concurrency > 8 {
-		concurrency = 8
+	if concurrency > downloadMaxConcurrentFiles {
+		concurrency = downloadMaxConcurrentFiles
 	}
 	sem := make(chan struct{}, concurrency)
 	var wait sync.WaitGroup

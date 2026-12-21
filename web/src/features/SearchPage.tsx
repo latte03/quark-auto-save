@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useCallback, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -85,6 +85,127 @@ function FilterChip({
   );
 }
 
+/** 关键词与高级输入都留在表单内：打字不会驱动父页和结果卡片重渲染。 */
+function SearchForm({ search }: { search: SearchPageState }) {
+  const [keyword, setKeyword] = useState("");
+  const [advanced, setAdvanced] = useState(false);
+
+  return (
+    <section className="overflow-hidden rounded-panel bg-panel shadow-panel">
+      <form
+        className="space-y-2.5 px-3 py-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          search.submit(keyword);
+        }}
+      >
+        <div className="flex items-center gap-2">
+          <div className="relative min-w-0 flex-1">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-subtle" />
+            <Input
+              id="search-keyword"
+              name="search-keyword"
+              type="search"
+              autoComplete="off"
+              value={keyword}
+              onChange={(event) => setKeyword(event.target.value)}
+              placeholder="搜索资源，例如：沧元图"
+              aria-label="搜索关键词"
+              className="h-8 pl-8"
+            />
+          </div>
+          <Button type="submit" size="sm" disabled={search.searching}>
+            {search.searching ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Search className="h-3.5 w-3.5" />
+            )}
+            搜索
+          </Button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[12px] text-subtle">网盘</span>
+          {diskTypeOptions.map((option) => (
+            <FilterChip
+              key={option.value}
+              active={search.filters.cloudTypes.includes(option.value)}
+              onClick={() => search.toggleCloudType(option.value)}
+            >
+              {option.label}
+            </FilterChip>
+          ))}
+          <span className="mx-1 h-3 w-px bg-line" />
+          <span className="text-[12px] text-subtle">来源</span>
+          {SOURCE_OPTIONS.map((option) => (
+            <FilterChip
+              key={option.value}
+              active={search.filters.source === option.value}
+              onClick={() => search.setSource(option.value)}
+            >
+              {option.label}
+            </FilterChip>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <FilterChip
+            active={search.filters.onlyValid}
+            onClick={() => search.setOnlyValid(!search.filters.onlyValid)}
+          >
+            只显示有效链接
+          </FilterChip>
+          <FilterChip
+            active={search.filters.refresh}
+            onClick={() => search.setRefresh(!search.filters.refresh)}
+          >
+            强制刷新
+          </FilterChip>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="ml-auto text-muted-ink"
+            aria-expanded={advanced}
+            onClick={() => setAdvanced((value) => !value)}
+          >
+            {advanced ? "收起高级" : "高级"}
+          </Button>
+        </div>
+
+        {advanced ? (
+          <div className="grid gap-2 rounded-md bg-line-soft/40 p-2 sm:grid-cols-2">
+            <label className="flex items-center gap-2 text-[12px] text-muted-ink">
+              <span className="shrink-0">频道</span>
+              <Input
+                value={search.filters.channels}
+                onChange={(event) => search.setChannels(event.target.value)}
+                placeholder="如 tgsou，逗号分隔"
+                className="h-7 font-mono text-[12px]"
+                aria-label="限定来源频道"
+              />
+            </label>
+            <label className="flex items-center gap-2 text-[12px] text-muted-ink">
+              <span className="shrink-0">插件</span>
+              <Input
+                value={search.filters.plugins}
+                onChange={(event) => search.setPlugins(event.target.value)}
+                placeholder="如 pansou，逗号分隔"
+                className="h-7 font-mono text-[12px]"
+                aria-label="限定来源插件"
+              />
+            </label>
+            <p className="text-[12px] text-subtle sm:col-span-2">
+              频道与插件按回车或点「搜索」生效。来源、频道、插件都是服务端参数，
+              服务端还没实现的项会被忽略（结果里可能仍混有其他来源）。
+            </p>
+          </div>
+        ) : null}
+      </form>
+    </section>
+  );
+}
+
 function ProbePanel({ probe }: { probe: ProbeState }) {
   const data = probe.data;
   const rows: { label: string; value: string }[] = [];
@@ -160,60 +281,60 @@ function ProbePanel({ probe }: { probe: ProbeState }) {
   );
 }
 
-function ResultList({
-  search,
+function ResultItem({
+  hit,
   onNewTask,
 }: {
-  search: SearchPageState;
+  hit: SearchResult;
   onNewTask: (seed: TaskSeed) => void;
 }) {
   const notify = useToast();
-  const [probes, setProbes] = useState<Record<string, ProbeState>>({});
-  const [checks, setChecks] = useState<Record<string, CheckState>>({});
+  const [probe, setProbe] = useState<ProbeState | null>(null);
+  const [check, setCheck] = useState<CheckState | null>(null);
   const canCopy = canCopyText();
+  const effective: SearchResult = check?.state
+    ? { ...hit, state: check.state }
+    : hit;
 
-  const openProbe = (hit: SearchResult) => {
-    const current = probes[hit.shareurl];
-    if (current?.open) {
-      setProbes((prev) => ({ ...prev, [hit.shareurl]: { ...current, open: false } }));
+  const openProbe = () => {
+    if (probe?.open) {
+      setProbe((prev) => (prev ? { ...prev, open: false } : prev));
       return;
     }
-    if (current?.data) {
-      setProbes((prev) => ({ ...prev, [hit.shareurl]: { ...current, open: true } }));
+    if (probe?.data) {
+      setProbe((prev) => (prev ? { ...prev, open: true } : prev));
       return;
     }
-    setProbes((prev) => ({
-      ...prev,
-      [hit.shareurl]: { open: true, loading: true, error: "", data: null },
-    }));
+    // 加载中收起再展开只恢复面板，不重复发同一份摘要请求。
+    if (probe?.loading) {
+      setProbe((prev) => (prev ? { ...prev, open: true } : prev));
+      return;
+    }
+    setProbe({ open: true, loading: true, error: "", data: null });
     shareSummary({ shareurl: hit.shareurl })
       .then((data) => {
-        setProbes((prev) => ({
-          ...prev,
-          [hit.shareurl]: { open: true, loading: false, error: "", data },
+        setProbe((prev) => ({
+          open: prev?.open ?? true,
+          loading: false,
+          error: "",
+          data,
         }));
       })
       .catch((cause: unknown) => {
-        setProbes((prev) => ({
-          ...prev,
-          [hit.shareurl]: {
-            open: true,
-            loading: false,
-            error:
-              cause instanceof Error
-                ? `探查失败：${cause.message}`
-                : "探查失败",
-            data: null,
-          },
+        setProbe((prev) => ({
+          open: prev?.open ?? true,
+          loading: false,
+          error:
+            cause instanceof Error
+              ? `探查失败：${cause.message}`
+              : "探查失败",
+          data: null,
         }));
       });
   };
 
-  const runCheck = (hit: SearchResult) => {
-    setChecks((prev) => ({
-      ...prev,
-      [hit.shareurl]: { loading: true, error: "" },
-    }));
+  const runCheck = () => {
+    setCheck({ loading: true, error: "" });
     // 校验接口尚未落地时这里会拿到 404/405，按「未启用校验」提示，不当错误。
     checkLinks([
       { disk_type: hit.disk_type, url: hit.shareurl, password: hit.password },
@@ -222,30 +343,24 @@ function ResultList({
         const found = result.results?.find(
           (item) => item.url === hit.shareurl,
         );
-        setChecks((prev) => ({
-          ...prev,
-          [hit.shareurl]: {
-            loading: false,
-            state: found?.state,
-            error: found?.state ? "" : "服务端未返回校验结果，视为未启用校验",
-          },
-        }));
+        setCheck({
+          loading: false,
+          state: found?.state,
+          error: found?.state ? "" : "服务端未返回校验结果，视为未启用校验",
+        });
       })
       .catch((cause: unknown) => {
-        setChecks((prev) => ({
-          ...prev,
-          [hit.shareurl]: {
-            loading: false,
-            error:
-              cause instanceof Error
-                ? `校验未启用：${cause.message}`
-                : "服务端未启用链接校验",
-          },
-        }));
+        setCheck({
+          loading: false,
+          error:
+            cause instanceof Error
+              ? `校验未启用：${cause.message}`
+              : "服务端未启用链接校验",
+        });
       });
   };
 
-  const copyLink = (hit: SearchResult) => {
+  const copyLink = () => {
     if (!canCopy) {
       notify("当前环境不支持一键复制，请手动选中链接", "warn");
       return;
@@ -257,79 +372,83 @@ function ResultList({
   };
 
   return (
+    <ResultCard
+      hit={effective}
+      actions={
+        <>
+          <Button
+            size="sm"
+            onClick={() => onNewTask(seedFromResult(effective))}
+          >
+            <Plus className="h-3.5 w-3.5" />
+            新建任务
+          </Button>
+          <Button variant="secondary" size="sm" onClick={openProbe}>
+            <Telescope className="h-3.5 w-3.5" />
+            {probe?.open ? "收起摘要" : "探查"}
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={check?.loading}
+            onClick={runCheck}
+          >
+            {check?.loading ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : check?.state === "ok" ? (
+              <Check className="h-3.5 w-3.5" />
+            ) : (
+              <ShieldCheck className="h-3.5 w-3.5" />
+            )}
+            校验
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={!canCopy}
+            onClick={copyLink}
+          >
+            <Copy className="h-3.5 w-3.5" />
+            复制链接
+          </Button>
+          {check?.error ? (
+            <span className="text-[12px] text-warn">{check.error}</span>
+          ) : null}
+        </>
+      }
+      expanded={probe?.open ? <ProbePanel probe={probe} /> : null}
+    />
+  );
+}
+
+const ResultItemRow = memo(ResultItem);
+
+const ResultList = memo(function ResultList({
+  hits,
+  submitted,
+  onNewTask,
+}: {
+  hits: SearchResult[];
+  submitted: string;
+  onNewTask: (seed: TaskSeed) => void;
+}) {
+  return (
     <div className="space-y-2">
       <div className="flex items-center justify-between px-1">
         <span className="font-mono text-[12px] text-subtle">
-          共 {search.hits.length} 条 · 关键词「{search.submitted}」
+          共 {hits.length} 条 · 关键词「{submitted}」
         </span>
         <span className="text-[12px] text-subtle">
           点「新建任务」打开的是任务页同一个面板
         </span>
       </div>
 
-      {search.hits.map((hit) => {
-        const check = checks[hit.shareurl];
-        const probe = probes[hit.shareurl];
-        const effective: SearchResult = check?.state
-          ? { ...hit, state: check.state }
-          : hit;
-        return (
-          <ResultCard
-            key={hit.shareurl}
-            hit={effective}
-            actions={
-              <>
-                <Button
-                  size="sm"
-                  onClick={() => onNewTask(seedFromResult(effective))}
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  新建任务
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => openProbe(effective)}
-                >
-                  <Telescope className="h-3.5 w-3.5" />
-                  {probe?.open ? "收起摘要" : "探查"}
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={check?.loading}
-                  onClick={() => runCheck(effective)}
-                >
-                  {check?.loading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : check?.state === "ok" ? (
-                    <Check className="h-3.5 w-3.5" />
-                  ) : (
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                  )}
-                  校验
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={!canCopy}
-                  onClick={() => copyLink(effective)}
-                >
-                  <Copy className="h-3.5 w-3.5" />
-                  复制链接
-                </Button>
-                {check?.error ? (
-                  <span className="text-[12px] text-warn">{check.error}</span>
-                ) : null}
-              </>
-            }
-            expanded={probe?.open ? <ProbePanel probe={probe} /> : null}
-          />
-        );
-      })}
+      {hits.map((hit) => (
+        <ResultItemRow key={hit.shareurl} hit={hit} onNewTask={onNewTask} />
+      ))}
     </div>
   );
-}
+});
 
 export function SearchPage({
   searchReady,
@@ -337,7 +456,12 @@ export function SearchPage({
   onOpenSettings,
 }: SearchPageProps) {
   const search = useSearchPage(searchReady);
-  const [advanced, setAdvanced] = useState(false);
+  const onNewTaskRef = useRef(onNewTask);
+  onNewTaskRef.current = onNewTask;
+  const handleNewTask = useCallback(
+    (seed: TaskSeed) => onNewTaskRef.current(seed),
+    [],
+  );
 
   if (!searchReady) {
     return (
@@ -358,118 +482,7 @@ export function SearchPage({
         description="手动搜索网盘分享，挑到合适的直接建任务；建任务仍走任务页同一个面板。"
       />
 
-      <section className="overflow-hidden rounded-panel bg-panel shadow-panel">
-        <form
-          className="space-y-2.5 px-3 py-3"
-          onSubmit={(event) => {
-            event.preventDefault();
-            search.submit();
-          }}
-        >
-          <div className="flex items-center gap-2">
-            <div className="relative min-w-0 flex-1">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-subtle" />
-              <Input
-                id="search-keyword"
-                name="search-keyword"
-                type="search"
-                autoComplete="off"
-                value={search.keyword}
-                onChange={(event) => search.setKeyword(event.target.value)}
-                placeholder="搜索资源，例如：沧元图"
-                aria-label="搜索关键词"
-                className="h-8 pl-8"
-              />
-            </div>
-            <Button type="submit" size="sm" disabled={search.searching}>
-              {search.searching ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Search className="h-3.5 w-3.5" />
-              )}
-              搜索
-            </Button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[12px] text-subtle">网盘</span>
-            {diskTypeOptions.map((option) => (
-              <FilterChip
-                key={option.value}
-                active={search.filters.cloudTypes.includes(option.value)}
-                onClick={() => search.toggleCloudType(option.value)}
-              >
-                {option.label}
-              </FilterChip>
-            ))}
-            <span className="mx-1 h-3 w-px bg-line" />
-            <span className="text-[12px] text-subtle">来源</span>
-            {SOURCE_OPTIONS.map((option) => (
-              <FilterChip
-                key={option.value}
-                active={search.filters.source === option.value}
-                onClick={() => search.setSource(option.value)}
-              >
-                {option.label}
-              </FilterChip>
-            ))}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            <FilterChip
-              active={search.filters.onlyValid}
-              onClick={() => search.setOnlyValid(!search.filters.onlyValid)}
-            >
-              只显示有效链接
-            </FilterChip>
-            <FilterChip
-              active={search.filters.refresh}
-              onClick={() => search.setRefresh(!search.filters.refresh)}
-            >
-              强制刷新
-            </FilterChip>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="ml-auto text-muted-ink"
-              aria-expanded={advanced}
-              onClick={() => setAdvanced((value) => !value)}
-            >
-              {advanced ? "收起高级" : "高级"}
-            </Button>
-          </div>
-
-          {advanced ? (
-            <div className="grid gap-2 rounded-md bg-line-soft/40 p-2 sm:grid-cols-2">
-              <label className="flex items-center gap-2 text-[12px] text-muted-ink">
-                <span className="shrink-0">频道</span>
-                <Input
-                  value={search.filters.channels}
-                  onChange={(event) => search.setChannels(event.target.value)}
-                  placeholder="如 tgsou，逗号分隔"
-                  className="h-7 font-mono text-[12px]"
-                  aria-label="限定来源频道"
-                />
-              </label>
-              <label className="flex items-center gap-2 text-[12px] text-muted-ink">
-                <span className="shrink-0">插件</span>
-                <Input
-                  value={search.filters.plugins}
-                  onChange={(event) => search.setPlugins(event.target.value)}
-                  placeholder="如 pansou，逗号分隔"
-                  className="h-7 font-mono text-[12px]"
-                  aria-label="限定来源插件"
-                />
-              </label>
-              <p className="text-[12px] text-subtle sm:col-span-2">
-                频道与插件按回车或点「搜索」生效。来源、频道、插件都是服务端参数，
-                服务端还没实现的项会被忽略（结果里可能仍混有其他来源）。
-              </p>
-            </div>
-          ) : null}
-        </form>
-      </section>
+      <SearchForm search={search} />
 
       {/* 过滤提示与结果条数分开：0 结果时也要说清是「没搜到」还是「被过滤了」。 */}
       {!search.searching &&
@@ -501,7 +514,7 @@ export function SearchPage({
           title="搜索失败"
           description={search.error}
           actionLabel="重试"
-          onAction={() => search.submit()}
+          onAction={() => search.submit(search.submitted)}
         />
       ) : null}
 
@@ -541,7 +554,11 @@ export function SearchPage({
       ) : null}
 
       {!search.searching && search.hits.length > 0 ? (
-        <ResultList search={search} onNewTask={onNewTask} />
+        <ResultList
+          hits={search.hits}
+          submitted={search.submitted}
+          onNewTask={handleNewTask}
+        />
       ) : null}
 
       <footer className="flex flex-col gap-1 pb-2 font-mono text-[12px] text-subtle sm:flex-row sm:items-center sm:justify-between">

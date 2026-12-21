@@ -14,11 +14,11 @@ func (s *Server) clientFor(cookie string) *quark.Client {
 }
 
 func (s *Server) client() (*quark.Client, error) {
-	snapshot := s.store.Snapshot()
-	if len(snapshot.Cookies) == 0 {
+	cookies := s.store.Cookies()
+	if len(cookies) == 0 {
 		return nil, errors.New("未配置 Cookie，请先在设置中填写")
 	}
-	return s.clientFor(snapshot.Cookies[0]), nil
+	return s.clientFor(cookies[0]), nil
 }
 
 func apiMessage(err error) string {

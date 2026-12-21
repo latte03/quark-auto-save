@@ -20,10 +20,19 @@ import { Input } from "../../components/ui/input";
 import { PageSection } from "../../components/PageSection";
 import { useToast } from "../../components/ToastProvider";
 import { magicVariables, newRuleId } from "./constants";
-import { useSettings } from "./SettingsContext";
+import { changedPreviewRules, previewSignature } from "./previewRules";
+import { useSettingsSelector } from "./SettingsContext";
 
 export function MagicSection() {
-  const { config, setConfig, update, updateMagic, onTasksReload } = useSettings();
+  const magicRegex = useSettingsSelector(
+    (value) => value.config.magic_regex,
+  );
+  const setConfig = useSettingsSelector((value) => value.setConfig);
+  const update = useSettingsSelector((value) => value.update);
+  const updateMagic = useSettingsSelector((value) => value.updateMagic);
+  const onTasksReload = useSettingsSelector(
+    (value) => value.onTasksReload,
+  );
   const notify = useToast();
   const [sample, setSample] = useState("Black.Mirror.S07E05.mkv");
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
@@ -32,51 +41,120 @@ export function MagicSection() {
   const [previews, setPreviews] = useState<Record<string, string>>({});
   // renamingBusy 要等渲染后才生效，回车连按两下会重复提交，用 ref 做同步锁。
   const renamingRef = useRef(false);
+  // 每条规则独立防抖/取消：改 A 不会重发未变的 B，也不会让无关重渲染取消 A。
+  const previewTimers = useRef(new Map<string, number>());
+  const previewRequests = useRef(new Map<string, AbortController>());
+  const scheduledPreviews = useRef(new Map<string, string>());
 
   useEffect(() => {
-    const rules = config.magic_regex;
-    if (rules.length === 0) {
-      setPreviews({});
-      return;
+    const rules = magicRegex;
+    const ids = new Set(rules.map((rule) => rule.id));
+    for (const id of [...scheduledPreviews.current.keys()]) {
+      if (ids.has(id)) continue;
+      const timer = previewTimers.current.get(id);
+      if (timer) window.clearTimeout(timer);
+      previewTimers.current.delete(id);
+      previewRequests.current.get(id)?.abort();
+      previewRequests.current.delete(id);
+      scheduledPreviews.current.delete(id);
     }
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      Promise.all(
-        rules.map(async (rule) => {
-          try {
-            const result = await previewRename({
-              taskname: "示例任务",
-              magic_id: rule.id,
-              pattern: rule.pattern,
-              replace: rule.replace,
-              files: [sample],
-            });
+    setPreviews((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((id) => ids.has(id))) return prev;
+      const next = { ...prev };
+      for (const id of keys) if (!ids.has(id)) delete next[id];
+      return next;
+    });
+
+    const changed = changedPreviewRules(
+      rules,
+      scheduledPreviews.current,
+      sample,
+    );
+    for (const rule of changed) {
+      const signature = previewSignature(sample, rule);
+      const oldTimer = previewTimers.current.get(rule.id);
+      if (oldTimer) window.clearTimeout(oldTimer);
+      previewRequests.current.get(rule.id)?.abort();
+      previewRequests.current.delete(rule.id);
+      scheduledPreviews.current.set(rule.id, signature);
+      const timer = window.setTimeout(() => {
+        previewTimers.current.delete(rule.id);
+        if (scheduledPreviews.current.get(rule.id) !== signature) return;
+        const controller = new AbortController();
+        previewRequests.current.set(rule.id, controller);
+        void previewRename(
+          {
+            taskname: "示例任务",
+            magic_id: rule.id,
+            pattern: rule.pattern,
+            replace: rule.replace,
+            files: [sample],
+          },
+          controller.signal,
+        )
+          .then((result) => {
+            if (
+              controller.signal.aborted ||
+              scheduledPreviews.current.get(rule.id) !== signature
+            ) {
+              return;
+            }
+            if (previewRequests.current.get(rule.id) === controller) {
+              previewRequests.current.delete(rule.id);
+            }
             const file = result.files[0];
-            return [rule.id, file?.matched ? file.renamed : "不匹配"] as const;
-          } catch {
-            return [rule.id, "预览失败"] as const;
-          }
-        }),
-      ).then((pairs) => {
-        if (!cancelled) setPreviews(Object.fromEntries(pairs));
-      });
-    }, 300);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [sample, config.magic_regex]);
+            const text = file?.matched ? file.renamed : "不匹配";
+            setPreviews((prev) =>
+              prev[rule.id] === text ? prev : { ...prev, [rule.id]: text },
+            );
+          })
+          .catch(() => {
+            if (
+              controller.signal.aborted ||
+              scheduledPreviews.current.get(rule.id) !== signature
+            ) {
+              return;
+            }
+            if (previewRequests.current.get(rule.id) === controller) {
+              previewRequests.current.delete(rule.id);
+            }
+            setPreviews((prev) =>
+              prev[rule.id] === "预览失败"
+                ? prev
+                : { ...prev, [rule.id]: "预览失败" },
+            );
+          });
+      }, 300);
+      previewTimers.current.set(rule.id, timer);
+    }
+  }, [sample, magicRegex]);
+
+  useEffect(
+    () => () => {
+      for (const timer of previewTimers.current.values()) {
+        window.clearTimeout(timer);
+      }
+      for (const controller of previewRequests.current.values()) {
+        controller.abort();
+      }
+      previewTimers.current.clear();
+      previewRequests.current.clear();
+      scheduledPreviews.current.clear();
+    },
+    [],
+  );
 
   // Renaming only touches the display name; tasks reference the stable id.
   const commitRename = async (id: string) => {
     if (renamingRef.current) return;
-    const current = config.magic_regex.find((rule) => rule.id === id);
+    const current = magicRegex.find((rule) => rule.id === id);
     const to = renameDraft.trim();
     if (!current || !to || to === current.name) {
       setRenamingKey(null);
       return;
     }
-    if (config.magic_regex.some((rule) => rule.id !== id && rule.name === to)) {
+    if (magicRegex.some((rule) => rule.id !== id && rule.name === to)) {
       notify(`已存在规则 ${to}`, "warn");
       return;
     }
@@ -143,9 +221,9 @@ export function MagicSection() {
           variant="secondary"
           size="sm"
           onClick={() => {
-            const name = `$MAGIC_${config.magic_regex.length + 1}`;
+            const name = `$MAGIC_${magicRegex.length + 1}`;
             update("magic_regex", [
-              ...config.magic_regex,
+              ...magicRegex,
               { id: newRuleId(), name, pattern: "", replace: "" },
             ]);
             notify(`已添加 ${name}`, "ok");
@@ -169,7 +247,7 @@ export function MagicSection() {
         </span>
       </div>
       <div className="space-y-2">
-        {config.magic_regex.map((rule) => {
+        {magicRegex.map((rule) => {
           const key = rule.name;
           const preview = previews[rule.id] ?? "预览中…";
           return (

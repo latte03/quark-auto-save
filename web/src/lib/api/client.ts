@@ -26,13 +26,16 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
         ...init?.headers,
       },
     });
-  } catch {
+  } catch (cause) {
+    // 主动取消不是网络故障；调用方按 AbortError 静默忽略即可。
+    if (init?.signal?.aborted) throw cause;
     throw new ApiError("无法连接服务端，确认后端已启动");
   }
   let payload: { success?: boolean; message?: string; data?: T } | null = null;
   try {
     payload = await response.json();
-  } catch {
+  } catch (cause) {
+    if (init?.signal?.aborted) throw cause;
     payload = null;
   }
   // A wrong password also answers 401, but it must stay on the login form.
@@ -51,6 +54,14 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return payload as T;
 }
 
-export function post<T>(path: string, body: unknown): Promise<T> {
-  return request<T>(path, { method: "POST", body: JSON.stringify(body) });
+export function post<T>(
+  path: string,
+  body: unknown,
+  options?: Pick<RequestInit, "signal">,
+): Promise<T> {
+  return request<T>(path, {
+    ...options,
+    method: "POST",
+    body: JSON.stringify(body),
+  });
 }

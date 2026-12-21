@@ -23,7 +23,7 @@ func (s *Server) attachEventAlerts() *notify.Emitter {
 	if s.downloads == nil || s.store == nil {
 		return nil
 	}
-	s.downloads.bindAlerts(notify.New(s.alertWriter()), s.store.Snapshot().Push)
+	s.downloads.bindAlerts(notify.New(s.alertWriter()), s.store.Push())
 	return s.downloads.alertEmitter()
 }
 

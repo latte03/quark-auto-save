@@ -24,8 +24,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "搜索关键词不能为空")
 		return
 	}
-	snapshot := s.store.Snapshot()
-	options := snapshot.Sources
+	options := s.store.Sources()
 	cloudConfigured := options.CloudSaver.Enable && len(options.CloudSaver.Endpoints()) > 0
 	cloudReady := cloudConfigured &&
 		(strings.TrimSpace(options.CloudSaver.Token) != "" ||
@@ -124,7 +123,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 // ---------- sign & notify ----------
 
 func (s *Server) handleSign(w http.ResponseWriter, r *http.Request) {
-	if len(s.store.Snapshot().Cookies) == 0 {
+	if len(s.store.Cookies()) == 0 {
 		writeError(w, http.StatusBadRequest, "未配置 Cookie，请先在设置中填写")
 		return
 	}
@@ -149,7 +148,7 @@ func (s *Server) handleNotifyTest(w http.ResponseWriter, r *http.Request) {
 		request.Content = "通知测试\n\n" + time.Now().Format("2006-01-02 15:04:05")
 	}
 
-	cfg := s.store.Snapshot().Push
+	cfg := s.store.Push()
 	if len(notify.Channels(cfg)) == 0 {
 		writeError(w, http.StatusBadRequest, "未配置推送渠道")
 		return

@@ -24,7 +24,7 @@ import {
   remoteNotice,
   secondsText,
 } from "./pansouHealth";
-import { useSettings } from "./SettingsContext";
+import { useSettingsSelector } from "./SettingsContext";
 
 const readyLabels = {
   true: { text: "就绪", variant: "ok" as const },
@@ -272,8 +272,10 @@ export function PansouHealthPanel({
  * 请求与状态放在 SettingsProvider（`usePansouHealth`）里，搜索源的插件勾选共用同一份。
  */
 export function PansouHealthSection() {
-  const { config, pansouHealth } = useSettings();
-  const enabled = config.source.pansou.enable;
+  const enabled = useSettingsSelector(
+    (value) => value.config.source.pansou.enable,
+  );
+  const pansouHealth = useSettingsSelector((value) => value.pansouHealth);
   const { health, loading, error, unavailable, reload } = pansouHealth;
 
   return (

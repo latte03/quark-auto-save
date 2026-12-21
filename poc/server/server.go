@@ -82,7 +82,7 @@ func New(opts Options) (*Server, error) {
 	server.downloads.attachPersistence(filepath.Join(dataDir, downloadsFileName), func() *quark.Client {
 		// A restored batch has no client of its own; the console builds one from
 		// whatever cookie is configured now.
-		if cookies := server.store.Snapshot().Cookies; len(cookies) > 0 {
+		if cookies := server.store.Cookies(); len(cookies) > 0 {
 			return server.clientFor(cookies[0])
 		}
 		return nil
@@ -106,7 +106,7 @@ func New(opts Options) (*Server, error) {
 	}
 	// 内置 pansou：按 search.pansou.mode 决定是否 Init。失败只降级 + warn，
 	// 绝不会让控制台起不来（真正初始化/降级的细节见 handlers_links.go）。
-	server.startPansou(store.Snapshot().Sources.PanSou)
+	server.startPansou(store.Sources().PanSou)
 	if notice.GeneratedPassword != "" {
 		logger.Printf("已生成 WebUI 登录密码: %s（用户 %s，可在设置中查看）", notice.GeneratedPassword, store.Snapshot().Username)
 	}

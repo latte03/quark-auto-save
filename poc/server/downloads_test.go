@@ -1326,7 +1326,9 @@ func TestHighPriorityTakesOverAtFileBoundary(t *testing.T) {
 	allowTempDownloadRoots(t)
 
 	var logs strings.Builder
-	queue := newDownloadQueue(log.New(&logs, "", 0))
+	// This case pins the single-slot file-boundary yield; the multi-worker pool
+	// runs independent batches concurrently (covered in download_queue_workers_test.go).
+	queue := newDownloadQueueWithWorkers(log.New(&logs, "", 0), 1)
 
 	lowDone := make(chan string, 1)
 	low := &downloadJob{
@@ -1400,7 +1402,9 @@ func TestSamePriorityKeepsEnqueueOrder(t *testing.T) {
 	})
 	allowTempDownloadRoots(t)
 
-	queue := newDownloadQueue(nil)
+	// Completion order in one slot is what this case pins; with several workers
+	// same-priority batches start in enqueue order but may finish in any order.
+	queue := newDownloadQueueWithWorkers(nil, 1)
 	finished := make(chan string, 8)
 	newJob := func(name, fid, root string) *downloadJob {
 		job := &downloadJob{

@@ -12,7 +12,7 @@ import {
 import { Field, FieldDescription, FieldLabel } from "../../components/ui/field";
 import { Input } from "../../components/ui/input";
 import { PageSection } from "../../components/PageSection";
-import { useSettings } from "./SettingsContext";
+import { useSettingsSelector } from "./SettingsContext";
 
 // 生产环境控制台与 API 同源；开发模式下 Vite 只代理 /api，外部客户端要直连后端地址。
 function mcpEndpoint() {
@@ -21,7 +21,7 @@ function mcpEndpoint() {
 }
 
 export function AccessSection() {
-  const { config } = useSettings();
+  const apiToken = useSettingsSelector((value) => value.config.api_token);
   const [reveal, setReveal] = useState(false);
   const endpoint = mcpEndpoint();
   const snippet = JSON.stringify(
@@ -29,7 +29,7 @@ export function AccessSection() {
       mcpServers: {
         qas: {
           url: endpoint,
-          headers: { Authorization: `Bearer ${config.api_token}` },
+          headers: { Authorization: `Bearer ${apiToken}` },
         },
       },
     },
@@ -68,7 +68,7 @@ export function AccessSection() {
               id="api-token"
               readOnly
               type={reveal ? "text" : "password"}
-              value={config.api_token}
+              value={apiToken}
               className="font-mono"
             />
             <Button
@@ -80,7 +80,7 @@ export function AccessSection() {
             >
               {reveal ? <EyeOffIcon /> : <EyeIcon />}
             </Button>
-            <CodeBlockCopyButton value={config.api_token} variant="outline" />
+            <CodeBlockCopyButton value={apiToken} variant="outline" />
           </div>
           <FieldDescription>
             由 WebUI 账号密码派生，修改密码后失效，需要重新配置外部客户端；权限与

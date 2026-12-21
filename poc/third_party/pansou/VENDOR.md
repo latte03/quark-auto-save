@@ -29,9 +29,9 @@
 代价是依赖面扩大（`poc/go.mod` 从 2 个依赖变 ~40 个，`go.sum` 133 行）与跟随上游 diff 的义务。
 **gin 1.9.1 躲不掉**：`plugin/plugin.go` 为了 `PluginWithWebHandler` 直接 import gin。
 
-## 3. 补丁清单（8 条，全部改动都在这里）
+## 3. 补丁清单（9 条，全部改动都在这里）
 
-每处改动在代码里都带 `[QAS vendor patch n/8]` 标记，`grep -rn "QAS vendor patch" --include=*.go .` 可全量定位。
+每处改动在代码里都带 `[QAS vendor patch n/8]`（前 8 条）或 `[QAS vendor patch 9/9]`（第 9 条）标记，`grep -rn "QAS vendor patch" --include=*.go .` 可全量定位。
 行号是**打完补丁之后**本副本里的行号。
 
 | # | 文件:行 | 改了什么 | 为什么必须改 |
@@ -44,6 +44,7 @@
 | 6/8 | `plugin/weibo/weibo.go:452`、`plugin/panlian/panlian.go:751`、`plugin/qqpd/qqpd.go:542`、`plugin/woniu/woniu.go:168`、`plugin/gying/gying.go:787` | 这 5 个插件的 `Initialize()` 里，存储目录来源从"只读 `os.Getenv("CACHE_PATH")`、缺省 `./cache`"改成"**先读 `config.AppConfig.CachePath`**，再退回环境变量，再退回 `./cache`" | 这 5 处绕过了 config，直接读通用环境名 `CACHE_PATH`，并 `MkdirAll` 出 `<CACHE_PATH>/<plugin>_users`。嵌入后 `os.Getenv` 拿到的是宿主启动脚本的全局 export，而宿主显式指定的落点只在 `config.AppConfig` 里 → 不修就会在仓库里/在错误位置生成目录（本次实测复现过：`./cache/weibo_users` 与被污染的 `/tmp/...` 都被创建）。当前白名单只用 weibo/panlian，另外 3 个也一并修掉，免得以后加插件时再踩 |
 | 7/8 | `service/check_service.go:66-84`（`NewCheckService`） | 校验状态库（bbolt）路径从写死的 `filepath.Join(".", "cache", "check_cache.db")` 改成跟随 `config.AppConfig.CachePath`，为空才退回原值 | 与 6/8 同类：`./cache` 在 fpk 里是 mount 点，不可靠；不修则内置后任何一次 `NewCheckService` 都会在当前目录造出 `./cache/check_cache.db`（实测复现过） |
 | 8/8 | `config/config.go:24-32`（新增 `EnvProxyDisabled` 字段）、`util/http_util.go:109-116`（`describeProxy`）、`util/http_util.go:232-258`（`ProxyFuncForTransport`）、`util/http_util.go:260-295`（`applyProxyFunc` + 新增 `envProxyDisabled`/`proxyFuncForHost`） | 加一个"未配置 ProxyURL = 直连"的开关：`config.EnvProxyDisabled` 为 true 时，`applyProxyFunc`/`ProxyFuncForTransport` 不再把选择器接到 `http.ProxyFromEnvironment`，而是返回恒 nil；`ProxyFuncForTransport` 同时改成**请求时**才解析代理；启动日志的 `describeProxy` 同步改为"直连（宿主已禁用环境变量代理）" | **代理是"清空 config 字段"关不掉的东西**：`http.ProxyFromEnvironment` 读进程环境变量（且按 env 缓存），所以嵌入方把 `ProxyURL/HTTPProxyURL/HTTPSProxyURL/NoProxy` 全清空后，fpk 只要全局 export 了 `HTTP_PROXY`，内置搜索仍会全部走那个代理。三个入口（DefaultTransport、共享 client、50 多个插件自建的 Transport）只能从 `proxyFuncForHost` 这一个落点统一接管；`describeProxy` 不改就会打出"代理=标准环境变量"这种与实际 selector 自相矛盾的行。**延迟解析是必需的**：那 50 多个插件在各自包 `init()`（`config.Init` 之前）就调用 `ProxyFuncForTransport()` 把返回值装进 `Transport.Proxy`，函数若在调用当时定案，该 Transport 会永远认环境变量——实测 `quarktv` 在死代理 `HTTP_PROXY=127.0.0.1:9` 下 602ms 立刻失败，改成请求时解析后同一条用例 4.7s 正常返回 2 条结果。副作用：代理解析失败从"打日志 + 退回环境变量代理"改为把错误返回调用方（配置错误显式失败，而不是悄悄换一条出口）。bridge 侧再用 `pansoubridge/proxy.go` 把已装好的两个对象（DefaultTransport / 共享 client）重钉一遍，并让 `Health()` 探实际 selector 报值 |
+| 9/9 | `service/search_service.go:1292-1315`（`mergeResultsByType`） | 生成 `orderedLinks` 时用 `seenOrdered` map 记录已加入 URL，替代对 `orderedLinks` 的线性查重（O(L²)→O(L)）；同时把 result 级且与 link 无关的插件查询、`source` 计算、Telegram 正文小写匹配提到链接循环外，保留首次出现顺序、`linkTypeMap` 首次 Type 归属与逐 link 标题/关键词过滤 | QAS 每次内置搜索/缓存命中都会走这里；大结果集下 `orderedLinks` 的二次遍历占 CPU，且同一 result 的所有链接重复做插件查找与 `ToLower`。输出与排序完全不变，只去掉重复工作 |
 
 **新增文件（非上游）**：
 
@@ -51,6 +52,7 @@
 | --- | --- |
 | `plugin/plugin_done_race_test.go` | 补丁 3/8 + 4/8 的回归门：双人门复现两路同时收尾（`-race` 下更易触发），并守住"超时后后台补跑仍写完整缓存"。上游没有对应用例，升级后重跑它就是回归门 |
 | `util/json/adapter_qas_test.go` | 补丁 2/8 的守卫：合法输入不被改写、裸换行能被修好且能解出原文、字符串边界外的空白不被误转义 |
+| `service/merge_results_test.go` | 补丁 9/9 的回归与基准：首次出现顺序、较新时间覆盖、Type 首次归属、cloudTypes 过滤，以及标题/正文/插件 SkipServiceFilter 过滤语义 |
 
 ## 4. 两条硬规矩
 

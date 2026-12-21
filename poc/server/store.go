@@ -23,6 +23,25 @@ type Store struct {
 	mu   sync.RWMutex
 	cfg  *quark.Config
 	path string
+	// cache is an immutable parsed view of cfg. Writers clear it while holding
+	// mu; Snapshot installs a fresh one under mu.Lock and callers never mutate
+	// the cache itself (Snapshot materializes independent tasks per call).
+	cache *snapshotCache
+}
+
+// snapshotCache holds the config-derived parts of a Snapshot plus the task JSON
+// captured when the cache was built. Keeping task bytes here lets each Snapshot
+// call create independent tasks with one Unmarshal rather than repeating the
+// config decoding, environment scans and per-task Marshal on every request.
+//
+// Tasks cannot be deep-copied by exported fields alone from this package:
+// quark.Task keeps its unknown JSON fields and key order in unexported raw/order
+// fields, and callers may call exported methods that read or modify them. Until
+// quark.Task grows a Clone method, unmarshalling the cached bytes is the safe
+// way to return a genuinely independent task on every call.
+type snapshotCache struct {
+	snapshot  Snapshot
+	tasksJSON [][]byte
 }
 
 type Snapshot struct {
@@ -337,8 +356,23 @@ func firstNonEmpty(values ...string) string {
 
 func (s *Store) Snapshot() Snapshot {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	cfg := s.cfg
+	cache := s.cache
+	s.mu.RUnlock()
+	if cache == nil {
+		s.mu.Lock()
+		if s.cache == nil {
+			s.cache = buildSnapshotCache(s.cfg)
+		}
+		cache = s.cache
+		s.mu.Unlock()
+	}
+	return cache.materialize()
+}
+
+// buildSnapshotCache parses the non-task fields once. cfg must be stable while
+// this runs (the caller holds Store.mu for writing when building lazily).
+func buildSnapshotCache(cfg *quark.Config) *snapshotCache {
+	cache := &snapshotCache{}
 	snapshot := Snapshot{
 		Cookies:  cfg.Cookies(),
 		Magic:    cloneRules(cfg.MagicRegex),
@@ -348,10 +382,42 @@ func (s *Store) Snapshot() Snapshot {
 		Crontab:  crontabValue(cfg),
 		Push:     notify.Decode(cfg.Raw("push_config")),
 	}
+	snapshot.Sources = sourcesFromConfig(cfg)
+	snapshot.Download = localDownloadFromConfig(cfg)
+	cache.snapshot = snapshot
+	cache.tasksJSON = make([][]byte, 0, len(cfg.Tasks))
 	for _, task := range cfg.Tasks {
-		snapshot.Tasks = append(snapshot.Tasks, cloneTask(task))
+		raw, err := json.Marshal(task)
+		if err != nil {
+			raw = []byte("null")
+		}
+		cache.tasksJSON = append(cache.tasksJSON, raw)
 	}
-	snapshot.Sources = source.Options{}
+	return cache
+}
+
+// materialize returns a Snapshot whose Tasks are independent clones and whose
+// other mutable containers are copied so callers cannot poison the cache.
+func (c *snapshotCache) materialize() Snapshot {
+	snapshot := c.snapshot
+	snapshot.Tasks = make([]*quark.Task, len(c.tasksJSON))
+	for index, raw := range c.tasksJSON {
+		var task quark.Task
+		if err := json.Unmarshal(raw, &task); err != nil {
+			task = quark.Task{}
+		}
+		snapshot.Tasks[index] = &task
+	}
+	snapshot.Cookies = append([]string(nil), c.snapshot.Cookies...)
+	snapshot.Magic = cloneRules(c.snapshot.Magic)
+	snapshot.Plugins = clonePlugins(c.snapshot.Plugins)
+	snapshot.Sources = cloneSourceOptions(c.snapshot.Sources)
+	snapshot.Push = clonePushConfig(c.snapshot.Push)
+	return snapshot
+}
+
+func sourcesFromConfig(cfg *quark.Config) source.Options {
+	var out source.Options
 	var sourceCfg struct {
 		CloudSaver source.CloudSaverConfig `json:"cloudsaver"`
 		PanSou     source.PanSouConfig     `json:"pansou"`
@@ -359,10 +425,52 @@ func (s *Store) Snapshot() Snapshot {
 	if raw := cfg.Raw("source"); len(raw) > 0 {
 		_ = json.Unmarshal(raw, &sourceCfg)
 	}
-	snapshot.Sources.CloudSaver = sourceCfg.CloudSaver
-	snapshot.Sources.PanSou = sourceCfg.PanSou
-	snapshot.Download = localDownloadFromConfig(cfg)
-	return snapshot
+	out.CloudSaver = sourceCfg.CloudSaver
+	out.PanSou = sourceCfg.PanSou
+	return out
+}
+
+func cloneSourceOptions(in source.Options) source.Options {
+	out := in
+	out.CloudSaver.Servers = append([]string(nil), in.CloudSaver.Servers...)
+	out.PanSou.Servers = append([]string(nil), in.PanSou.Servers...)
+	out.PanSou.Embedded.Plugins = append([]string(nil), in.PanSou.Embedded.Plugins...)
+	out.PanSou.Embedded.Channels = append([]string(nil), in.PanSou.Embedded.Channels...)
+	return out
+}
+
+func clonePushConfig(in notify.Config) notify.Config {
+	if in == nil {
+		return nil
+	}
+	out := make(notify.Config, len(in))
+	for key, value := range in {
+		out[key] = cloneConfigValue(value)
+	}
+	return out
+}
+
+func cloneConfigValue(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, item := range typed {
+			out[key] = cloneConfigValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for index, item := range typed {
+			out[index] = cloneConfigValue(item)
+		}
+		return out
+	case []string:
+		return append([]string(nil), typed...)
+	case json.RawMessage:
+		return append(json.RawMessage(nil), typed...)
+	default:
+		return value
+	}
 }
 
 func webuiValue(cfg *quark.Config, key, fallback string) string {
@@ -497,6 +605,45 @@ func (s *Store) Crontab() string {
 	return crontabValue(s.cfg)
 }
 
+// Cookies returns a copy of the configured cookies without building a full
+// Snapshot (and therefore without cloning every task).
+func (s *Store) Cookies() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cache != nil {
+		return append([]string(nil), s.cache.snapshot.Cookies...)
+	}
+	return s.cfg.Cookies()
+}
+
+// Sources returns the parsed search-source config. The returned slices are
+// copies; callers may still treat the whole value as read-only.
+func (s *Store) Sources() source.Options {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cache != nil {
+		return cloneSourceOptions(s.cache.snapshot.Sources)
+	}
+	return sourcesFromConfig(s.cfg)
+}
+
+// Push returns the parsed and env-overridden notification config. The map is
+// copied so a caller cannot mutate the cached snapshot.
+func (s *Store) Push() notify.Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cache != nil {
+		return clonePushConfig(s.cache.snapshot.Push)
+	}
+	return notify.Decode(s.cfg.Raw("push_config"))
+}
+
+// invalidateLocked drops the cached snapshot. Every Store method that mutates
+// cfg or its raw fields must call this while holding s.mu for writing.
+func (s *Store) invalidateLocked() {
+	s.cache = nil
+}
+
 func (s *Store) Tasks() []*quark.Task {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -518,6 +665,7 @@ func (s *Store) Update(partial map[string]json.RawMessage) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.invalidateLocked()
 	for key, raw := range partial {
 		if !allowed[key] {
 			continue
@@ -574,6 +722,7 @@ func (s *Store) Update(partial map[string]json.RawMessage) error {
 func (s *Store) MutateTasks(fn func([]*quark.Task) ([]*quark.Task, error)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.invalidateLocked()
 	tasks := make([]*quark.Task, 0, len(s.cfg.Tasks))
 	for _, task := range s.cfg.Tasks {
 		tasks = append(tasks, cloneTask(task))
@@ -596,6 +745,7 @@ func (s *Store) ApplyRunResults(bans map[int]string, additions map[int]json.RawM
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.invalidateLocked()
 	for index, ban := range bans {
 		if index >= 0 && index < len(s.cfg.Tasks) {
 			s.cfg.Tasks[index].ShareURLBan = ban
@@ -628,6 +778,7 @@ func (s *Store) ApplyRunResults(bans map[int]string, additions map[int]json.RawM
 func (s *Store) MarkOnceDone(name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.invalidateLocked()
 	for _, task := range s.cfg.Tasks {
 		if task.TaskName != name {
 			continue
@@ -652,6 +803,7 @@ func (s *Store) RenameMagic(id, name string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.invalidateLocked()
 	rules := append([]quark.Rule(nil), s.cfg.MagicRegex...)
 	found := false
 	for index, rule := range rules {
@@ -682,6 +834,7 @@ func (s *Store) UpdateSourceToken(token string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.invalidateLocked()
 	var sourceCfg map[string]any
 	if raw := s.cfg.Raw("source"); len(raw) > 0 {
 		_ = json.Unmarshal(raw, &sourceCfg)

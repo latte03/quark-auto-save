@@ -59,12 +59,14 @@ export function MatchSection({ open }: { open: boolean }) {
   }, [open]);
 
   useEffect(() => {
-    if (!open) return;
+    // 预览只在展开的规则区可见；折叠时继续随 taskname 输入发请求纯属浪费。
+    if (!open || !showRules) return;
     if (!draft.magic_id && !draft.pattern) {
       setSamplePreview("不筛选，保持原名");
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
       previewRename({
         taskname: draft.taskname,
@@ -72,21 +74,31 @@ export function MatchSection({ open }: { open: boolean }) {
         pattern: draft.pattern,
         replace: draft.replace,
         files: ["Black.Mirror.S07E05.mkv"],
-      })
+      }, controller.signal)
         .then((result) => {
-          if (cancelled) return;
+          if (cancelled || controller.signal.aborted) return;
           const file = result.files[0];
           setSamplePreview(file?.matched ? file.renamed : "样本不匹配，跳过");
         })
         .catch(() => {
-          if (!cancelled) setSamplePreview("预览失败");
+          if (!cancelled && !controller.signal.aborted) {
+            setSamplePreview("预览失败");
+          }
         });
     }, 250);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      controller.abort();
     };
-  }, [open, draft.magic_id, draft.pattern, draft.replace, draft.taskname]);
+  }, [
+    open,
+    showRules,
+    draft.magic_id,
+    draft.pattern,
+    draft.replace,
+    draft.taskname,
+  ]);
 
   const ruleName = draft.magic_id
     ? (magicRegex.find((rule) => rule.id === draft.magic_id)?.name ?? "自定义规则")

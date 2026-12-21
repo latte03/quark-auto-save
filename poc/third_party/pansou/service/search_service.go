@@ -1126,6 +1126,11 @@ func isEmpty(line string) bool {
 }
 
 // 将搜索结果按网盘类型分组
+//
+// [QAS vendor patch 9/9] orderedLinks 用 seenOrdered 集合线性收集（原实现每条 link
+// 都要线性扫描 orderedLinks 查重，最坏 O(L²)）；同时把只依赖 result 的插件过滤
+// 查询、来源判断与 Content 小写匹配提到 link 循环外。标题可能被 link.WorkTitle /
+// linkTitleMap 逐条覆盖，所以标题选取与标题关键词匹配仍留在 link 循环内。
 func mergeResultsByType(results []model.SearchResult, keyword string, cloudTypes []string) model.MergedLinks {
 	// 创建合并结果的映射
 	mergedLinks := make(model.MergedLinks, 12) // 预分配容量，假设有12种不同的网盘类型
@@ -1195,6 +1200,43 @@ func mergeResultsByType(results []model.SearchResult, keyword string, cloudTypes
 			}
 		}
 
+		// 以下计算只依赖当前 result，提前到 link 循环外，语义不变。
+		pluginSource := result.UniqueID != "" && strings.Contains(result.UniqueID, "-")
+		pluginName := ""
+		skipKeywordFilter := false
+		if pluginSource {
+			parts := strings.SplitN(result.UniqueID, "-", 2)
+			if len(parts) >= 1 {
+				pluginName = parts[0]
+				// 通过插件注册表动态获取过滤设置
+				if pluginInstance, exists := plugin.GetPluginByName(pluginName); exists {
+					skipKeywordFilter = pluginInstance.SkipServiceFilter()
+				}
+			}
+		}
+
+		// 确定数据来源
+		var source string
+		if result.Channel != "" {
+			// 来自TG频道
+			source = "tg:" + result.Channel
+		} else if pluginSource {
+			// 来自插件：UniqueID格式通常为 "插件名-ID"
+			source = "plugin:" + pluginName
+		} else {
+			// 无法确定来源，使用默认值
+			source = "unknown"
+		}
+
+		// 关键词过滤：插件结果依赖链接标题；Telegram 结果已经经过
+		// t.me/s 的服务端搜索，关键词也可能只出现在简介/正文中，
+		// 不能因为标题字段被日期、格式名或另一作品覆盖而丢弃。
+		// 正文匹配只依赖 result，提前算好；标题匹配仍按每条 link 的最终标题判断。
+		contentMatched := false
+		if !skipKeywordFilter && keyword != "" && result.Channel != "" {
+			contentMatched = strings.Contains(strings.ToLower(result.Content), lowerKeyword)
+		}
+
 		for _, link := range result.Links {
 			// 优先使用链接的WorkTitle字段，如果为空则回退到传统方式
 			title := result.Title // 默认使用消息标题
@@ -1218,44 +1260,14 @@ func mergeResultsByType(results []model.SearchResult, keyword string, cloudTypes
 				}
 			}
 
-			// 检查插件是否需要跳过Service层过滤
-			var skipKeywordFilter bool = false
-			if result.UniqueID != "" && strings.Contains(result.UniqueID, "-") {
-				parts := strings.SplitN(result.UniqueID, "-", 2)
-				if len(parts) >= 1 {
-					pluginName := parts[0]
-					// 通过插件注册表动态获取过滤设置
-					if pluginInstance, exists := plugin.GetPluginByName(pluginName); exists {
-						skipKeywordFilter = pluginInstance.SkipServiceFilter()
-					}
-				}
-			}
-
 			// 关键词过滤：插件结果依赖链接标题；Telegram 结果已经经过
 			// t.me/s 的服务端搜索，关键词也可能只出现在简介/正文中，
 			// 不能因为标题字段被日期、格式名或另一作品覆盖而丢弃。
 			if !skipKeywordFilter && keyword != "" {
 				titleMatched := strings.Contains(strings.ToLower(title), lowerKeyword)
-				contentMatched := result.Channel != "" && strings.Contains(strings.ToLower(result.Content), lowerKeyword)
 				if !titleMatched && !contentMatched {
 					continue
 				}
-			}
-
-			// 确定数据来源
-			var source string
-			if result.Channel != "" {
-				// 来自TG频道
-				source = "tg:" + result.Channel
-			} else if result.UniqueID != "" && strings.Contains(result.UniqueID, "-") {
-				// 来自插件：UniqueID格式通常为 "插件名-ID"
-				parts := strings.SplitN(result.UniqueID, "-", 2)
-				if len(parts) >= 1 {
-					source = "plugin:" + parts[0]
-				}
-			} else {
-				// 无法确定来源，使用默认值
-				source = "unknown"
 			}
 
 			// 赋值给Note前，支持多个关键词裁剪
@@ -1293,20 +1305,15 @@ func mergeResultsByType(results []model.SearchResult, keyword string, cloudTypes
 	// 创建一个有序的链接列表，按原始results中的顺序
 	orderedLinks := make([]model.MergedLink, 0, len(uniqueLinks))
 	linkTypeMap := make(map[string]string) // URL -> Type的映射
+	seenOrdered := make(map[string]struct{}, len(uniqueLinks))
 
 	// 按原始results的顺序收集唯一链接
 	for _, result := range results {
 		for _, link := range result.Links {
 			if mergedLink, exists := uniqueLinks[link.URL]; exists {
-				// 检查是否已经添加过这个链接
-				found := false
-				for _, existing := range orderedLinks {
-					if existing.URL == link.URL {
-						found = true
-						break
-					}
-				}
-				if !found {
+				// 首次出现即固定顺序与 Type；重复链接不再线性扫描 orderedLinks。
+				if _, seen := seenOrdered[link.URL]; !seen {
+					seenOrdered[link.URL] = struct{}{}
 					orderedLinks = append(orderedLinks, mergedLink)
 					linkTypeMap[link.URL] = link.Type
 				}

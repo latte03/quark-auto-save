@@ -140,7 +140,7 @@ export function pansouSearchReady(
 const EMPTY_EMBEDDED: PansouEmbeddedConfig = {};
 
 /** 配置落位是 `source.pansou`（mode + embedded 嵌套），见 `poc/server/store.go`。 */
-export function readPansou(config: AppConfig): PansouShelf {
+export function readPansou(config: Pick<AppConfig, "source">): PansouShelf {
   const pansou = config.source.pansou;
   return {
     mode: resolvePansouMode(pansou.mode),

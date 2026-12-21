@@ -93,10 +93,10 @@ export function previewRename(payload: {
   pattern: string;
   replace: string;
   files: string[];
-}) {
+}, signal?: AbortSignal) {
   return post<{
     pattern: string;
     replace: string;
     files: RenamePreviewItem[];
-  }>("/api/rename/preview", payload);
+  }>("/api/rename/preview", payload, signal ? { signal } : undefined);
 }

@@ -23,17 +23,20 @@ import {
   selectedEvents,
 } from "./notifyEvents";
 import { useAsyncAction } from "./useAsyncAction";
-import { useSettings } from "./SettingsContext";
+import { useSettingsSelector } from "./SettingsContext";
 
 export function NotifySection() {
-  const { config, setConfig } = useSettings();
+  const pushConfig = useSettingsSelector(
+    (value) => value.config.push_config,
+  );
+  const setConfig = useSettingsSelector((value) => value.setConfig);
   const notify = useToast();
   const [newChannel, setNewChannel] = useState("");
   const [testing, runTest] = useAsyncAction();
   const [notifyLog, setNotifyLog] = useState("");
   // events 不是推送渠道：渠道列表单独算，事件订阅单独一块控件。
-  const channels = channelEntries(config.push_config);
-  const events = selectedEvents(config.push_config[EVENTS_KEY]);
+  const channels = channelEntries(pushConfig);
+  const events = selectedEvents(pushConfig[EVENTS_KEY]);
   const allEventsOn = events.length === NOTIFY_EVENTS.length;
 
   const toggleEvent = (key: string) => {
@@ -186,7 +189,7 @@ export function NotifySection() {
           items={[
             { value: "__none__", label: "添加通知渠道…" },
             ...Object.keys(pushLabels)
-              .filter((key) => !(key in config.push_config))
+              .filter((key) => !(key in pushConfig))
               .map((key) => ({ value: key, label: pushLabels[key] ?? key })),
           ]}
           onValueChange={(value) =>
@@ -199,7 +202,7 @@ export function NotifySection() {
           <SelectContent>
             <SelectItem value="__none__">添加通知渠道…</SelectItem>
             {Object.keys(pushLabels)
-              .filter((key) => !(key in config.push_config))
+              .filter((key) => !(key in pushConfig))
               .map((key) => (
                 <SelectItem key={key} value={key}>
                   {pushLabels[key]}
