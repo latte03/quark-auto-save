@@ -246,6 +246,11 @@ export type TaskArchiveSettings = {
   auto_once: boolean;
 };
 
+export type NetworkSettings = {
+  /** 是否显式开启双栈（含 IPv6）监听；默认关闭，保存后需重启生效。 */
+  listen_ipv6: boolean;
+};
+
 export type AppConfig = {
   cookie: string[];
   crontab: string;
@@ -262,6 +267,7 @@ export type AppConfig = {
   local_download: LocalDownload;
   run_logs: RunLogSettings;
   task_archive: TaskArchiveSettings;
+  network: NetworkSettings;
 };
 
 export type TasksPayload = {

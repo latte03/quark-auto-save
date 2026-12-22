@@ -177,6 +177,22 @@ func ensureDefaults(cfg *quark.Config) (defaultsNotice, error) {
 	if err := cfg.SetKey("task_archive", taskArchive); err != nil {
 		return notice, err
 	}
+	// The listener is IPv4-only unless the operator opts in to IPv6. Existing
+	// configs without this section must gain the off switch (not an IPv6
+	// wildcard) when the console is upgraded.
+	network := defaultNetwork()
+	if value := cfg.Raw("network"); len(value) > 0 {
+		var stored map[string]any
+		if err := json.Unmarshal(value, &stored); err == nil && stored != nil {
+			network = mergeLocalDownload(network, stored)
+		}
+	}
+	if _, ok := network["listen_ipv6"].(bool); !ok {
+		network["listen_ipv6"] = false
+	}
+	if err := cfg.SetKey("network", network); err != nil {
+		return notice, err
+	}
 	return notice, nil
 }
 
@@ -197,6 +213,14 @@ func defaultRunLogs() map[string]any {
 // operator archives it (or opts in to automatic archiving here).
 func defaultTaskArchive() map[string]any {
 	return map[string]any{"auto_once": false}
+}
+
+// defaultNetwork keeps public IPv6 listening off. The fnOS launcher passes a
+// wildcard IPv4 address; Go's "tcp" listener turns that into a dual-stack
+// [::]:port socket, so the server explicitly selects tcp4 unless this flag is
+// true.
+func defaultNetwork() map[string]any {
+	return map[string]any{"listen_ipv6": false}
 }
 
 // autoArchiveOnce reports whether a one-shot task that just finished should
@@ -541,6 +565,7 @@ func (s *Store) ConfigView(version string, apiToken string) map[string]any {
 		"local_download": defaultLocalDownload(),
 		"run_logs":       defaultRunLogs(),
 		"task_archive":   defaultTaskArchive(),
+		"network":        defaultNetwork(),
 	} {
 		value := fallback
 		if raw := cfg.Raw(key); len(raw) > 0 {
@@ -565,6 +590,11 @@ func (s *Store) ConfigView(version string, apiToken string) map[string]any {
 		if key == "task_archive" {
 			if stored, ok := value.(map[string]any); ok {
 				value = mergeLocalDownload(defaultTaskArchive(), stored)
+			}
+		}
+		if key == "network" {
+			if stored, ok := value.(map[string]any); ok {
+				value = mergeLocalDownload(defaultNetwork(), stored)
 			}
 		}
 		view[key] = value
@@ -603,6 +633,25 @@ func (s *Store) Crontab() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return crontabValue(s.cfg)
+}
+
+// ListenIPv6 reports whether the operator opted in to dual-stack (IPv6)
+// listening. Missing, malformed or non-boolean values stay off; the setting
+// is read at process start by cmdServe, so changes apply after a restart.
+func (s *Store) ListenIPv6() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	raw := s.cfg.Raw("network")
+	if len(raw) == 0 {
+		return false
+	}
+	var network struct {
+		ListenIPv6 bool `json:"listen_ipv6"`
+	}
+	if err := json.Unmarshal(raw, &network); err != nil {
+		return false
+	}
+	return network.ListenIPv6
 }
 
 // Cookies returns a copy of the configured cookies without building a full
@@ -662,6 +711,7 @@ func (s *Store) Update(partial map[string]json.RawMessage) error {
 		"local_download": true,
 		"run_logs":       true,
 		"task_archive":   true,
+		"network":        true,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -711,6 +761,14 @@ func (s *Store) Update(partial map[string]json.RawMessage) error {
 				return err
 			}
 			continue
+		}
+		if key == "network" {
+			var network struct {
+				ListenIPv6 *bool `json:"listen_ipv6"`
+			}
+			if err := json.Unmarshal(raw, &network); err != nil {
+				return fmt.Errorf("network: %w", err)
+			}
 		}
 		if err := s.cfg.SetKey(key, raw); err != nil {
 			return err

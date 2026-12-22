@@ -39,6 +39,10 @@ function normalizeConfig(raw: AppConfig): AppConfig {
       auto_once: false,
       ...((raw.task_archive ?? {}) as Partial<AppConfig["task_archive"]>),
     },
+    network: {
+      listen_ipv6: false,
+      ...((raw.network ?? {}) as Partial<AppConfig["network"]>),
+    },
   };
 }
 

@@ -1,5 +1,5 @@
 appname=qas-console
-version=0.5.7
+version=0.5.8
 display_name=QAS 控制台
 desc=自托管夸克自动转存控制台（Go + React）。
 source=thirdparty
@@ -15,4 +15,4 @@ desktop_applaunchname=qas-console.main
 service_port=8710
 checkport=true
 ctl_stop=true
-changelog=新增任务归档：支持手动归档/取消归档，可开启一次性任务成功后自动归档（默认关闭）；归档任务不参与调度、运行与统计，不删除任何网盘文件；MCP 新增 archive_task 工具。内置 PanSou 插件由 21 个扩到 73 个，默认启用、可逐个关闭；修复内置/自动模式下盘搜页误判未就绪及归档状态边界问题。本版同时包含 0.5.5–0.5.6 的子目录提示、子目录改名及重复转存、序号冲突、返回路径问题的修复。
+changelog=安全修复：默认关闭 IPv6 监听，仅监听 IPv4，避免 8710 端口直接暴露公网 IPv6；如确有 IPv6 访问需求，可在「设置 → 外部接入」显式开启 IPv6 双栈监听（高风险、默认关闭，保存并重启后生效，开启前请阅读风险提示并配合防火墙或反向代理限制来源）。其余功能与 0.5.7 相同。

@@ -41,6 +41,7 @@ export function useSettingsDraft() {
       local_download: snapshot.local_download,
       run_logs: snapshot.run_logs,
       task_archive: snapshot.task_archive,
+      network: snapshot.network,
     });
     setSavedConfig(saved);
     // 保存期间用户可能继续编辑：草稿变了就保留草稿，但服务端重算的派生字段仍要跟上。

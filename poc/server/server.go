@@ -116,6 +116,11 @@ func New(opts Options) (*Server, error) {
 
 func (s *Server) Handler() http.Handler { return s.mux }
 
+// ListenIPv6Enabled reports the operator's explicit IPv6 opt-in. The listener
+// itself is created by cmdServe before Serve starts, so a change takes effect
+// on the next process start (the settings page says so next to the switch).
+func (s *Server) ListenIPv6Enabled() bool { return s.store.ListenIPv6() }
+
 func (s *Server) routes() {
 	mux := http.NewServeMux()
 	// The MCP endpoint serves tool calls over Streamable HTTP and reaches the

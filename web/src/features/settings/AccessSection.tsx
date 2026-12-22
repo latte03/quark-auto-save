@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { EyeIcon, EyeOffIcon } from "lucide-react";
+import { AlertStrip } from "../../components/AlertStrip";
+import { SwitchField } from "../../components/SwitchField";
 import { Button } from "../../components/ui/button";
 import {
   CodeBlock,
@@ -22,6 +24,8 @@ function mcpEndpoint() {
 
 export function AccessSection() {
   const apiToken = useSettingsSelector((value) => value.config.api_token);
+  const network = useSettingsSelector((value) => value.config.network);
+  const update = useSettingsSelector((value) => value.update);
   const [reveal, setReveal] = useState(false);
   const endpoint = mcpEndpoint();
   const snippet = JSON.stringify(
@@ -104,6 +108,32 @@ export function AccessSection() {
           <FieldDescription>
             也可以用命令行添加：<code>claude mcp add --transport http qas {"<端点>"} --header "Authorization: Bearer {"<token>"}"</code>
           </FieldDescription>
+        </Field>
+
+        <Field>
+          <SwitchField
+            label="IPv6 双栈监听（高风险，默认关闭）"
+            checked={network?.listen_ipv6 ?? false}
+            onCheckedChange={(checked) =>
+              update("network", {
+                ...(network ?? { listen_ipv6: false }),
+                listen_ipv6: checked,
+              })
+            }
+            description={
+              <>
+                默认关闭时只监听 IPv4，不会在 IPv6 上开放 8710。开启并保存后需重启应用或服务才会以双栈（IPv4 + IPv6）重新监听；在公网 IPv6 可达的网络中，登录页与
+                /mcp 端点可能被直接访问，且本服务没有 IP 白名单。仅确有 IPv6 访问需求时开启，并自行用防火墙、反向代理与强密码限制来源。
+              </>
+            }
+          />
+          {network?.listen_ipv6 ? (
+            <AlertStrip
+              tone="danger"
+              title="已选择开启 IPv6 双栈监听（保存并重启后生效）"
+              description="8710 端口可能直接暴露到公网 IPv6，请先确认已有防火墙或反向代理限制访问来源。"
+            />
+          ) : null}
         </Field>
       </div>
     </PageSection>
