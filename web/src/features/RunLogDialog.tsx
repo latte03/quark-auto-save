@@ -3,7 +3,6 @@ import { Check, Copy, Loader2, RotateCw } from "lucide-react";
 import { Button } from "../components/ui/button";
 import {
   Dialog,
-  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -92,7 +91,7 @@ export function RunLogDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[min(820px,calc(100vw-2rem))]">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] w-[min(820px,calc(100vw-2rem))] grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden">
         <DialogHeader>
           <div className="flex items-center gap-2">
             <DialogTitle>{dry ? "运行日志 · 试运行" : "运行日志"}</DialogTitle>
@@ -105,23 +104,26 @@ export function RunLogDialog({
             {dry ? "试运行不写入网盘，也不会计入运行记录。" : ""}
           </DialogDescription>
         </DialogHeader>
-        <DialogBody className="p-0">
+        <div
+          data-slot="dialog-body"
+          className="flex min-h-0 min-w-0 flex-col overflow-hidden p-0"
+        >
           {error ? (
             <div
               role="alert"
-              className="border-b border-danger/30 bg-danger-soft/60 px-4 py-2 text-[12px] text-danger"
+              className="max-h-24 shrink-0 overflow-y-auto border-b border-danger/30 bg-danger-soft/60 px-4 py-2 text-[12px] text-danger [overflow-wrap:anywhere]"
             >
               {error}
             </div>
           ) : null}
-          <div className="flex items-center justify-between border-b border-slate-800 bg-[#0b1220] px-4 py-2">
-            <div className="flex items-center gap-2 font-mono text-[12px] tracking-[0.06em] text-slate-400">
+          <div className="flex min-w-0 shrink-0 items-center justify-between gap-3 border-b border-slate-800 bg-[#0b1220] px-4 py-2">
+            <div className="flex min-w-0 items-center gap-2 font-mono text-[12px] tracking-[0.06em] text-slate-400">
               <span
                 className={`h-1.5 w-1.5 rounded-full ${running ? "animate-pulse-live bg-emerald-400" : "bg-slate-500"}`}
               />
               qas serve · run
             </div>
-            <span className="font-mono text-[12px] text-slate-400">
+            <span className="shrink-0 font-mono text-[12px] text-slate-400">
               {running ? "streaming" : `${lines.length} lines`}
             </span>
           </div>
@@ -133,10 +135,10 @@ export function RunLogDialog({
               stickRef.current =
                 el.scrollHeight - el.scrollTop - el.clientHeight < 24;
             }}
-            className="scrollbar-dark h-[420px] overflow-y-auto bg-[#0b1220] px-4 py-3 font-mono text-[12px] leading-[1.7]"
+            className="scrollbar-dark min-h-0 min-w-0 max-w-full shrink grow basis-[420px] overflow-y-auto bg-[#0b1220] px-4 py-3 font-mono text-[12px] leading-[1.7]"
           >
             {lines.length === 0 ? (
-              <div className="flex h-full items-center justify-center text-slate-400">
+              <div className="flex min-h-full items-center justify-center text-slate-400">
                 {loading ? (
                   <>
                     <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -153,7 +155,10 @@ export function RunLogDialog({
               </div>
             ) : (
               lines.map((line) => (
-                <div key={line.id} className={lineClass(line.text)}>
+                <div
+                  key={line.id}
+                  className={`min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] ${lineClass(line.text)}`}
+                >
                   {line.text || "\u00a0"}
                 </div>
               ))
@@ -166,7 +171,7 @@ export function RunLogDialog({
             ) : null}
             <div ref={bottomRef} />
           </div>
-        </DialogBody>
+        </div>
         <DialogFooter className="justify-between">
           <Button
             variant="ghost"

@@ -1,5 +1,5 @@
 appname=qas-console
-version=0.5.8
+version=0.5.9
 display_name=QAS 控制台
 desc=自托管夸克自动转存控制台（Go + React）。
 source=thirdparty
@@ -15,4 +15,4 @@ desktop_applaunchname=qas-console.main
 service_port=8710
 checkport=true
 ctl_stop=true
-changelog=安全修复：默认关闭 IPv6 监听，仅监听 IPv4，避免 8710 端口直接暴露公网 IPv6；如确有 IPv6 访问需求，可在「设置 → 外部接入」显式开启 IPv6 双栈监听（高风险、默认关闭，保存并重启后生效，开启前请阅读风险提示并配合防火墙或反向代理限制来源）。其余功能与 0.5.7 相同。
+changelog=修复运行日志弹窗在超长链接、长路径和异常错误信息等极端内容下超出窗口的问题：日志自动换行并保留原内容，窄屏和矮屏下高度自适应，标题与操作按钮不会被挤出，超长错误提示独立滚动。包含 0.5.8 安全修复：默认仅监听 IPv4，如需 IPv6 请在「设置 → 外部接入」显式开启并重启，开启前请阅读风险提示。
