@@ -19,6 +19,9 @@ developer.crt
 /agents.local.md
 /scripts/deploy.sh
 
+# 独立的文档子仓库，不随主仓提交
+/quark-auto-save-docs/
+
 # Python 缓存
 __pycache__/
 /.zcode/
