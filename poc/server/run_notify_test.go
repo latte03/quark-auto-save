@@ -111,6 +111,43 @@ func TestRunSummaryDisabledKeepsEventOnly(t *testing.T) {
 	}
 }
 
+func TestRunSummaryMergesTaskFailedEvent(t *testing.T) {
+	// 同一次运行里的 task_failed 事件和运行摘要合并成一条推送，不再各发一条。
+	// 下载到 NAS 缺配置的任务会直接失败，不需要真实的云端请求。
+	config := `{
+	  "cookie": ["__pus=only"],
+	  "webui": {"username": "admin", "password": "test-pass"},
+	  "crontab": "",
+	  "push_config": {"CONSOLE": true},
+	  "tasklist": [{
+	    "taskname": "缺配置任务",
+	    "download_only": true,
+	    "runweek": [1, 2, 3, 4, 5, 6, 7]
+	  }]
+	}`
+	instance, ts := newTestServerWithConfig(t, config)
+	client := loginClient(t, ts.URL)
+	log := runForNotify(t, instance, ts, client, true)
+
+	if count := strings.Count(log, "===============推送通知==============="); count != 1 {
+		t.Fatalf("同一次运行只应推送一次，实际 %d 次:\n%s", count, log)
+	}
+	if count := strings.Count(log, "【夸克自动转存】任务失败"); count != 1 {
+		t.Fatalf("合并标题应为【夸克自动转存】任务失败，实际 %d 次:\n%s", count, log)
+	}
+	for _, want := range []string{
+		"执行 1 个任务，0 个文件已转存，1 个任务失败",
+		"—— 任务失败 ——",
+		"任务：缺配置任务",
+		"原因：仅下载任务缺少「下载到 NAS」配置",
+		"1/1 个渠道推送成功",
+	} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("合并推送缺少 %q:\n%s", want, log)
+		}
+	}
+}
+
 func TestRunSummarySkippedOnDryRun(t *testing.T) {
 	// 演练不推送，即使开关开启。
 	instance, ts := newRunNotifyServer(t, `{"CONSOLE": true}`)

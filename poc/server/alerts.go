@@ -6,6 +6,15 @@ import (
 	"qas-poc/notify"
 )
 
+// The event batcher merges pushes that arrive close together into one message:
+// the download batches of a run usually finish within seconds of each other,
+// and a full-storage failure raises disk_low plus download_failed at once.
+// Variables rather than constants so tests can shrink the windows.
+var (
+	notifyBatchQuiet   = notify.DefaultBatchQuiet
+	notifyBatchMaxWait = notify.DefaultBatchMaxWait
+)
+
 // attachEventAlerts binds the download queue to the event alerts of the push
 // configuration the console has right now.
 //

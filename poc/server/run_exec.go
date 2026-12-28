@@ -70,7 +70,7 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		logf("")
 	}
 	if spec.SignOnly {
-		s.sendNotifications(out, snapshot.Push, collected)
+		s.sendNotifications(out, snapshot.Push, nil, collected)
 		logf("===============程序结束===============")
 		return nil
 	}
@@ -376,10 +376,16 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		summary += fmt.Sprintf("\n运行时长: %.2fs", time.Since(started).Seconds())
 		messages = append([]string{summary}, messages...)
 	}
-	if len(messages) > 0 {
+	// 本次运行期间排队的事件（如 task_failed）从批处理缓冲里取出，和运行摘要
+	// 合并成一条推送；没被取走的下载完成/失败等事件由批处理定时器合并发送。
+	var pending []notify.BatchItem
+	if write && alerts != nil {
+		pending = alerts.Drain()
+	}
+	if len(messages) > 0 || len(pending) > 0 {
 		if write {
-			s.sendNotifications(out, snapshot.Push, messages)
-		} else {
+			s.sendNotifications(out, snapshot.Push, pending, messages)
+		} else if len(messages) > 0 {
 			logf("（演练）跳过推送：%d 条通知", len(messages))
 		}
 	}
@@ -418,16 +424,23 @@ func raiseTaskFailed(alerts *notify.Emitter, run *Run, taskName, reason string) 
 		fmt.Sprintf("任务：%s\n原因：%s", taskName, reason))
 }
 
-// sendNotifications pushes the aggregated run summary; failures stay in the
-// run log and never abort the transfer.
-func (s *Server) sendNotifications(out io.Writer, cfg notify.Config, messages []string) {
+// sendNotifications pushes the aggregated run summary merged with any events
+// that were still buffered during the run (pending); failures stay in the run
+// log and never abort the transfer.
+func (s *Server) sendNotifications(out io.Writer, cfg notify.Config, pending []notify.BatchItem, messages []string) {
 	body := strings.TrimSpace(strings.Join(messages, "\n"))
-	if body == "" {
+	items := make([]notify.BatchItem, 0, len(pending)+1)
+	if body != "" {
+		items = append(items, notify.BatchItem{Title: notify.TitlePrefix, Content: body})
+	}
+	items = append(items, pending...)
+	if len(items) == 0 {
 		return
 	}
+	title, content := notify.MergeBatch(items)
 	logf := func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }
 	logf("===============推送通知===============")
-	results := notify.New(out).Send(context.Background(), cfg, "【夸克自动转存】", body)
+	results := notify.New(out).Send(context.Background(), cfg, title, content)
 	if summary := notify.Summarize(results); summary != "" {
 		logf("%s", summary)
 	}

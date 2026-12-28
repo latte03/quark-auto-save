@@ -1090,11 +1090,15 @@ func (j *downloadJob) notifyFinish(status string) {
 // the one emitter of the process: the first call (at startup, see alerts.go)
 // creates it, later calls (one per run) only refresh the configuration, so two
 // emitters can never push the same event and the dedup memory survives.
+//
+// The emitter merges events that arrive close together (several batches of a
+// run finishing within the batch window) into one message. An emitter created
+// before a window is configured keeps that window until the process restarts.
 func (q *downloadQueue) bindAlerts(sender *notify.Sender, cfg notify.Config) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.alerts == nil {
-		q.alerts = notify.NewEmitter(sender, cfg)
+		q.alerts = notify.NewBatchedEmitter(sender, cfg, notifyBatchQuiet, notifyBatchMaxWait)
 		return
 	}
 	q.alerts.Rebind(cfg)

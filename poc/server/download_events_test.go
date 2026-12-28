@@ -90,14 +90,74 @@ func eventChannel(t *testing.T, events any) (*eventRecorder, []byte) {
 	return recorder, encoded
 }
 
+// withNotifyBatch shrinks the event batching window for the duration of a test.
+func withNotifyBatch(t *testing.T, quiet, maxWait time.Duration) {
+	t.Helper()
+	previousQuiet, previousMax := notifyBatchQuiet, notifyBatchMaxWait
+	notifyBatchQuiet, notifyBatchMaxWait = quiet, maxWait
+	t.Cleanup(func() {
+		notifyBatchQuiet, notifyBatchMaxWait = previousQuiet, previousMax
+	})
+}
+
 // newEventQueue builds a queue that carries only the alert emitter: the event
-// layer must work without the persistence writer and without a transfer.
+// layer must work without the persistence writer and without a transfer. The
+// batching window is disabled so every event is pushed synchronously.
 func newEventQueue(t *testing.T, events any) (*downloadQueue, *eventRecorder) {
 	t.Helper()
+	return newBatchedEventQueue(t, events, 0, 0)
+}
+
+// newBatchedEventQueue is newEventQueue with an explicit merge window.
+func newBatchedEventQueue(t *testing.T, events any, quiet, maxWait time.Duration) (*downloadQueue, *eventRecorder) {
+	t.Helper()
+	withNotifyBatch(t, quiet, maxWait)
 	recorder, encoded := eventChannel(t, events)
 	queue := &downloadQueue{jobs: map[string]*downloadJob{}, logger: log.New(io.Discard, "", 0)}
 	queue.bindAlerts(notify.New(io.Discard), notify.Decode(encoded))
 	return queue, recorder
+}
+
+// TestBatchedEventsMergeIntoOneMessage pins the merging behavior: two batches
+// finishing inside the window arrive as one push carrying both bodies.
+func TestBatchedEventsMergeIntoOneMessage(t *testing.T) {
+	queue, recorder := newBatchedEventQueue(t, nil, 40*time.Millisecond, time.Second)
+	first := &downloadJob{ID: "dl-merge-1", TaskName: "第一批", Root: "/vol2/tv/第一批"}
+	first.status, first.done = "done", 1
+	second := &downloadJob{ID: "dl-merge-2", TaskName: "第二批", Root: "/vol2/tv/第二批"}
+	second.status, second.done = "done", 2
+	queue.finishJob(first, "done")
+	queue.finishJob(second, "done")
+
+	recorder.waitHit(t)
+	recorder.expectNoMore(t)
+	titles, bodies := recorder.seen()
+	if len(titles) != 1 || titles[0] != notify.EventTitle(notify.EventDownloadDone) {
+		t.Fatalf("titles = %v", titles)
+	}
+	if !strings.Contains(bodies[0], "第一批") || !strings.Contains(bodies[0], "第二批") {
+		t.Fatalf("合并后的正文缺少批次：%q", bodies[0])
+	}
+}
+
+// TestBatchedDiskLowMergesWithDownloadFailed keeps both events of a full-disk
+// failure in one merged message instead of pushing twice.
+func TestBatchedDiskLowMergesWithDownloadFailed(t *testing.T) {
+	queue, recorder := newBatchedEventQueue(t, nil, 40*time.Millisecond, time.Second)
+	job := &downloadJob{ID: "dl-merge-low", TaskName: "磁盘测试", Root: t.TempDir()}
+	job.fail(ensureFreeSpace(job.Root, 1<<20))
+	queue.raiseEvent(job, "failed")
+
+	recorder.waitHit(t)
+	recorder.expectNoMore(t)
+	titles, bodies := recorder.seen()
+	want := notify.TitlePrefix + "磁盘空间不足、下载失败"
+	if len(titles) != 1 || titles[0] != want {
+		t.Fatalf("titles = %v, want [%q]", titles, want)
+	}
+	if !strings.Contains(bodies[0], "—— 磁盘空间不足 ——") || !strings.Contains(bodies[0], "—— 下载失败 ——") {
+		t.Fatalf("合并正文缺少分节：%q", bodies[0])
+	}
 }
 
 func TestDiskLowReasonMatchesEnsureFreeSpace(t *testing.T) {
@@ -224,6 +284,7 @@ func TestQueueWithoutAlertsStaysQuiet(t *testing.T) {
 // emitter instead of adding one that would push the same event again.
 func TestAlertRebindKeepsOneEmitter(t *testing.T) {
 	// 只留 download_failed，让"推一次"可以用一次 hit 判断。
+	withNotifyBatch(t, 0, 0)
 	recorder, encoded := eventChannel(t, []any{"download_failed"})
 	queue := &downloadQueue{jobs: map[string]*downloadJob{}, logger: log.New(io.Discard, "", 0)}
 	bind := func() {
@@ -254,6 +315,8 @@ func TestAlertRebindKeepsOneEmitter(t *testing.T) {
 // batch restored from downloads.json fails its prepare before any task run has
 // happened, and the startup binding in New() must still push once - exactly once.
 func TestRestoredBatchAlertsAtStartup(t *testing.T) {
+	// 批处理窗口缩小，测试不必等默认的 5 秒。
+	withNotifyBatch(t, 20*time.Millisecond, time.Second)
 	recorder, encoded := eventChannel(t, []any{"download_failed"})
 	dir := t.TempDir()
 	config := `{

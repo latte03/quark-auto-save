@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Event-granularity alerts. push_config.events selects which of them are
@@ -21,10 +22,10 @@ const (
 // the event's meaning, so it lives next to the event name instead of being
 // repeated by every caller.
 var eventTitles = map[string]string{
-	EventDownloadDone:   "【夸克自动转存】下载完成",
-	EventDownloadFailed: "【夸克自动转存】下载失败",
-	EventDiskLow:        "【夸克自动转存】磁盘空间不足",
-	EventTaskFailed:     "【夸克自动转存】任务失败",
+	EventDownloadDone:   TitlePrefix + "下载完成",
+	EventDownloadFailed: TitlePrefix + "下载失败",
+	EventDiskLow:        TitlePrefix + "磁盘空间不足",
+	EventTaskFailed:     TitlePrefix + "任务失败",
 }
 
 // EventNames lists the known events in display order.
@@ -126,6 +127,17 @@ type Emitter struct {
 	cfg    Config
 	events eventSet
 	seen   map[string]struct{}
+
+	// Message merging. quiet and maxWait are fixed at construction; zero
+	// windows keep the immediate push of a plain emitter.
+	quiet   time.Duration
+	maxWait time.Duration
+	// batch holds queued pushes until the merge timer fires; timerGen lets a
+	// stale timer ignore itself after the batch was drained or rescheduled.
+	batch    []BatchItem
+	firstAt  time.Time
+	timer    *time.Timer
+	timerGen uint64
 }
 
 // NewEmitter binds an emitter to one push configuration.
@@ -133,6 +145,28 @@ func NewEmitter(sender *Sender, cfg Config) *Emitter {
 	events, unknown := cfg.resolveEvents()
 	warnUnknownEvents(sender, unknown)
 	return &Emitter{Sender: sender, cfg: cfg, events: events, seen: map[string]struct{}{}}
+}
+
+// NewBatchedEmitter is NewEmitter with message merging: pushes that arrive
+// within quiet of the previous one are collected and sent together as one
+// message; maxWait caps how long the first buffered push is held while new
+// pushes keep arriving. Zero windows mean immediate pushing (NewEmitter).
+func NewBatchedEmitter(sender *Sender, cfg Config, quiet, maxWait time.Duration) *Emitter {
+	emitter := NewEmitter(sender, cfg)
+	if quiet < 0 {
+		quiet = 0
+	}
+	if maxWait < 0 {
+		maxWait = 0
+	}
+	emitter.quiet = quiet
+	emitter.maxWait = maxWait
+	return emitter
+}
+
+// batching reports whether pushes are buffered for merging.
+func (e *Emitter) batching() bool {
+	return e.quiet > 0 || e.maxWait > 0
 }
 
 // Rebind replaces the push configuration of a long-lived emitter: the console
@@ -181,6 +215,10 @@ func (e *Emitter) Enabled(event string) bool {
 // same event only once, so a batch that keeps hitting a full storage space
 // cannot send the same alert on every retry. An empty key means "always push",
 // and empty content is refused because a channel push without a body is noise.
+//
+// On a batched emitter the accepted alert is queued and sent later together
+// with the other buffered pushes, so Emit returns nil; the event filter and
+// the dedup memory are still applied when Emit is called.
 func (e *Emitter) Emit(ctx context.Context, event, key, content string) []Result {
 	if e == nil || strings.TrimSpace(content) == "" {
 		return nil
@@ -189,15 +227,116 @@ func (e *Emitter) Emit(ctx context.Context, event, key, content string) []Result
 	if !ok {
 		return nil
 	}
+	title := EventTitle(event)
+	if title == "" {
+		title = TitlePrefix
+	}
+	if e.batching() {
+		e.enqueue(title, content)
+		return nil
+	}
 	sender := e.Sender
 	if sender == nil {
 		sender = New(nil)
 	}
-	title := EventTitle(event)
-	if title == "" {
-		title = "【夸克自动转存】"
-	}
 	return sender.Send(ctx, cfg, title, content)
+}
+
+// enqueue buffers one push and schedules the merge timer for the earliest
+// flush time: quiet after this push, but never later than maxWait after the
+// first buffered push.
+func (e *Emitter) enqueue(title, content string) {
+	now := time.Now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.batch) == 0 {
+		e.firstAt = now
+	}
+	e.batch = append(e.batch, BatchItem{Title: title, Content: content})
+	deadline := now.Add(e.quiet)
+	if e.maxWait > 0 {
+		if limit := e.firstAt.Add(e.maxWait); limit.Before(deadline) {
+			deadline = limit
+		}
+	}
+	delay := deadline.Sub(now)
+	if delay < 0 {
+		delay = 0
+	}
+	e.timerGen++
+	generation := e.timerGen
+	if e.timer != nil {
+		e.timer.Stop()
+	}
+	e.timer = time.AfterFunc(delay, func() { e.timerFired(generation) })
+}
+
+// timerFired flushes the buffer unless the timer was superseded or the batch
+// was already drained.
+func (e *Emitter) timerFired(generation uint64) {
+	e.mu.Lock()
+	if generation != e.timerGen || len(e.batch) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	items, cfg := e.takeBatchLocked()
+	e.mu.Unlock()
+	e.sendBatch(context.Background(), cfg, items)
+}
+
+// Drain removes and returns the buffered pushes without sending them, so a
+// caller (the run summary) can fold them into its own message. The pending
+// merge timer is stopped; a plain emitter has nothing buffered.
+func (e *Emitter) Drain() []BatchItem {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.takeBatchLockedItems()
+}
+
+// Flush sends everything buffered right now as one message. A plain emitter
+// has nothing buffered and returns nil.
+func (e *Emitter) Flush(ctx context.Context) []Result {
+	if e == nil || !e.batching() {
+		return nil
+	}
+	e.mu.Lock()
+	items, cfg := e.takeBatchLocked()
+	e.mu.Unlock()
+	return e.sendBatch(ctx, cfg, items)
+}
+
+// takeBatchLocked removes the buffer and disarms the timer. Caller holds e.mu.
+func (e *Emitter) takeBatchLocked() ([]BatchItem, Config) {
+	return e.takeBatchLockedItems(), e.cfg
+}
+
+// takeBatchLockedItems removes the buffer and disarms the timer. Caller holds e.mu.
+func (e *Emitter) takeBatchLockedItems() []BatchItem {
+	items := e.batch
+	e.batch = nil
+	e.firstAt = time.Time{}
+	e.timerGen++
+	if e.timer != nil {
+		e.timer.Stop()
+		e.timer = nil
+	}
+	return items
+}
+
+// sendBatch merges the items into one message and pushes it.
+func (e *Emitter) sendBatch(ctx context.Context, cfg Config, items []BatchItem) []Result {
+	if len(items) == 0 {
+		return nil
+	}
+	title, body := MergeBatch(items)
+	sender := e.Sender
+	if sender == nil {
+		sender = New(nil)
+	}
+	return sender.Send(ctx, cfg, title, body)
 }
 
 // accept checks the event filter and records (event, key) in one critical
