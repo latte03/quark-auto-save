@@ -158,11 +158,12 @@ func (s *Server) buildTools() []*Tool {
 			Handler: s.toolAddTask,
 		},
 		{
-			Name:        "update_task",
-			Description: "按序号整体更新任务。请先 get_task 取回对象，修改后再提交；未知字段会保留。",
+			Name: "update_task",
+			Description: "按序号局部更新任务：只传要修改的字段，未传字段保持原值；传空字符串或空数组可清空对应字段。" +
+				"runweek/runtime 支持数组或逗号分隔字符串（元素被字符串化也会归一化）；未知字段会保留。",
 			Schema: objectSchema(map[string]any{
 				"index": integerSchema("任务序号，从 0 开始"),
-				"task":  taskSchema("完整任务对象"),
+				"task":  taskSchema("要修改的任务字段（局部对象）"),
 			}, "index", "task"),
 			Write:   true,
 			Handler: s.toolUpdateTask,
@@ -706,6 +707,9 @@ func (s *Server) toolAddTask(ctx context.Context, args map[string]any) (any, err
 	if err != nil {
 		return nil, err
 	}
+	if err := normalizeTaskFields(task); err != nil {
+		return nil, err
+	}
 	var data map[string]any
 	if err := s.api.post(ctx, "/api/tasks", map[string]any{"task": task}, &data); err != nil {
 		return nil, err
@@ -725,6 +729,14 @@ func (s *Server) toolUpdateTask(ctx context.Context, args map[string]any) (any, 
 	if err != nil {
 		return nil, err
 	}
+	if err := normalizeTaskFields(task); err != nil {
+		return nil, err
+	}
+	current, err := s.fetchTaskAt(ctx, index)
+	if err != nil {
+		return nil, err
+	}
+	task = mergeTaskPatch(current, task)
 	var data map[string]any
 	path := fmt.Sprintf("/api/tasks/%d", index)
 	if err := s.api.put(ctx, path, map[string]any{"task": task}, &data); err != nil {
@@ -809,6 +821,11 @@ func (s *Server) toolRunTasks(ctx context.Context, args map[string]any) (any, er
 	task, hasTask := args["task"].(map[string]any)
 	if hasTask && len(indices) > 0 {
 		return nil, errors.New("task 与 tasks 不能同时指定")
+	}
+	if hasTask {
+		if err := normalizeTaskFields(task); err != nil {
+			return nil, err
+		}
 	}
 	body := map[string]any{"tasks": indices, "write": write}
 	if hasTask {
@@ -1189,6 +1206,17 @@ func (s *Server) fetchTasks(ctx context.Context) ([]map[string]any, error) {
 		return nil, err
 	}
 	return payload.Tasks, nil
+}
+
+func (s *Server) fetchTaskAt(ctx context.Context, index int) (map[string]any, error) {
+	tasks, err := s.fetchTasks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if index < 0 || index >= len(tasks) {
+		return nil, fmt.Errorf("任务序号 %d 超出范围 0..%d", index, len(tasks)-1)
+	}
+	return tasks[index], nil
 }
 
 func (s *Server) latestRunID(ctx context.Context) (string, error) {

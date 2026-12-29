@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +19,8 @@ type fakeAPI struct {
 	deletes   []map[string]any
 	taskPosts int
 	patches   []map[string]any
+	taskPuts  []fakePost
+	tasks     []map[string]any
 	// queue and cloud batch/exploration payloads, recorded to prove which path
 	// and which query the tools actually hit.
 	downloadQueries []string
@@ -59,10 +62,14 @@ func (f *fakeAPI) handler(t *testing.T) http.HandlerFunc {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/status":
 			write(w, map[string]any{"task_count": 2, "banned_count": 0, "crontab": "0 8 * * *"})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/tasks":
-			write(w, map[string]any{"tasks": []map[string]any{
-				{"index": 0, "taskname": "剧A", "shareurl": "https://pan.quark.cn/s/aaa", "savepath": "/tv/剧A"},
-				{"index": 1, "taskname": "剧B", "shareurl": "https://pan.quark.cn/s/bbb", "savepath": "/tv/剧B"},
-			}})
+			tasks := f.tasks
+			if tasks == nil {
+				tasks = []map[string]any{
+					{"index": 0, "taskname": "剧A", "shareurl": "https://pan.quark.cn/s/aaa", "savepath": "/tv/剧A"},
+					{"index": 1, "taskname": "剧B", "shareurl": "https://pan.quark.cn/s/bbb", "savepath": "/tv/剧B"},
+				}
+			}
+			write(w, map[string]any{"tasks": tasks})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/config":
 			write(w, map[string]any{
 				"cookie":    []string{"__pus=SECRET"},
@@ -100,6 +107,15 @@ func (f *fakeAPI) handler(t *testing.T) http.HandlerFunc {
 			f.taskPosts++
 			f.mu.Unlock()
 			write(w, map[string]any{"tasks": []any{}})
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/tasks/"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.mu.Lock()
+			f.taskPuts = append(f.taskPuts, fakePost{path: r.URL.Path, body: body})
+			f.mu.Unlock()
+			write(w, map[string]any{"tasks": []map[string]any{
+				{"index": 0, "taskname": "剧A"},
+			}})
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/tasks/") && strings.HasSuffix(r.URL.Path, "/archive"):
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -503,6 +519,158 @@ func TestSetCrontabSanitizesResult(t *testing.T) {
 	text := resultText(t, result)
 	if strings.Contains(text, "SECRET") {
 		t.Fatalf("result leaked secrets: %s", text)
+	}
+}
+
+func TestUpdateTaskMergesPartialAndNormalizesArrays(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	fake.tasks = []map[string]any{
+		{
+			"index":       0,
+			"taskname":    "剧A",
+			"shareurl":    "https://pan.quark.cn/s/aaa",
+			"savepath":    "/tv/剧A",
+			"addition":    map[string]any{"alist": map[string]any{"enable": true}},
+			"custom_flag": "keep-me",
+			"runweek":     []any{1, 2, 3},
+			"runtime":     []any{"08:00"},
+			"disabled":    false,
+			"status":      "tracking",
+			"next_run":    "明天 08:00",
+			"next_run_at": "2026-12-30T08:00:00+08:00",
+			"latest":      "—",
+			"progress":    map[string]any{"saved": 0},
+			"magic_name":  "$TV",
+		},
+		{
+			"index":     1,
+			"taskname":  "剧B",
+			"shareurl":  "https://pan.quark.cn/s/bbb",
+			"savepath":  "/tv/剧B",
+			"runweek":   []any{4, 5},
+			"runtime":   []any{"20:00"},
+			"addition":  map[string]any{},
+			"custom_id": "b",
+		},
+	}
+	result := callTool(t, server, "update_task", map[string]any{
+		"index": 1,
+		"task": map[string]any{
+			"runweek":  []any{"4", "6", "4"},
+			"runtime":  "19:30, 21:00",
+			"disabled": true,
+		},
+	})
+	if result.IsError {
+		t.Fatal(resultText(t, result))
+	}
+	if len(fake.taskPuts) != 1 {
+		t.Fatalf("task puts = %d, want 1", len(fake.taskPuts))
+	}
+	put := fake.taskPuts[0]
+	if put.path != "/api/tasks/1" {
+		t.Fatalf("put path = %q", put.path)
+	}
+	task, _ := put.body["task"].(map[string]any)
+	if task == nil {
+		t.Fatalf("put body = %#v", put.body)
+	}
+	if task["taskname"] != "剧B" || task["shareurl"] != "https://pan.quark.cn/s/bbb" || task["savepath"] != "/tv/剧B" {
+		t.Fatalf("omitted fields were reset: %#v", task)
+	}
+	if task["custom_id"] != "b" {
+		t.Fatalf("unknown field was dropped: %#v", task)
+	}
+	if task["disabled"] != true {
+		t.Fatalf("patched disabled = %v", task["disabled"])
+	}
+	if want := []any{float64(4), float64(6)}; !reflect.DeepEqual(task["runweek"], want) {
+		t.Fatalf("runweek = %#v, want %#v", task["runweek"], want)
+	}
+	if want := []any{"19:30", "21:00"}; !reflect.DeepEqual(task["runtime"], want) {
+		t.Fatalf("runtime = %#v, want %#v", task["runtime"], want)
+	}
+	for key := range derivedTaskKeys {
+		if _, present := task[key]; present {
+			t.Fatalf("derived field %q was sent back: %#v", key, task)
+		}
+	}
+}
+
+func TestNormalizeTaskFieldsAcceptsStringifiedArrays(t *testing.T) {
+	cases := []struct {
+		name    string
+		task    map[string]any
+		runweek []int
+		runtime []string
+	}{
+		{
+			name:    "string items",
+			task:    map[string]any{"runweek": []any{"2", "4"}, "runtime": []any{"08:00", "\"20:00\""}},
+			runweek: []int{2, 4},
+			runtime: []string{"08:00", "20:00"},
+		},
+		{
+			name:    "json array strings",
+			task:    map[string]any{"runweek": "[1, 3, 5]", "runtime": "[\"08:00\", \"20:00\"]"},
+			runweek: []int{1, 3, 5},
+			runtime: []string{"08:00", "20:00"},
+		},
+		{
+			name:    "comma strings",
+			task:    map[string]any{"runweek": "1,3,3", "runtime": "08:00, 20:00"},
+			runweek: []int{1, 3},
+			runtime: []string{"08:00", "20:00"},
+		},
+		{
+			name:    "empty clears",
+			task:    map[string]any{"runweek": "", "runtime": []any{}},
+			runweek: []int{},
+			runtime: []string{},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if err := normalizeTaskFields(c.task); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(c.task["runweek"], c.runweek) {
+				t.Fatalf("runweek = %#v, want %#v", c.task["runweek"], c.runweek)
+			}
+			if !reflect.DeepEqual(c.task["runtime"], c.runtime) {
+				t.Fatalf("runtime = %#v, want %#v", c.task["runtime"], c.runtime)
+			}
+		})
+	}
+	for _, invalid := range []any{[]any{"8"}, []any{"1.5"}, []any{"mon"}} {
+		task := map[string]any{"runweek": invalid}
+		if err := normalizeTaskFields(task); err == nil {
+			t.Fatalf("runweek %#v should be rejected", invalid)
+		}
+	}
+}
+
+func TestTaskSchemaExposesRuntimeAndPersistedFields(t *testing.T) {
+	server, _, _ := newTestServer(t, false)
+	catalog := toolCatalog(t, server)
+	update := schemaOf(t, catalog, "update_task")
+	taskProp := schemaProperty(t, update, "task")
+	props, _ := taskProp["properties"].(map[string]any)
+	for _, key := range []string{
+		"runweek", "runtime", "magic_id", "mode", "verify", "refresh", "episodes",
+		"resave", "priority", "local_download", "addition",
+	} {
+		if props[key] == nil {
+			t.Fatalf("task schema missing %q", key)
+		}
+	}
+	runtimeProp, _ := props["runtime"].(map[string]any)
+	if runtimeProp["type"] != "array" {
+		t.Fatalf("runtime schema = %#v", runtimeProp)
+	}
+	items, _ := runtimeProp["items"].(map[string]any)
+	if items["type"] != "string" {
+		t.Fatalf("runtime items schema = %#v", items)
 	}
 }
 
