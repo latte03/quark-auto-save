@@ -34,7 +34,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	// mode=remote 才是"只用远程"，mode=embedded 失败则报错而不是换源。
 	panMode := s.resolvePansouMode(options.PanSou)
 	panReady := options.PanSou.Enable && panMode != ""
-	if !cloudReady && !panReady {
+	xiagebaReady := options.Xiageba.Enable
+	if !cloudReady && !panReady && !xiagebaReady {
 		switch {
 		case cloudConfigured:
 			writeError(w, http.StatusBadRequest, "CloudSaver 缺少账号密码或 Token，请到「设置 → 搜索源」补全")
@@ -59,7 +60,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			}
 			writeError(w, http.StatusBadRequest, "搜索源已启用但配置不完整，请到「设置 → 搜索源」补全")
 		default:
-			writeError(w, http.StatusBadRequest, "未配置搜索源，请先到「设置 → 搜索源」启用 PanSou 或 CloudSaver")
+			writeError(w, http.StatusBadRequest, "未配置搜索源，请先到「设置 → 搜索源」启用 PanSou、CloudSaver 或下歌吧")
 		}
 		return
 	}
@@ -69,6 +70,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	options.CloudSaver.Enable = cloudReady
 	options.PanSou.Enable = panReady
+	options.Xiageba.Enable = xiagebaReady
 	options.HTTP = s.http
 
 	// 检索参数全部可选：不传时与旧的 /api/search 行为完全一致。
@@ -79,7 +81,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if panReady && panMode == source.PanSouModeEmbedded {
 		// 内置路径：pansou 由 bridge 直调，CloudSaver 仍走 source；
 		// 两路结果在 searchEmbedded 里用 source.MergeResults 合并成同一形状。
-		results, messages = s.searchEmbedded(r.Context(), keyword, query, options, cloudReady)
+		results, messages = s.searchEmbedded(r.Context(), keyword, query, options, cloudReady || xiagebaReady)
 	} else {
 		var token string
 		results, messages, token = source.SearchContext(r.Context(), keyword, query, options)
@@ -95,9 +97,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 
 	// verify 过滤发生在所有缓存之后（pansou 两级缓存 + source 单飞缓存），
 	// 所以它既不影响缓存键，也不会因为打开校验而多打一次上游。
-	verified := verifyOutcome{Results: results, Available: s.verifyAvailable(options.PanSou)}
+	verified := verifyOutcome{Results: results, Available: s.verifyAvailable(options.PanSou) || xiagebaReady}
 	if query.Verify {
-		verified = s.filterVerifiedResults(r.Context(), options.PanSou, results)
+		verified = s.filterVerifiedResults(r.Context(), options.PanSou, results, xiagebaReady)
 	}
 	effectiveMode := ""
 	if panReady {

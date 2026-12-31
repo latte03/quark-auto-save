@@ -1,4 +1,4 @@
-import { memo, useCallback, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -23,17 +23,24 @@ import { Skeleton } from "../components/ui/skeleton";
 import { useToast } from "../components/ToastProvider";
 import { ResultCard } from "./search/ResultCard";
 import { SearchGuide } from "./search/SearchGuide";
+import { DiscoverySection } from "./discovery/DiscoverySection";
 import {
   diskTypeLabel,
   diskTypeOptions,
+  searchResultKey,
   seedFromResult,
   shareUrlWithPassword,
+  supportsQuarkTaskActions,
 } from "./search/model";
 import {
   useSearchPage,
   type SearchPageState,
   type SearchSource,
 } from "./search/useSearchPage";
+import {
+  resolutionErrorMessage,
+  useSearchResolver,
+} from "./search/useSearchResolution";
 
 type ProbeState = {
   open: boolean;
@@ -45,8 +52,10 @@ type ProbeState = {
 type CheckState = { loading: boolean; state?: LinkState; error: string };
 
 type SearchPageProps = {
-  /** 与任务面板相同的判定：CloudSaver 或 PanSou 至少一个可用。 */
+  /** 与任务面板相同的判定：下歌吧、CloudSaver 或 PanSou 至少一个可用。 */
   searchReady: boolean;
+  /** 只有显式启用下歌吧时才加载其发现页并请求第三方接口。 */
+  xiagebaEnabled?: boolean;
   /** 打开任务页同一个 TaskSheet，只预填 shareurl / taskname。 */
   onNewTask: (seed: TaskSeed) => void;
   onOpenSettings: () => void;
@@ -85,10 +94,25 @@ function FilterChip({
   );
 }
 
+type KeywordSeed = {
+  keyword: string;
+  nonce: number;
+};
+
 /** 关键词与高级输入都留在表单内：打字不会驱动父页和结果卡片重渲染。 */
-function SearchForm({ search }: { search: SearchPageState }) {
+function SearchForm({
+  search,
+  keywordSeed,
+}: {
+  search: SearchPageState;
+  keywordSeed: KeywordSeed | null;
+}) {
   const [keyword, setKeyword] = useState("");
   const [advanced, setAdvanced] = useState(false);
+
+  useEffect(() => {
+    if (keywordSeed) setKeyword(keywordSeed.keyword);
+  }, [keywordSeed]);
 
   return (
     <section className="overflow-hidden rounded-panel bg-panel shadow-panel">
@@ -196,8 +220,8 @@ function SearchForm({ search }: { search: SearchPageState }) {
               />
             </label>
             <p className="text-[12px] text-subtle sm:col-span-2">
-              频道与插件按回车或点「搜索」生效。来源、频道、插件都是服务端参数，
-              服务端还没实现的项会被忽略（结果里可能仍混有其他来源）。
+              频道与插件按回车或点「搜索」生效，只约束 PanSou；下歌吧会按当前
+              网盘筛选参与聚合，不受频道与插件限制。
             </p>
           </div>
         ) : null}
@@ -291,12 +315,14 @@ function ResultItem({
   const notify = useToast();
   const [probe, setProbe] = useState<ProbeState | null>(null);
   const [check, setCheck] = useState<CheckState | null>(null);
+  const resolver = useSearchResolver(hit);
   const canCopy = canCopyText();
   const effective: SearchResult = check?.state
-    ? { ...hit, state: check.state }
-    : hit;
+    ? { ...resolver.effective, state: check.state }
+    : resolver.effective;
+  const taskActions = supportsQuarkTaskActions(effective);
 
-  const openProbe = () => {
+  const openProbe = async () => {
     if (probe?.open) {
       setProbe((prev) => (prev ? { ...prev, open: false } : prev));
       return;
@@ -310,8 +336,14 @@ function ResultItem({
       setProbe((prev) => (prev ? { ...prev, open: true } : prev));
       return;
     }
+    let target: SearchResult;
+    try {
+      target = await resolver.ensureResolved();
+    } catch {
+      return;
+    }
     setProbe({ open: true, loading: true, error: "", data: null });
-    shareSummary({ shareurl: hit.shareurl })
+    shareSummary({ shareurl: target.shareurl })
       .then((data) => {
         setProbe((prev) => ({
           open: prev?.open ?? true,
@@ -333,42 +365,66 @@ function ResultItem({
       });
   };
 
-  const runCheck = () => {
+  const runCheck = async () => {
     setCheck({ loading: true, error: "" });
-    // 校验接口尚未落地时这里会拿到 404/405，按「未启用校验」提示，不当错误。
-    checkLinks([
-      { disk_type: hit.disk_type, url: hit.shareurl, password: hit.password },
-    ])
-      .then((result) => {
-        const found = result.results?.find(
-          (item) => item.url === hit.shareurl,
-        );
-        setCheck({
-          loading: false,
-          state: found?.state,
-          error: found?.state ? "" : "服务端未返回校验结果，视为未启用校验",
-        });
-      })
-      .catch((cause: unknown) => {
-        setCheck({
-          loading: false,
-          error:
-            cause instanceof Error
-              ? `校验未启用：${cause.message}`
-              : "服务端未启用链接校验",
-        });
+    let target: SearchResult;
+    try {
+      target = await resolver.ensureResolved();
+    } catch (cause) {
+      setCheck({
+        loading: false,
+        error: `获取链接失败：${resolutionErrorMessage(cause)}`,
       });
+      return;
+    }
+    try {
+      const result = await checkLinks([
+        {
+          disk_type: target.disk_type,
+          url: target.shareurl,
+          password: target.password,
+        },
+      ]);
+      const found = result.results?.find((item) => item.url === target.shareurl);
+      setCheck({
+        loading: false,
+        state: found?.state,
+        error: found?.state ? "" : "服务端未返回校验结果，视为未启用校验",
+      });
+    } catch (cause) {
+      setCheck({
+        loading: false,
+        error:
+          cause instanceof Error
+            ? `校验未启用：${cause.message}`
+            : "服务端未启用链接校验",
+      });
+    }
   };
 
-  const copyLink = () => {
+  const createTask = async () => {
+    try {
+      const target = await resolver.ensureResolved();
+      onNewTask(seedFromResult(target));
+    } catch (cause) {
+      notify(resolutionErrorMessage(cause), "error");
+    }
+  };
+
+  const copyLink = async () => {
     if (!canCopy) {
       notify("当前环境不支持一键复制，请手动选中链接", "warn");
       return;
     }
-    void navigator.clipboard
-      .writeText(shareUrlWithPassword(hit.shareurl, hit.password))
-      .then(() => notify("链接已复制", "ok"))
-      .catch(() => notify("复制失败，请手动选中链接", "error"));
+    try {
+      const target = await resolver.ensureResolved();
+      await navigator.clipboard.writeText(
+        shareUrlWithPassword(target.shareurl, target.password),
+      );
+      notify("链接已复制", "ok");
+    } catch (cause) {
+      notify(resolutionErrorMessage(cause), "error");
+    }
   };
 
   return (
@@ -376,24 +432,49 @@ function ResultItem({
       hit={effective}
       actions={
         <>
+          {resolver.resolving ? (
+            <span className="flex items-center gap-1.5 text-[12px] text-subtle">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              正在获取分享链接…
+            </span>
+          ) : null}
           <Button
             size="sm"
-            onClick={() => onNewTask(seedFromResult(effective))}
+            disabled={resolver.resolving || !taskActions}
+            title={
+              taskActions ? undefined : "下歌吧当前仅支持把非夸克链接复制出来"
+            }
+            onClick={() => void createTask()}
           >
-            <Plus className="h-3.5 w-3.5" />
+            {resolver.resolving ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Plus className="h-3.5 w-3.5" />
+            )}
             新建任务
           </Button>
-          <Button variant="secondary" size="sm" onClick={openProbe}>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={resolver.resolving || !taskActions}
+            title={
+              taskActions ? undefined : "下歌吧当前仅支持把非夸克链接复制出来"
+            }
+            onClick={() => void openProbe()}
+          >
             <Telescope className="h-3.5 w-3.5" />
             {probe?.open ? "收起摘要" : "探查"}
           </Button>
           <Button
             variant="secondary"
             size="sm"
-            disabled={check?.loading}
-            onClick={runCheck}
+            disabled={resolver.resolving || check?.loading || !taskActions}
+            title={
+              taskActions ? undefined : "下歌吧当前仅支持把非夸克链接复制出来"
+            }
+            onClick={() => void runCheck()}
           >
-            {check?.loading ? (
+            {resolver.resolving || check?.loading ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : check?.state === "ok" ? (
               <Check className="h-3.5 w-3.5" />
@@ -405,12 +486,24 @@ function ResultItem({
           <Button
             variant="ghost"
             size="sm"
-            disabled={!canCopy}
-            onClick={copyLink}
+            disabled={!canCopy || resolver.resolving}
+            onClick={() => void copyLink()}
           >
-            <Copy className="h-3.5 w-3.5" />
+            {resolver.resolving ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
             复制链接
           </Button>
+          {!taskActions ? (
+            <span className="text-[12px] text-subtle">
+              该网盘暂不支持新建任务，仅可复制链接
+            </span>
+          ) : null}
+          {resolver.error ? (
+            <span className="text-[12px] text-warn">{resolver.error}</span>
+          ) : null}
           {check?.error ? (
             <span className="text-[12px] text-warn">{check.error}</span>
           ) : null}
@@ -444,7 +537,11 @@ const ResultList = memo(function ResultList({
       </div>
 
       {hits.map((hit) => (
-        <ResultItemRow key={hit.shareurl} hit={hit} onNewTask={onNewTask} />
+        <ResultItemRow
+          key={searchResultKey(hit)}
+          hit={hit}
+          onNewTask={onNewTask}
+        />
       ))}
     </div>
   );
@@ -452,15 +549,34 @@ const ResultList = memo(function ResultList({
 
 export function SearchPage({
   searchReady,
+  xiagebaEnabled = false,
   onNewTask,
   onOpenSettings,
 }: SearchPageProps) {
   const search = useSearchPage(searchReady);
+  const [keywordSeed, setKeywordSeed] = useState<KeywordSeed | null>(null);
   const onNewTaskRef = useRef(onNewTask);
   onNewTaskRef.current = onNewTask;
   const handleNewTask = useCallback(
     (seed: TaskSeed) => onNewTaskRef.current(seed),
     [],
+  );
+  const handleDiscoverySearch = useCallback(
+    (keyword: string) => {
+      const word = keyword.trim();
+      if (!word) return;
+      setKeywordSeed((previous) => ({
+        keyword: word,
+        nonce: (previous?.nonce ?? 0) + 1,
+      }));
+      search.submit(word);
+      window.requestAnimationFrame(() => {
+        document
+          .getElementById("search-keyword")
+          ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+    },
+    [search.submit],
   );
 
   if (!searchReady) {
@@ -482,7 +598,7 @@ export function SearchPage({
         description="手动搜索网盘分享，挑到合适的直接建任务；建任务仍走任务页同一个面板。"
       />
 
-      <SearchForm search={search} />
+      <SearchForm search={search} keywordSeed={keywordSeed} />
 
       {/* 过滤提示与结果条数分开：0 结果时也要说清是「没搜到」还是「被过滤了」。 */}
       {!search.searching &&
@@ -560,6 +676,11 @@ export function SearchPage({
           onNewTask={handleNewTask}
         />
       ) : null}
+
+      <DiscoverySection
+        enabled={xiagebaEnabled}
+        onSearch={handleDiscoverySearch}
+      />
 
       <footer className="flex flex-col gap-1 pb-2 font-mono text-[12px] text-subtle sm:flex-row sm:items-center sm:justify-between">
         <span>

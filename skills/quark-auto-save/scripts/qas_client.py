@@ -331,8 +331,11 @@ def cmd_rm_file(client, args):
 
 
 def cmd_search(client, args):
+    query = {"keyword": args.keyword, "deep": "1" if args.deep else "0"}
+    if args.cloud_types:
+        query["cloud_types"] = args.cloud_types
     data = client.call(
-        "GET", "/api/search", query={"keyword": args.keyword, "deep": "1" if args.deep else "0"}
+        "GET", "/api/search", query=query
     )
     results = data.get("results", [])
     ok(
@@ -343,6 +346,13 @@ def cmd_search(client, args):
             "results": results[: args.limit],
         }
     )
+
+
+def cmd_resolve(client, args):
+    body = {"source": args.source, "result_id": args.result_id}
+    if args.disk_type:
+        body["disk_type"] = args.disk_type
+    ok(client.call("POST", "/api/search/resolve", body))
 
 
 def cmd_runs(client, args):
@@ -479,8 +489,15 @@ def build_parser():
     search = sub.add_parser("search", help="搜索分享（需配置搜索源）")
     search.add_argument("keyword")
     search.add_argument("--deep", action="store_true")
+    search.add_argument("--cloud-types", help="逗号分隔，例如 quark,uc,aliyun,mobile,guangya")
     search.add_argument("--limit", type=int, default=10)
     search.set_defaults(func=cmd_search)
+
+    resolve = sub.add_parser("resolve", help="把下歌吧候选 result_id 换成真实分享链接")
+    resolve.add_argument("result_id")
+    resolve.add_argument("--source", default="xiageba")
+    resolve.add_argument("--disk-type", help="网盘类型，可省略，由链接识别")
+    resolve.set_defaults(func=cmd_resolve)
 
     runs = sub.add_parser("runs", help="最近的运行记录")
     runs.add_argument("--limit", type=int, default=5)

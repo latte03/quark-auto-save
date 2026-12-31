@@ -139,6 +139,9 @@ export type SearchResult = {
   disk_type?: string;
   password?: string;
   state?: LinkState;
+  /** 下歌吧等两阶段搜索源：搜索只给内部 id，点击操作后再换取真实链接。 */
+  result_id?: string;
+  resolve_required?: boolean;
 };
 
 /** 链接校验状态，对齐 pansou 的 check 状态机。 */
@@ -193,6 +196,10 @@ export type SourceConfig = {
     username: string;
     password: string;
     token: string;
+  };
+  xiageba: {
+    enable: boolean;
+    server: string;
   };
   pansou: {
     enable: boolean;

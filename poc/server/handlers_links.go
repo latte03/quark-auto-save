@@ -255,9 +255,10 @@ func (s *Server) searchPansouBridge(ctx context.Context, keyword string, query s
 	return bridgeResultsToSource(results), nil
 }
 
-// searchEmbedded 组合内置 pansou 与 CloudSaver：CloudSaver 仍走 source 包，
-// 两路结果用 source.MergeResults 合并（与远程模式同序同形，前端不用分支）。
-func (s *Server) searchEmbedded(ctx context.Context, keyword string, query source.QueryOptions, options source.Options, cloudReady bool) ([]source.Result, []string) {
+// searchEmbedded 组合内置 pansou 与其余 HTTP 搜索源（CloudSaver / 下歌吧）。
+// 其余源仍走 source 包，各路结果用 source.MergeResults 合并（与远程模式同序同形，
+// 前端不用分支）。
+func (s *Server) searchEmbedded(ctx context.Context, keyword string, query source.QueryOptions, options source.Options, sourceReady bool) ([]source.Result, []string) {
 	type cloudOutcome struct {
 		results []source.Result
 		notes   []string
@@ -268,7 +269,7 @@ func (s *Server) searchEmbedded(ctx context.Context, keyword string, query sourc
 	var cloudResults []source.Result
 	var cloudCh chan cloudOutcome
 
-	if cloudReady {
+	if sourceReady {
 		// 缓冲 1：主 goroutine 收集后即便已提前返回，子 goroutine 的写入也不会阻塞，
 		// ctx 取消时也能正常退出。两路结果仍由主 goroutine 按固定顺序合并。
 		cloudCh = make(chan cloudOutcome, 1)
@@ -290,6 +291,7 @@ func (s *Server) searchEmbedded(ctx context.Context, keyword string, query sourc
 		if len(options.PanSou.Endpoints()) > 0 {
 			remoteOnly := options
 			remoteOnly.CloudSaver.Enable = false
+			remoteOnly.Xiageba.Enable = false
 			items, notes, token := sourceSearchContext(ctx, keyword, query, remoteOnly)
 			fallbackCalled = true
 			fallbackToken = token
@@ -398,10 +400,32 @@ func (s *Server) verifyAvailable(cfg source.PanSouConfig) bool {
 // 位置很关键：过滤发生在 pansou 两级缓存与 source 单飞缓存**之后**，缓存里存的
 // 永远是未过滤的原始结果。所以既不需要把 verify 塞进 providerCacheKey，也不需要
 // 塞进 pansou 的缓存键（修正 docs/qas-next.md §0.3 里那条待办）。
-func (s *Server) filterVerifiedResults(ctx context.Context, cfg source.PanSouConfig, results []source.Result) verifyOutcome {
-	outcome := verifyOutcome{Results: results}
+func (s *Server) filterVerifiedResults(ctx context.Context, cfg source.PanSouConfig, results []source.Result, xiagebaReady bool) verifyOutcome {
+	outcome := verifyOutcome{Results: results, Available: xiagebaReady}
 	if len(results) == 0 {
-		outcome.Available = s.verifyAvailable(cfg)
+		outcome.Available = s.verifyAvailable(cfg) || xiagebaReady
+		return outcome
+	}
+	// 下歌吧在搜索阶段已经批量调用过自己的 check；失效条目没有真实 URL，
+	// 不能让后面的 URL 校验顺手漏过去。先按来源状态过滤，再沿用原有 URL 校验。
+	prechecked := 0
+	if len(results) > 0 {
+		kept := make([]source.Result, 0, len(results))
+		for _, item := range results {
+			if strings.EqualFold(strings.TrimSpace(item.State), "bad") {
+				outcome.Filtered++
+				continue
+			}
+			if strings.TrimSpace(item.State) != "" {
+				prechecked++
+			}
+			kept = append(kept, item)
+		}
+		outcome.Results = kept
+	}
+	results = outcome.Results
+	if len(results) == 0 {
+		outcome.Available = s.verifyAvailable(cfg) || xiagebaReady || prechecked > 0
 		return outcome
 	}
 
@@ -497,7 +521,8 @@ func (s *Server) filterVerifiedResults(ctx context.Context, cfg source.PanSouCon
 		verified += len(checkURLs)
 	}
 
-	outcome.Available = verified > 0
+	unverifiedURLs := len(seen) - verified
+	outcome.Available = verified > 0 || (prechecked > 0 && unverifiedURLs <= 0)
 	switch {
 	case !outcome.Available:
 		reasons := make([]string, 0, 2)
@@ -510,7 +535,12 @@ func (s *Server) filterVerifiedResults(ctx context.Context, cfg source.PanSouCon
 		if len(reasons) == 0 {
 			reasons = append(reasons, "没有可校验的链接")
 		}
-		outcome.Note = "没有可用的校验器（" + strings.Join(reasons, "，") + "），本次结果未过滤"
+		if prechecked > 0 {
+			outcome.Note = "下歌吧候选已预检，其余链接没有可用的校验器（" +
+				strings.Join(reasons, "，") + "），其余结果未过滤"
+		} else {
+			outcome.Note = "没有可用的校验器（" + strings.Join(reasons, "，") + "），本次结果未过滤"
+		}
 	case truncated:
 		outcome.Note = fmt.Sprintf("只校验了前 %d 条链接，其余未过滤", maxVerifyLinks)
 	}

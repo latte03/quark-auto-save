@@ -1,4 +1,4 @@
-import type { LinkState, SearchResponse } from "../types";
+import type { LinkState, SearchResponse, SearchResult } from "../types";
 import { post, request } from "./client";
 
 /**
@@ -43,6 +43,22 @@ export function searchShares(
   options: SearchOptions = {},
 ): Promise<SearchResponse> {
   return request<SearchResponse>(`/api/search?${searchQuery(keyword, options)}`);
+}
+
+export type ResolveSearchResultInput = {
+  source: "xiageba";
+  result_id: string;
+  disk_type?: string;
+};
+
+export type ResolvedSearchResult = Pick<
+  SearchResult,
+  "shareurl" | "disk_type" | "password" | "source"
+>;
+
+/** 两阶段搜索源按需把内部 result_id 换成真实分享链接。 */
+export function resolveSearchResult(input: ResolveSearchResultInput) {
+  return post<ResolvedSearchResult>("/api/search/resolve", input);
 }
 
 export type LinkCheckItem = {

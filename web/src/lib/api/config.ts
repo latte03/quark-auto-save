@@ -23,6 +23,11 @@ function normalizeConfig(raw: AppConfig): AppConfig {
         token: "",
         ...(source.cloudsaver ?? {}),
       },
+      xiageba: {
+        enable: false,
+        server: "https://so.liumingye.cn",
+        ...(source.xiageba ?? {}),
+      },
       pansou: { enable: false, server: "", ...(source.pansou ?? {}) },
     },
     local_download: {

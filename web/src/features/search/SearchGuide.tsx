@@ -12,7 +12,7 @@ export function SearchGuide({ onOpenSettings }: { onOpenSettings: () => void }) 
       <EmptyState
         icon={Radar}
         title="还没有可用的搜索源"
-        description="盘搜依赖 PanSou 或 CloudSaver。到「设置 → 搜索源」启用其中一个，本机部署还可以直接点「自动识别」。"
+        description="盘搜依赖下歌吧、PanSou 或 CloudSaver。到「设置 → 搜索源」启用其中一个，本地部署还可直接点「自动识别」。"
         action={
           <Button size="sm" onClick={onOpenSettings}>
             去设置搜索源

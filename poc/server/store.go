@@ -296,6 +296,10 @@ func defaultSources() map[string]any {
 			"mode":     source.PanSouModeAuto,
 			"embedded": defaultPanSouEmbedded(),
 		},
+		"xiageba": map[string]any{
+			"enable": false,
+			"server": source.DefaultXiagebaServer,
+		},
 	}
 }
 
@@ -445,12 +449,14 @@ func sourcesFromConfig(cfg *quark.Config) source.Options {
 	var sourceCfg struct {
 		CloudSaver source.CloudSaverConfig `json:"cloudsaver"`
 		PanSou     source.PanSouConfig     `json:"pansou"`
+		Xiageba    source.XiagebaConfig    `json:"xiageba"`
 	}
 	if raw := cfg.Raw("source"); len(raw) > 0 {
 		_ = json.Unmarshal(raw, &sourceCfg)
 	}
 	out.CloudSaver = sourceCfg.CloudSaver
 	out.PanSou = sourceCfg.PanSou
+	out.Xiageba = sourceCfg.Xiageba
 	return out
 }
 

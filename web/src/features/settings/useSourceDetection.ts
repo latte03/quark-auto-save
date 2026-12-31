@@ -23,7 +23,7 @@ type DetectionParams = {
   config: AppConfig;
   setConfig: (updater: SetStateAction<AppConfig>) => void;
   updateSource: (
-    source: "cloudsaver" | "pansou",
+    source: "cloudsaver" | "xiageba" | "pansou",
     key: string,
     value: string | boolean,
   ) => void;
@@ -137,6 +137,7 @@ export function useSourceDetection({
     autoRan.current = true;
     const current = latest.current.config;
     const searchEmpty =
+      !current.source.xiageba.enable &&
       !current.source.cloudsaver.server.trim() &&
       !current.source.pansou.server.trim();
     const alistEmpty = ALIST_PLUGINS.every(

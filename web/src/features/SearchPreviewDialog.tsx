@@ -58,6 +58,11 @@ export function SearchPreviewDialog({
     if (!open || !hit) return;
     let cancelled = false;
     setDetail(null);
+    if (!hit.shareurl.trim()) {
+      setError("该候选尚未获取分享链接，请重新选择并等待链接解析完成");
+      setLoading(false);
+      return;
+    }
     setError("");
     setLoading(true);
     shareDetail({
@@ -235,7 +240,13 @@ export function SearchPreviewDialog({
           <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
             关闭
           </Button>
-          <Button size="sm" disabled={!hit} onClick={() => hit && onUse(hit)}>
+          <Button
+            size="sm"
+            disabled={!hit || !hit.shareurl.trim()}
+            onClick={() => {
+              if (hit?.shareurl.trim()) onUse(hit);
+            }}
+          >
             使用此链接
           </Button>
         </DialogFooter>

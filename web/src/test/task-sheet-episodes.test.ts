@@ -46,6 +46,9 @@ function renderWith(task: Task, child: ReactNode): string {
       searching: false,
       previewHit: null,
       setPreviewHit: () => {},
+      resolvingKey: "",
+      resolveError: "",
+      openPreview: async () => {},
     },
     link: {
       state: "unknown",

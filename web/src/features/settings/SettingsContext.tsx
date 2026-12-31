@@ -25,7 +25,7 @@ export type SettingsContextValue = {
     value: PluginConfig[string],
   ) => void;
   updateSource: (
-    source: "cloudsaver" | "pansou",
+    source: "cloudsaver" | "xiageba" | "pansou",
     key: string,
     value: string | boolean,
   ) => void;
@@ -165,7 +165,11 @@ export function SettingsProvider({
   );
 
   const updateSource = useCallback(
-    (source: "cloudsaver" | "pansou", key: string, value: string | boolean) =>
+    (
+      source: "cloudsaver" | "xiageba" | "pansou",
+      key: string,
+      value: string | boolean,
+    ) =>
       setConfigStable((prev) => ({
         ...prev,
         source: {

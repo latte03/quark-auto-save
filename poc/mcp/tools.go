@@ -82,7 +82,8 @@ func (s *Server) buildTools() []*Tool {
 		},
 		{
 			Name: "search_shares",
-			Description: "用已配置的搜索源（CloudSaver / PanSou，或内置 pansou）搜索网盘分享资源，返回候选链接。" +
+			Description: "用已配置的搜索源（CloudSaver / PanSou / 下歌吧，或内置 pansou）搜索网盘分享资源，返回候选链接。" +
+				"下歌吧结果可能只有 result_id 与 resolve_required=true，需再调用 resolve_search_result 换真实链接；" +
 				"verify=true 时服务端会对每条结果额外打一次上游校验（更慢、可能被上游限流），默认 false；" +
 				"channels / plugins / cloud_types 限定来源与网盘类型（省略时服务端默认 cloud_types=quark）。",
 			Schema: objectSchema(map[string]any{
@@ -100,6 +101,17 @@ func (s *Server) buildTools() []*Tool {
 				"conc":    integerSchema("上游并发数，正整数；省略用服务端默认"),
 			}, "keyword"),
 			Handler: s.toolSearchShares,
+		},
+		{
+			Name: "resolve_search_result",
+			Description: "把搜索候选的 result_id 换成真实分享链接；当前仅支持 source=xiageba（下歌吧）。" +
+				"这是只读操作，但会消耗下歌吧每分钟 15 次的 geturl 配额；仅应对用户选中的候选调用，不要批量解析整页结果。",
+			Schema: objectSchema(map[string]any{
+				"source":    stringSchema("搜索来源，当前仅支持 xiageba；可省略，默认 xiageba"),
+				"result_id": stringSchema("search_shares 返回的 result_id"),
+				"disk_type": stringSchema("网盘类型，例如 quark；可省略，由返回链接识别"),
+			}, "result_id"),
+			Handler: s.toolResolveSearchResult,
 		},
 		{
 			Name: "check_links",
@@ -590,6 +602,29 @@ func (s *Server) toolSearchShares(ctx context.Context, args map[string]any) (any
 	}
 	var data map[string]any
 	if err := s.api.get(ctx, "/api/search", query, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (s *Server) toolResolveSearchResult(ctx context.Context, args map[string]any) (any, error) {
+	resultID := stringArg(args, "result_id")
+	if resultID == "" {
+		return nil, errors.New("result_id 不能为空")
+	}
+	sourceName := stringArg(args, "source")
+	if sourceName == "" {
+		sourceName = "xiageba"
+	}
+	body := map[string]any{
+		"source":    sourceName,
+		"result_id": resultID,
+	}
+	if diskType := stringArg(args, "disk_type"); diskType != "" {
+		body["disk_type"] = diskType
+	}
+	var data map[string]any
+	if err := s.api.post(ctx, "/api/search/resolve", body, &data); err != nil {
 		return nil, err
 	}
 	return data, nil

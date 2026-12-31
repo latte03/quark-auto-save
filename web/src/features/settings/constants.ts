@@ -38,7 +38,7 @@ export const sections: {
   { id: "download", label: "下载", icon: HardDrive, description: "本地落盘" },
   { id: "plugins", label: "插件", icon: Plug, description: "媒体库与下载" },
   { id: "magic", label: "魔法正则", icon: Sparkles, description: "命名规则" },
-  { id: "source", label: "搜索源", icon: Search, description: "CloudSaver / PanSou" },
+  { id: "source", label: "搜索源", icon: Search, description: "CloudSaver / PanSou / 下歌吧" },
   { id: "access", label: "外部接入", icon: Bot, description: "MCP 与 API token" },
 ];
 

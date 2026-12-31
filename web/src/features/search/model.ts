@@ -11,6 +11,7 @@ export const diskTypeLabels: Record<string, string> = {
   tianyi: "天翼云盘",
   "115": "115 网盘",
   mobile: "移动云盘",
+  guangya: "光鸭云盘",
 };
 
 /** 盘搜页的网盘类型筛选项，默认只勾 `quark`。 */
@@ -23,6 +24,8 @@ export const diskTypeOptions: { value: string; label: string }[] = [
   { value: "xunlei", label: "迅雷" },
   { value: "tianyi", label: "天翼" },
   { value: "115", label: "115" },
+  { value: "mobile", label: "移动" },
+  { value: "guangya", label: "光鸭" },
 ];
 
 const stateLabels: Record<LinkState, string> = {
@@ -50,6 +53,24 @@ export function diskTypeLabel(diskType?: string): string {
   return diskTypeLabels[diskType] ?? diskType;
 }
 
+export function searchResultKey(hit: SearchResult): string {
+  const shareurl = hit.shareurl?.trim();
+  if (shareurl) return `url:${shareurl}`;
+  const resultID = hit.result_id?.trim();
+  if (resultID) return `result:${hit.source?.trim() || "unknown"}:${resultID}`;
+  return `fallback:${hit.source?.trim() || "unknown"}:${hit.taskname}:${hit.datetime}`;
+}
+
+export function needsSearchResolution(hit: SearchResult): boolean {
+  return Boolean(
+    hit.resolve_required && hit.result_id?.trim() && !hit.shareurl?.trim(),
+  );
+}
+
+export function supportsQuarkTaskActions(hit: SearchResult): boolean {
+  return !hit.disk_type || hit.disk_type === "quark";
+}
+
 export function stateLabel(state?: LinkState): string {
   return state ? (stateLabels[state] ?? state) : "";
 }
@@ -67,6 +88,9 @@ export function resultBadges(hit: SearchResult): ResultBadge[] {
       label: stateLabel(hit.state),
       tone: stateTones[hit.state] ?? "neutral",
     });
+  }
+  if (needsSearchResolution(hit)) {
+    badges.push({ key: "resolve", label: "待获取链接", tone: "warn" });
   }
   return badges;
 }

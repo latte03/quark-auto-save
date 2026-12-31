@@ -54,6 +54,7 @@ function configWith(overrides: Overrides = {}): AppConfig {
         password: "",
         token: "",
       },
+      xiageba: { enable: false, server: "https://so.liumingye.cn" },
       pansou: {
         enable: true,
         server: "http://127.0.0.1:8888",

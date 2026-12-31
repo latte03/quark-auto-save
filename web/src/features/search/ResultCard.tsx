@@ -3,7 +3,7 @@ import { Link2 } from "lucide-react";
 import type { SearchResult } from "../../lib/types";
 import { cn } from "../../lib/utils";
 import { Badge } from "../../components/ui/badge";
-import { resultBadges } from "./model";
+import { needsSearchResolution, resultBadges } from "./model";
 
 type ResultCardProps = {
   hit: SearchResult;
@@ -83,14 +83,20 @@ export function ResultCard({
 
       <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
         <Link2 className="h-3 w-3 shrink-0 text-subtle" />
-        <a
-          href={hit.shareurl}
-          target="_blank"
-          rel="noreferrer"
-          className="min-w-0 max-w-full truncate font-mono text-[12px] text-brand-ink hover:underline"
-        >
-          {hit.shareurl}
-        </a>
+        {hit.shareurl ? (
+          <a
+            href={hit.shareurl}
+            target="_blank"
+            rel="noreferrer"
+            className="min-w-0 max-w-full truncate font-mono text-[12px] text-brand-ink hover:underline"
+          >
+            {hit.shareurl}
+          </a>
+        ) : needsSearchResolution(hit) ? (
+          <span className="text-[12px] text-muted-ink">
+            点击操作后获取真实分享链接
+          </span>
+        ) : null}
         {password ? (
           <span className="font-mono text-[12px] text-subtle">
             提取码 {password}

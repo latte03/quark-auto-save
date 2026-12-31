@@ -29,6 +29,7 @@ type fakeAPI struct {
 	sharePosts      []fakePost
 	archivePosts    []fakePost
 	searchQueries   []url.Values
+	resolveBodies   []map[string]any
 	checkBodies     []map[string]any
 	// checkStatus forces the "embedded pansou not ready" 503 the console
 	// answers from /api/links/check; zero keeps the happy path.
@@ -209,6 +210,20 @@ func (f *fakeAPI) handler(t *testing.T) http.HandlerFunc {
 				"messages":         []string{},
 				"filtered":         1,
 				"verify_available": true,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/search/resolve":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.mu.Lock()
+			f.resolveBodies = append(f.resolveBodies, body)
+			f.mu.Unlock()
+			write(w, map[string]any{
+				"source":     body["source"],
+				"result_id":  body["result_id"],
+				"disk_type":  body["disk_type"],
+				"shareurl":   "https://pan.quark.cn/s/resolved",
+				"password":   "abcd",
+				"source_key": "xiageba",
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/links/check":
 			var body map[string]any
@@ -877,16 +892,16 @@ func TestToolsListExposesDownloadBatchAndShareTools(t *testing.T) {
 	server, _, _ := newTestServer(t, false)
 	catalog := toolCatalog(t, server)
 	// 22 original tools + 8 queue/batch/share tools + 2 pansou tools
-	// + local_batch and media_index + archive_task.
-	if len(catalog) != 35 {
-		t.Fatalf("tool count = %d, want 35", len(catalog))
+	// + local_batch/media_index/archive_task + resolve_search_result.
+	if len(catalog) != 36 {
+		t.Fatalf("tool count = %d, want 36", len(catalog))
 	}
 	for _, name := range []string{
 		"get_status", "list_tasks", "run_tasks", "delete_file", "add_task", "notify_test",
 		"archive_task",
 		"list_downloads", "pause_download", "resume_download", "cancel_download", "clear_downloads",
 		"batch_files", "share_tree", "share_summary",
-		"search_shares", "check_links", "pansou_health",
+		"search_shares", "resolve_search_result", "check_links", "pansou_health",
 		"local_batch", "media_index",
 	} {
 		if catalog[name] == nil {
@@ -966,6 +981,19 @@ func TestToolsListExposesDownloadBatchAndShareTools(t *testing.T) {
 		}
 		if hasRequired(search, key) {
 			t.Fatalf("search_shares must not require %s", key)
+		}
+	}
+
+	resolve := schemaOf(t, catalog, "resolve_search_result")
+	if !hasRequired(resolve, "result_id") {
+		t.Fatalf("resolve_search_result must require result_id: %#v", resolve)
+	}
+	if hasRequired(resolve, "source") {
+		t.Fatalf("resolve_search_result must default source: %#v", resolve)
+	}
+	for key, want := range map[string]string{"source": "string", "result_id": "string", "disk_type": "string"} {
+		if kind := schemaProperty(t, resolve, key)["type"]; kind != want {
+			t.Fatalf("resolve_search_result %s type = %v, want %s", key, kind, want)
 		}
 	}
 
@@ -1057,7 +1085,7 @@ func TestToolsListExposesDownloadBatchAndShareTools(t *testing.T) {
 			t.Fatalf("read-only list contains %s", name)
 		}
 	}
-	for _, name := range []string{"list_downloads", "share_tree", "share_summary", "search_shares", "check_links", "pansou_health", "media_index"} {
+	for _, name := range []string{"list_downloads", "share_tree", "share_summary", "search_shares", "resolve_search_result", "check_links", "pansou_health", "media_index"} {
 		if readOnlyCatalog[name] == nil {
 			t.Fatalf("read-only list missing %s", name)
 		}
@@ -1305,6 +1333,29 @@ func TestSearchSharesForwardsFilters(t *testing.T) {
 		if plainQuery.Get(key) != "" {
 			t.Fatalf("plain query set %s: %s", key, plainQuery.Encode())
 		}
+	}
+}
+
+func TestResolveSearchResultForwardsSourceAndDefaults(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	text := resultText(t, callTool(t, server, "resolve_search_result", map[string]any{
+		"result_id": "txoqadfxqhkqtb2coha827mp",
+		"disk_type": "quark",
+	}))
+	if !strings.Contains(text, "https://pan.quark.cn/s/resolved") || !strings.Contains(text, "xiageba") {
+		t.Fatalf("resolve result = %s", text)
+	}
+	if len(fake.resolveBodies) != 1 {
+		t.Fatalf("resolve bodies = %#v", fake.resolveBodies)
+	}
+	body := fake.resolveBodies[0]
+	if body["source"] != "xiageba" || body["result_id"] != "txoqadfxqhkqtb2coha827mp" || body["disk_type"] != "quark" {
+		t.Fatalf("resolve body = %#v", body)
+	}
+
+	missing := callTool(t, server, "resolve_search_result", map[string]any{})
+	if !missing.IsError || !strings.Contains(resultText(t, missing), "result_id") {
+		t.Fatalf("missing result_id = %#v", missing)
 	}
 }
 

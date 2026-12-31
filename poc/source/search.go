@@ -36,6 +36,13 @@ type Result struct {
 	DiskType string `json:"disk_type,omitempty"`
 	// Password 是链接自带的分享密码（pansou 的 merged_by_type 里有就带上）。
 	Password string `json:"password,omitempty"`
+	// ResultID 是下歌吧等“先搜索、后取链”来源的候选标识。搜索阶段
+	// ShareURL 为空；ResolveRequired 为 true 时必须由 /api/search/resolve
+	// 换取真实链接，不能靠拼接或猜测。
+	ResultID        string `json:"result_id,omitempty"`
+	ResolveRequired bool   `json:"resolve_required,omitempty"`
+	// State 是来源自身已经完成的轻量校验结果（ok/bad/uncertain）。
+	State string `json:"state,omitempty"`
 }
 
 type CloudSaverConfig struct {
@@ -59,6 +66,14 @@ type PanSouConfig struct {
 	Mode string `json:"mode,omitempty"`
 	// Embedded 是内置 pansou 的参数；remote 模式忽略它。
 	Embedded PanSouEmbeddedConfig `json:"embedded,omitempty"`
+}
+
+// XiagebaConfig configures the optional low-frequency Xiageba search source.
+// It is intentionally independent from PanSou: Xiageba returns internal result
+// ids which must be resolved separately before they become share links.
+type XiagebaConfig struct {
+	Enable bool   `json:"enable"`
+	Server string `json:"server"`
 }
 
 // pansou 的三种运行模式。auto 的判定见 server 侧的 wantsEmbedded：
@@ -105,6 +120,7 @@ func (p PanSouConfig) ModeOrDefault() string {
 type Options struct {
 	CloudSaver CloudSaverConfig
 	PanSou     PanSouConfig
+	Xiageba    XiagebaConfig
 	HTTP       *http.Client
 }
 
@@ -263,7 +279,7 @@ type endpointLister interface {
 
 // providerOrder fixes the merge order: duplicate links always resolve to the
 // same source regardless of goroutine timing.
-var providerOrder = []string{"CloudSaver", "PanSou"}
+var providerOrder = []string{"CloudSaver", "PanSou", "下歌吧"}
 
 // Search queries every enabled source in parallel and merges the results.
 // It also returns partial-failure messages and a refreshed CloudSaver token.
@@ -334,10 +350,14 @@ func MergeResults(groups [][]Result) []Result {
 	seen := map[string]bool{}
 	for _, group := range groups {
 		for _, result := range group {
-			if result.ShareURL == "" || seen[result.ShareURL] {
+			key := result.ShareURL
+			if key == "" && result.ResultID != "" {
+				key = strings.Join([]string{"result", strings.ToLower(result.Source), result.ResultID}, cacheKeySeparator)
+			}
+			if key == "" || seen[key] {
 				continue
 			}
-			seen[result.ShareURL] = true
+			seen[key] = true
 			merged = append(merged, result)
 		}
 	}
@@ -354,6 +374,9 @@ func providersFor(opts Options) []Provider {
 	}
 	if opts.PanSou.Enable && len(opts.PanSou.Endpoints()) > 0 {
 		providers = append(providers, NewPanSouProvider(opts.PanSou, opts.HTTP))
+	}
+	if opts.Xiageba.Enable {
+		providers = append(providers, NewXiagebaProvider(opts.Xiageba, opts.HTTP))
 	}
 	return providers
 }
@@ -997,7 +1020,9 @@ func isoToCST(value string) string {
 var (
 	_ Provider       = (*cloudSaverProvider)(nil)
 	_ Provider       = (*panSouProvider)(nil)
+	_ Provider       = (*xiagebaProvider)(nil)
 	_ TokenReporter  = (*cloudSaverProvider)(nil)
 	_ endpointLister = (*cloudSaverProvider)(nil)
 	_ endpointLister = (*panSouProvider)(nil)
+	_ endpointLister = (*xiagebaProvider)(nil)
 )

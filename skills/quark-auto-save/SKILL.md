@@ -48,7 +48,8 @@ python3 qas_client.py run "任务名" [--write] [--wait]
 python3 qas_client.py run --all [--write]
 python3 qas_client.py run --payload @task.json [--write --wait]   # 临时任务，不入库
 python3 qas_client.py browse "/影视/剧集"
-python3 qas_client.py search "关键词" [--deep]
+python3 qas_client.py search "关键词" [--deep] [--cloud-types quark,uc,aliyun,mobile,guangya]
+python3 qas_client.py resolve <result_id> [--disk-type quark]   # 下歌吧候选按需取真实链接
 python3 qas_client.py runs --limit 5
 python3 qas_client.py log <run_id> [--tail 40]    # 已结束的运行
 python3 qas_client.py watch <run_id>              # 跟随运行中的日志
@@ -143,6 +144,7 @@ JSON 参数都可写成 `@文件路径`。
 1. `tasks` 里 `status` 为 `banned`（即 `shareurl_ban` 非空）的优先处理。
 2. `browse "<savepath>"` 看已存文件名与最新集号。
 3. `search "<任务名>"` 找候选，逐个 `share` 验证：格式要与已有文件一致（`mkv` 对 `mkv`），集号要覆盖到已有最新集之后。
+   如果候选来自下歌吧（`resolve_required=true` 且只有 `result_id`），先 `resolve <result_id>` 换出真实分享链接，再执行 `share`；只解析用户选中的候选，避免消耗 15 次/分钟的取链额度。
 4. `update "任务名" '{"shareurl":"<新链接>","pattern":"","magic_id":"..."}'`——需要保持命名一致时再调规则。
 5. `run "任务名" --write --wait`，看日志确认新增集数。
 
@@ -165,7 +167,7 @@ JSON 参数都可写成 `@文件路径`。
 可写键：`cookie`、`crontab`、`push_config`、`plugins`、`magic_regex`、`source`、`local_download`、`run_logs`、`task_archive`。`cookie` 一律不通过 CLI 写（脚本会拒绝），扫码登录在控制台做。
 
 - `task_archive`：`{"auto_once": true}` 表示一次性任务成功完成后自动归档（默认 `false`）。
-- `source`：搜索源。`pansou.mode` 为 `auto` / `embedded` / `remote`：`remote` 时搜索请求（含 `search` 命令）走远程 PanSou 实例；`embedded` 只用进程内置 pansou；`auto` 内置优先、内置不可用且配置了远程实例时降级到远程（内置已编译 **73 个源**，默认全启用；用 `pansou.embedded.plugins` 白名单裁剪，改完需重启服务端才生效）。`cloudsaver` 的账号/Token 按现有结构填写即可。
+- `source`：搜索源。`pansou.mode` 为 `auto` / `embedded` / `remote`：`remote` 时搜索请求（含 `search` 命令）走远程 PanSou 实例；`embedded` 只用进程内置 pansou；`auto` 内置优先、内置不可用且配置了远程实例时降级到远程（内置已编译 **73 个源**，默认全启用；用 `pansou.embedded.plugins` 白名单裁剪，改完需重启服务端才生效）。`cloudsaver` 的账号/Token 按现有结构填写即可。`xiageba` 是默认关闭的第三方搜索源：支持 quark / baidu / xunlei / guangya / mobile / uc / aliyun，搜索只返回候选元数据，取真实链接要通过 `resolve` 或 MCP `resolve_search_result` 按需调用；该站限流为搜索 30 次/分钟、取链 15 次/分钟，关键词会发送给第三方站点，只适合个人低频使用。
 
 ## 输出
 

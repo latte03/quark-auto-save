@@ -24,6 +24,10 @@ import { useToast } from "../../components/ToastProvider";
 import { LocalDirDialog } from "../LocalDirDialog";
 import { sectionTitle } from "./constants";
 import { useTaskDraftContext } from "./TaskDraftContext";
+import {
+  searchResultKey,
+  supportsQuarkTaskActions,
+} from "../search/model";
 
 export function BasicInfoSection() {
   const {
@@ -200,7 +204,7 @@ export function BasicInfoSection() {
                   还没有可用的搜索源
                 </div>
                 <div className="mt-0.5 text-[12px] text-muted-ink">
-                  先到设置里启用 PanSou 或 CloudSaver；装在本机时可以直接点「自动识别」。
+                  先到设置里启用下歌吧、PanSou 或 CloudSaver；本地服务可以直接点「自动识别」。
                 </div>
                 <div className="mt-2.5 flex items-center gap-2">
                   <Button size="sm" onClick={onOpenSettings}>
@@ -257,31 +261,55 @@ export function BasicInfoSection() {
                 ) : null}
                 {!search.searching && search.hits.length > 0 ? (
                   <div className="px-1 text-[12px] text-subtle">
-                    点击候选可预览分享文件，再决定是否使用。
+                    点击夸克候选可预览分享文件；其他网盘请到盘搜页复制链接。
                   </div>
                 ) : null}
-                {search.hits.map((hit) => (
-                  <button
-                    key={hit.shareurl}
-                    type="button"
-                    title="点击预览分享文件"
-                    className="flex w-full items-start gap-2 rounded border border-transparent bg-panel px-2.5 py-2 text-left transition-colors hover:border-brand/30 hover:bg-brand-soft/40"
-                    onClick={() => search.setPreviewHit(hit)}
-                  >
-                    <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-ok" />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[12px] font-medium text-ink">
-                        {hit.taskname}
+                {search.resolveError ? (
+                  <div className="rounded border border-warn/30 bg-warn-soft px-2.5 py-1.5 text-[12px] text-warn">
+                    {search.resolveError}
+                  </div>
+                ) : null}
+                {search.hits.map((hit) => {
+                  const key = searchResultKey(hit);
+                  const taskCompatible = supportsQuarkTaskActions(hit);
+                  const resolving = search.resolvingKey === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      disabled={!taskCompatible || resolving}
+                      title={
+                        taskCompatible
+                          ? "点击预览分享文件"
+                          : "下歌吧当前仅支持复制非夸克链接"
+                      }
+                      className="flex w-full items-start gap-2 rounded border border-transparent bg-panel px-2.5 py-2 text-left transition-colors hover:border-brand/30 hover:bg-brand-soft/40 disabled:cursor-not-allowed disabled:opacity-60"
+                      onClick={() => void search.openPreview(hit)}
+                    >
+                      <span
+                        className={`mt-1 h-1.5 w-1.5 shrink-0 rounded-full ${
+                          taskCompatible ? "bg-ok" : "bg-line"
+                        }`}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[12px] font-medium text-ink">
+                          {hit.taskname}
+                        </span>
+                        <span className="mt-0.5 block truncate text-[12px] text-muted-ink">
+                          {hit.content}
+                        </span>
                       </span>
-                      <span className="mt-0.5 block truncate text-[12px] text-muted-ink">
-                        {hit.content}
+                      {resolving ? (
+                        <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-subtle" />
+                      ) : null}
+                      <span className="shrink-0 font-mono text-[12px] text-subtle">
+                        {!taskCompatible
+                          ? "仅盘搜可复制"
+                          : hit.channel || hit.source}
                       </span>
-                    </span>
-                    <span className="shrink-0 font-mono text-[12px] text-subtle">
-                      {hit.channel || hit.source}
-                    </span>
-                  </button>
-                ))}
+                    </button>
+                  );
+                })}
               </div>
             </>
           )}

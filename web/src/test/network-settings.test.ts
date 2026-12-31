@@ -25,6 +25,7 @@ function configWithIPv6(listenIPv6: boolean): AppConfig {
         password: "",
         token: "",
       },
+      xiageba: { enable: false, server: "https://so.liumingye.cn" },
       pansou: { enable: false, server: "" },
     },
     local_download: { dir: "", concurrency: 2, min_free_gb: 5 },

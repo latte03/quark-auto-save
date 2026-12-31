@@ -181,6 +181,10 @@ export function SourceSection() {
   const notify = useToast();
   const [testing, runTest] = useAsyncAction();
   const modeId = useId();
+  const xiageba = source.xiageba ?? {
+    enable: false,
+    server: "https://so.liumingye.cn",
+  };
   // mode/embedded 可能落在 source.pansou（今天）或 search.pansou（task-13 契约）：
   // readPansou 负责挑一处读，writePansou 写回同一处，老后端不会丢字段。
   const shelf = readPansou({ source });
@@ -422,6 +426,30 @@ export function SourceSection() {
               ))}
             </div>
           ) : null}
+        </div>
+        <div className="rounded-md bg-line-soft/50 px-3 py-2.5">
+          <SwitchField
+            label="下歌吧"
+            description="第三方网盘资源搜索引擎；默认关闭，启用后参与盘搜聚合。"
+            checked={xiageba.enable}
+            onCheckedChange={(checked) =>
+              updateSource("xiageba", "enable", checked)
+            }
+          />
+          <div className="grid gap-2 md:grid-cols-2">
+            <SourceTextField
+              label="站点地址"
+              mono
+              value={xiageba.server}
+              onChange={(next) => updateSource("xiageba", "server", next)}
+            />
+            <div className="self-end rounded border border-warn/30 bg-warn-soft px-2.5 py-2 text-[12px] leading-5 text-warn">
+              搜索约 30 次/分钟、获取链接约 15 次/分钟；仅建议个人低频使用，关键词会发送给该第三方站点。
+            </div>
+          </div>
+          <p className="mt-1 text-[12px] leading-4 text-muted-ink">
+            搜索结果先显示候选，点击复制、探查、校验或新建任务时才会换取真实链接。七种网盘均可搜索与复制，任务操作仅开放夸克。
+          </p>
         </div>
       </div>
     </PageSection>

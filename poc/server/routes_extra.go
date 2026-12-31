@@ -27,4 +27,10 @@ func (s *Server) registerExtraRoutes(mux *http.ServeMux) {
 	// P2-2: read-only media index written by `qas probe -dir` (see handlers_media.go).
 	// 只读：这里不触发 probe、不写索引。
 	mux.HandleFunc("GET /api/media/index", s.auth(s.handleMediaIndex))
+	// 下歌吧按需取链与发现页内容。所有路由都要求已登录，并要求管理员在
+	// 搜索源设置中显式启用；发现页只代理固定的三个接口，不做任意 URL 代理。
+	mux.HandleFunc("POST /api/search/resolve", s.auth(s.handleSearchResolve))
+	mux.HandleFunc("GET /api/discovery/douban", s.auth(s.handleDiscoveryDouban))
+	mux.HandleFunc("GET /api/discovery/bangumi", s.auth(s.handleDiscoveryBangumi))
+	mux.HandleFunc("GET /api/discovery/categories", s.auth(s.handleDiscoveryCategories))
 }

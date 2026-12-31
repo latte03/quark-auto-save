@@ -214,7 +214,7 @@ func TestSearchVerifyWithoutCheckerLeavesResultsUntouched(t *testing.T) {
 	}
 }
 
-// 未配置搜索源时的引导文案：保持现状逐字不变。
+// 未配置搜索源时的引导文案：列出当前支持的全部搜索源。
 func TestSearchWithoutSourcesKeepsGuidanceCopy(t *testing.T) {
 	_, ts := newTestServer(t)
 	client := loginClient(t, ts.URL)
@@ -223,7 +223,7 @@ func TestSearchWithoutSourcesKeepsGuidanceCopy(t *testing.T) {
 	if status != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", status)
 	}
-	const want = "未配置搜索源，请先到「设置 → 搜索源」启用 PanSou 或 CloudSaver"
+	const want = "未配置搜索源，请先到「设置 → 搜索源」启用 PanSou、CloudSaver 或下歌吧"
 	if payload.Message != want {
 		t.Fatalf("message = %q, want %q", payload.Message, want)
 	}

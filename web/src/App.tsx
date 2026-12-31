@@ -391,7 +391,8 @@ export default function App() {
       (cloudSaver.username.trim() && cloudSaver.password.trim())),
   );
   const panReady = config ? pansouSearchReady(config.source.pansou) : false;
-  const searchReady = cloudReady || panReady;
+  const xiaReady = Boolean(config?.source.xiageba?.enable);
+  const searchReady = cloudReady || panReady || xiaReady;
 
   return (
     <TooltipProvider delay={220}>
@@ -475,6 +476,7 @@ export default function App() {
                     {page === "search" ? (
                       <SearchPage
                         searchReady={searchReady}
+                        xiagebaEnabled={xiaReady}
                         onNewTask={openTaskFromSearch}
                         onOpenSettings={() => navigateHash("settings")}
                       />
