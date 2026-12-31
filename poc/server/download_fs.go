@@ -12,7 +12,11 @@ func ensureFreeSpace(root string, minFreeGB int64) string {
 	if minFreeGB <= 0 {
 		return ""
 	}
-	required := uint64(minFreeGB) * 1024 * 1024 * 1024
+	const gibibyte = uint64(1024 * 1024 * 1024)
+	if uint64(minFreeGB) > ^uint64(0)/gibibyte {
+		return "可用空间不足：保留阈值超出可表示范围"
+	}
+	required := uint64(minFreeGB) * gibibyte
 	if free := freeBytes(root); free < required {
 		return fmt.Sprintf("可用空间不足：剩余 %s，低于保留阈值 %d GB", formatBytes(int64(free)), minFreeGB)
 	}

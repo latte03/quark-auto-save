@@ -12,3 +12,4 @@ export * from "./pansou";
 export * from "./share";
 export * from "./files";
 export * from "./notify";
+export * from "./backup";

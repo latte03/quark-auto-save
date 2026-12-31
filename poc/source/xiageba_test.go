@@ -233,6 +233,9 @@ func TestResolveXiagebaSingleFlightCachesAndValidatesURL(t *testing.T) {
 			values[index].DiskType != "xunlei" || values[index].Password != "x7k2" {
 			t.Fatalf("resolved %d = %+v", index, values[index])
 		}
+		if values[index].PasswordFromPayload {
+			t.Fatalf("URL fallback password was marked as payload password: %+v", values[index])
+		}
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("geturl calls = %d, want 1 via single-flight/cache", calls.Load())

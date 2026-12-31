@@ -447,7 +447,7 @@ func (s *Scheduler) Reload() error {
 			if len(indices) == 0 {
 				return
 			}
-			if _, err := s.server.startRun(runSpec{Label: "定时任务", Indices: indices, Write: true}); err != nil {
+			if _, err := s.server.startRun(runSpec{Label: "定时任务", Indices: indices, Write: true, Scheduled: true}); err != nil {
 				s.server.logger.Printf("定时运行跳过: %v", err)
 			}
 		}); err != nil {
@@ -461,7 +461,7 @@ func (s *Scheduler) Reload() error {
 			if len(indices) == 0 {
 				return
 			}
-			if _, err := s.server.startRun(runSpec{Label: "定时任务", Indices: indices, Write: true}); err != nil {
+			if _, err := s.server.startRun(runSpec{Label: "定时任务", Indices: indices, Write: true, Scheduled: true}); err != nil {
 				s.server.logger.Printf("定时运行跳过: %v", err)
 			}
 		}); err != nil {

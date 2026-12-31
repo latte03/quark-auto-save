@@ -88,6 +88,11 @@ JSON 参数都可写成 `@文件路径`。
 ```
 
 - **必填**：`taskname`、`shareurl`、`savepath`（不能是 `/`）；`download_only` 任务例外，见下。
+- **追更任务**：传 `watch` 对象后 `shareurl` 可以为空，不再执行魔法正则与插件。`watch.title`、年份、季、别名用于主体匹配，`watch.keywords` 只扩展搜索。默认 `auto_save=false`：定时运行只预览，手动运行或开启 `auto_save` 才转存。示例：
+  ```json
+  {"taskname":"天赋","savepath":"/自动追更/天赋","watch":{"kind":"tv","year":"2026","season":1,"skip_units":"1-5","auto_save":false}}
+  ```
+  服务端会生成只读 `id` 并把最近结果作为只读 `watch_state` 返回；更新任务时保留 `id`，不要把 `watch_state` 写回。
 - `shareurl`：`https://pan.quark.cn/s/{id}`，带子目录时用 `#/list/share/{fid}`。
 - `runtime`：`HH:MM` 列表，**任务自己的运行时刻**；没有全局排程。
 - `runweek`：`1`=周一 … `7`=周日；缺省视为每天。

@@ -14,6 +14,13 @@ import { cn } from "../../lib/utils";
 import { Button } from "../../components/ui/button";
 import { Field, FieldDescription, FieldLabel } from "../../components/ui/field";
 import { Input } from "../../components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "../../components/ui/select";
 import { PageSection } from "../../components/PageSection";
 import { useToast } from "../../components/ToastProvider";
 import { LocalDirDialog } from "../LocalDirDialog";
@@ -27,6 +34,9 @@ export function DownloadSection() {
   const setConfig = useSettingsSelector((value) => value.setConfig);
   const updateLocalDownload = useSettingsSelector(
     (value) => value.updateLocalDownload,
+  );
+  const downloadTimezone = useSettingsSelector(
+    (value) => value.config.download_timezone,
   );
   const onAdoptDefaults = useSettingsSelector(
     (value) => value.onAdoptDefaults,
@@ -47,12 +57,38 @@ export function DownloadSection() {
   const [minFreeText, setMinFreeText] = useState(
     String(localDownload.min_free_gb),
   );
+  const [rateText, setRateText] = useState(
+    String(localDownload.rate_limit_mibps ?? 0),
+  );
+  const [windowText, setWindowText] = useState(
+    localDownload.download_window ?? "",
+  );
+  const [retriesText, setRetriesText] = useState(
+    String(localDownload.retries ?? 0),
+  );
+  const [retryIntervalText, setRetryIntervalText] = useState(
+    String(localDownload.retry_interval_seconds ?? 15),
+  );
   useEffect(() => {
     setConcurrencyText(String(localDownload.concurrency));
   }, [localDownload.concurrency]);
   useEffect(() => {
     setMinFreeText(String(localDownload.min_free_gb));
   }, [localDownload.min_free_gb]);
+  useEffect(() => {
+    setRateText(String(localDownload.rate_limit_mibps ?? 0));
+  }, [localDownload.rate_limit_mibps]);
+  useEffect(() => {
+    setWindowText(localDownload.download_window ?? "");
+  }, [localDownload.download_window]);
+  useEffect(() => {
+    setRetriesText(String(localDownload.retries ?? 0));
+  }, [localDownload.retries]);
+  useEffect(() => {
+    setRetryIntervalText(
+      String(localDownload.retry_interval_seconds ?? 15),
+    );
+  }, [localDownload.retry_interval_seconds]);
   // 授权列表回调要读「当前」目录，但 setConfig 的 updater 到下次渲染才执行，
   // 所以在副作用里同步一份 ref，避免拿旧闭包里的值做判断。
   const dirRef = useRef(localDownload.dir);
@@ -144,6 +180,81 @@ export function DownloadSection() {
     const clamped = Math.max(0, next);
     setMinFreeText(String(clamped));
     updateLocalDownload("min_free_gb", clamped);
+  };
+
+  const invalidNumber = (message: string, reset: () => void) => {
+    notify(message, "warn");
+    reset();
+  };
+
+  const commitRate = () => {
+    const next = Number(rateText.trim());
+    if (
+      rateText.trim() === "" ||
+      !Number.isFinite(next) ||
+      next < 0 ||
+      next > 10000
+    ) {
+      invalidNumber(
+        "总限速须为 0–10000 的有限数字",
+        () => setRateText(String(localDownload.rate_limit_mibps ?? 0)),
+      );
+      return;
+    }
+    updateLocalDownload("rate_limit_mibps", next);
+  };
+
+  const commitRetries = () => {
+    const next = Number(retriesText.trim());
+    if (
+      retriesText.trim() === "" ||
+      !Number.isInteger(next) ||
+      next < 0 ||
+      next > 20
+    ) {
+      invalidNumber(
+        "重试次数须为 0–20 的整数",
+        () => setRetriesText(String(localDownload.retries ?? 0)),
+      );
+      return;
+    }
+    updateLocalDownload("retries", next);
+  };
+
+  const commitRetryInterval = () => {
+    const next = Number(retryIntervalText.trim());
+    if (
+      retryIntervalText.trim() === "" ||
+      !Number.isInteger(next) ||
+      next < 1 ||
+      next > 600
+    ) {
+      invalidNumber(
+        "重试间隔须为 1–600 的整数",
+        () =>
+          setRetryIntervalText(
+            String(localDownload.retry_interval_seconds ?? 15),
+          ),
+      );
+      return;
+    }
+    updateLocalDownload("retry_interval_seconds", next);
+  };
+
+  const commitWindow = () => {
+    const next = windowText.trim();
+    if (
+      next !== "" &&
+      !/^(?:[01]\d|2[0-3]):[0-5]\d-(?:[01]\d|2[0-3]):[0-5]\d$/.test(next)
+    ) {
+      invalidNumber(
+        "下载时段格式应为 HH:MM-HH:MM",
+        () => setWindowText(localDownload.download_window ?? ""),
+      );
+      return;
+    }
+    setWindowText(next);
+    updateLocalDownload("download_window", next);
   };
 
   const pickDirectory = async () => {
@@ -321,6 +432,102 @@ export function DownloadSection() {
               }}
             />
             <FieldDescription>低于该值时跳过下载，填 0 表示不检查</FieldDescription>
+          </Field>
+        </div>
+        <div className="grid gap-3 md:grid-cols-3">
+          <Field>
+            <FieldLabel htmlFor="download-rate">总限速 (MiB/s)</FieldLabel>
+            <Input
+              id="download-rate"
+              type="number"
+              min={0}
+              max={10000}
+              step="any"
+              value={rateText}
+              onChange={(event) => setRateText(event.target.value)}
+              onBlur={commitRate}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.currentTarget.blur();
+              }}
+            />
+            <FieldDescription>所有批次与连接共享；填 0 表示不限速</FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="download-retries">失败重试次数</FieldLabel>
+            <Input
+              id="download-retries"
+              type="number"
+              min={0}
+              max={20}
+              value={retriesText}
+              onChange={(event) => setRetriesText(event.target.value)}
+              onBlur={commitRetries}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.currentTarget.blur();
+              }}
+            />
+            <FieldDescription>初次尝试之外额外重试的次数</FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="download-retry-interval">
+              重试间隔 (秒)
+            </FieldLabel>
+            <Input
+              id="download-retry-interval"
+              type="number"
+              min={1}
+              max={600}
+              value={retryIntervalText}
+              onChange={(event) => setRetryIntervalText(event.target.value)}
+              onBlur={commitRetryInterval}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.currentTarget.blur();
+              }}
+            />
+            <FieldDescription>仅普通网络或服务端错误使用</FieldDescription>
+          </Field>
+        </div>
+        <div className="grid gap-3 md:grid-cols-2">
+          <Field>
+            <FieldLabel htmlFor="download-window">下载时段</FieldLabel>
+            <Input
+              id="download-window"
+              value={windowText}
+              placeholder="例如 23:00-07:00；留空表示全天"
+              onChange={(event) => setWindowText(event.target.value)}
+              onBlur={commitWindow}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.currentTarget.blur();
+              }}
+            />
+            <FieldDescription>
+              HH:MM-HH:MM，支持跨午夜，左闭右开；按{" "}
+              {downloadTimezone ?? "服务进程本地时区"} 解释。批次开始后不会在时段关闭时中途停止。
+            </FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="download-same-name">同名文件处理</FieldLabel>
+            <Select
+              value={localDownload.same_name ?? "skip"}
+              onValueChange={(value) =>
+                updateLocalDownload(
+                  "same_name",
+                  value as "skip" | "overwrite" | "keep",
+                )
+              }
+            >
+              <SelectTrigger id="download-same-name">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="skip">跳过已有文件</SelectItem>
+                <SelectItem value="overwrite">覆盖已有文件</SelectItem>
+                <SelectItem value="keep">保留并另存为 (N)</SelectItem>
+              </SelectContent>
+            </Select>
+            <FieldDescription>
+              保留模式永不覆盖；“同名同大小视为已有”仅是首版启发式，不证明文件内容一致。
+            </FieldDescription>
           </Field>
         </div>
       </div>

@@ -20,9 +20,11 @@ import (
 )
 
 type downloadItem struct {
-	RelPath string
-	FID     string
-	Size    int64
+	RelPath   string
+	TargetRel string
+	FID       string
+	Size      int64
+	Replace   bool
 }
 
 // Per-file states of the detailed view. "pending" is the state of an item the
@@ -45,10 +47,12 @@ const (
 	// batch and a batch keeps its own per-file concurrency above. Two workers
 	// avoid a second task waiting behind a paused/slow one without flooding the
 	// NAS uplink. QAS_DOWNLOAD_WORKERS can tune it (1 restores serial batches).
-	defaultDownloadWorkers = 2
-	maxDownloadWorkers     = 8
-	downloadWorkersEnv     = "QAS_DOWNLOAD_WORKERS"
-	downloadMaxIdleConns   = downloadMaxConcurrentFiles * segmentCountLarge * defaultDownloadWorkers
+	defaultDownloadWorkers     = 2
+	maxDownloadWorkers         = 8
+	downloadWorkersEnv         = "QAS_DOWNLOAD_WORKERS"
+	defaultDownloadMaxRequests = 24
+	maxDownloadRequestBudget   = 128
+	downloadRequestsEnv        = "QAS_DOWNLOAD_MAX_REQUESTS"
 )
 
 // downloadItemView is one file of a batch, only returned in the detailed view.
@@ -167,6 +171,29 @@ type downloadQueue struct {
 	persistDone  chan struct{}
 	persistDirty atomic.Bool
 	clientFor    func() *quark.Client
+	// claimGate brackets the queued -> processing handoff with the server's
+	// maintenance read lock, so config restore cannot race a new batch claim.
+	claimGate func() func()
+
+	// requestSem is the process-wide in-flight budget for download data
+	// requests (fetchSpan/fetchFile), not an OS socket count.
+	requestSem   chan struct{}
+	maxInflight  int
+	budgetOnce   sync.Once
+	policyMu     sync.RWMutex
+	policy       downloadPolicy
+	minFreeGB    int64
+	rateGate     *rateGate
+	windowTimer  *time.Timer
+	reservations map[string]int64
+
+	// Session state is shared by every job in this queue. Cookie strings are
+	// opaque secrets and must never be included in logs or errors.
+	sessionMu         sync.Mutex
+	sessionCookie     string
+	refreshFlights    map[string]*sessionRefreshCall
+	refreshCookie     func(context.Context, string) (string, error)
+	onCookieRefreshed func(oldCookie, newCookie string)
 
 	// alerts pushes the event-granularity notifications of a finished batch.
 	// alerts.go binds it at startup and run_exec re-binds it before every run, so
@@ -190,21 +217,30 @@ func newDownloadQueueWithWorkers(logger *log.Logger, workers int) *downloadQueue
 	if workers > maxDownloadWorkers {
 		workers = maxDownloadWorkers
 	}
+	maxInflight := configuredDownloadMaxRequests()
 	queue := &downloadQueue{
-		jobs:    map[string]*downloadJob{},
-		queue:   make(chan *downloadJob, 32),
-		logger:  logger,
-		workers: workers,
+		jobs:           map[string]*downloadJob{},
+		queue:          make(chan *downloadJob, 32),
+		logger:         logger,
+		workers:        workers,
+		requestSem:     make(chan struct{}, maxInflight),
+		maxInflight:    maxInflight,
+		refreshFlights: make(map[string]*sessionRefreshCall),
+		rateGate:       newRateGate(),
+		reservations:   map[string]int64{},
 		http: &http.Client{
 			Transport: &http.Transport{
 				ResponseHeaderTimeout: 30 * time.Second,
 				IdleConnTimeout:       90 * time.Second,
-				// Keep enough idle sockets for the next bounded Range wave of a
-				// full-concurrency batch, without letting the pool grow unbounded.
-				MaxIdleConns:        downloadMaxIdleConns,
-				MaxIdleConnsPerHost: downloadMaxIdleConns,
+				// Idle pooling is intentionally no larger than the in-flight
+				// request budget. This is pool tuning, not a connection cap.
+				MaxIdleConns:        maxInflight,
+				MaxIdleConnsPerHost: maxInflight,
 			},
 		},
+	}
+	queue.refreshCookie = func(ctx context.Context, cookie string) (string, error) {
+		return quark.RefreshWebSession(ctx, queue.http, cookie)
 	}
 	for worker := 0; worker < workers; worker++ {
 		go queue.worker()
@@ -239,7 +275,13 @@ func (q *downloadQueue) Enqueue(job *downloadJob) string {
 		// Two batches writing the same target truncate each other's .part file
 		// and rename a broken file into place, so an entry another batch has not
 		// finished yet is dropped here - before it can reach the disk.
-		items, blocked = q.filterAvailableLocked(job.Root, items)
+		policy := q.currentDownloadPolicy()
+		if policy.SameName == "keep" && !job.Overwrite {
+			// keep resolves concrete suffixed names at transfer time. Two queued
+			// batches may therefore legitimately have the same base name.
+		} else {
+			items, blocked = q.filterAvailableLocked(job.Root, items)
+		}
 		if len(items) == 0 {
 			q.mu.Unlock()
 			q.logBlocked(job.TaskName, blocked, original, 0)
@@ -282,6 +324,32 @@ func (q *downloadQueue) Enqueue(job *downloadJob) string {
 	return job.ID
 }
 
+// SetClaimGate installs the maintenance guard used before a batch is claimed.
+func (q *downloadQueue) SetClaimGate(gate func() func()) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.claimGate = gate
+}
+
+// HasActive includes queued, running, and claimed-but-not-yet-spawned batches.
+// A paused batch has no active transfer and may survive a config restore.
+func (q *downloadQueue) HasActive() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.inflight) > 0 {
+		return true
+	}
+	for _, job := range q.jobs {
+		job.mu.Lock()
+		active := job.processing || job.status == "queued" || job.status == "running"
+		job.mu.Unlock()
+		if active {
+			return true
+		}
+	}
+	return false
+}
+
 // wakeWorker nudges the worker that a batch may be runnable. The batch rides
 // along only because the callers and the old tests expect the wake-up there; the
 // batch that actually runs is chosen from the queue state, because a higher
@@ -296,7 +364,9 @@ func (q *downloadQueue) wakeWorker(job *downloadJob) {
 	case queue <- job:
 	default:
 		// Nobody is waiting for this exact signal; the picker reads the state.
-		job.inQueue.Store(false)
+		if job != nil {
+			job.inQueue.Store(false)
+		}
 	}
 }
 
@@ -668,7 +738,19 @@ func (q *downloadQueue) drain() {
 // Paused, running, canceled and already-owned batches are skipped.
 func (q *downloadQueue) nextQueuedJob() *downloadJob {
 	q.mu.Lock()
+	gate := q.claimGate
+	q.mu.Unlock()
+	if gate != nil {
+		release := gate()
+		defer release()
+	}
+	q.mu.Lock()
 	defer q.mu.Unlock()
+	if allowed, window := q.inDownloadWindow(); !allowed {
+		q.markWindowWaitingLocked(window)
+		q.scheduleWindowWakeLocked()
+		return nil
+	}
 	for {
 		var best *downloadJob
 		bestRank := 0
@@ -705,6 +787,7 @@ func (q *downloadQueue) nextQueuedJob() *downloadJob {
 		}
 		best.processing = true
 		best.mu.Unlock()
+		q.clearWindowWait(best)
 		best.inQueue.Store(false)
 		return best
 	}
@@ -1263,6 +1346,21 @@ func (j *downloadJob) setItemState(rel, state string) {
 	j.mu.Unlock()
 }
 
+func (j *downloadJob) setItemTarget(rel, target string) {
+	j.mu.Lock()
+	for index := range j.Items {
+		if j.Items[index].RelPath == rel {
+			j.Items[index].TargetRel = target
+		}
+	}
+	for index := range j.pendingItems {
+		if j.pendingItems[index].RelPath == rel {
+			j.pendingItems[index].TargetRel = target
+		}
+	}
+	j.mu.Unlock()
+}
+
 // itemStateOf maps a transfer outcome onto the detailed view state.
 func itemStateOf(result transferResult) string {
 	switch result {
@@ -1402,7 +1500,7 @@ func (q *downloadQueue) prepare(job *downloadJob) string {
 	if check := checkLocalDir(job.Root); !check.OK {
 		return check.Message
 	}
-	if message := ensureFreeSpace(job.Root, job.MinFreeGB); message != "" {
+	if message := ensureFreeSpace(job.Root, q.currentMinFreeGB()); message != "" {
 		return message
 	}
 	return ""
@@ -1457,7 +1555,21 @@ func (q *downloadQueue) execute(job *downloadJob, ctx context.Context) {
 		// Re-check the file at take time: a batch queued a moment ago may have
 		// claimed this target in the meantime, and two writers on one .part
 		// file produce a broken final file.
-		key, claimed := q.claimFile(job.Root, item.RelPath)
+		key, targetRel, keepSkipped, claimed, claimMessage := q.claimDownloadItem(job, item)
+		if targetRel != "" {
+			item.TargetRel = targetRel
+		}
+		if claimMessage != "" {
+			job.fail(claimMessage)
+			break
+		}
+		if keepSkipped {
+			job.addSkipped()
+			job.setItemState(item.RelPath, itemSkipped)
+			q.logf("⏭ 同名保留：%s 已有同大小文件（%s），视为已存在",
+				item.RelPath, targetRel)
+			continue
+		}
 		if !claimed {
 			job.addSkipped()
 			job.setItemState(item.RelPath, itemSkipped)

@@ -1,4 +1,5 @@
 import {
+  ArchiveRestore,
   Bell,
   Bot,
   Cookie,
@@ -19,6 +20,7 @@ export type SettingsSection =
   | "tasks"
   | "notify"
   | "download"
+  | "backup"
   | "plugins"
   | "magic"
   | "source"
@@ -36,6 +38,12 @@ export const sections: {
   { id: "tasks", label: "任务", icon: ListChecks, description: "归档与自动化" },
   { id: "notify", label: "通知", icon: Bell, description: "推送渠道" },
   { id: "download", label: "下载", icon: HardDrive, description: "本地落盘" },
+  {
+    id: "backup",
+    label: "备份与恢复",
+    icon: ArchiveRestore,
+    description: "快照、导出与接回",
+  },
   { id: "plugins", label: "插件", icon: Plug, description: "媒体库与下载" },
   { id: "magic", label: "魔法正则", icon: Sparkles, description: "命名规则" },
   { id: "source", label: "搜索源", icon: Search, description: "CloudSaver / PanSou / 下歌吧" },

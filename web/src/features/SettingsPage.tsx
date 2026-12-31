@@ -12,6 +12,7 @@ import { LogsSection } from "./settings/LogsSection";
 import { TasksSection } from "./settings/TasksSection";
 import { NotifySection } from "./settings/NotifySection";
 import { DownloadSection } from "./settings/DownloadSection";
+import { BackupSection } from "./settings/BackupSection";
 import { PluginsSection } from "./settings/PluginsSection";
 import { MagicSection } from "./settings/MagicSection";
 import { SourceSection } from "./settings/SourceSection";
@@ -26,6 +27,7 @@ const MemoLogsSection = memo(LogsSection);
 const MemoTasksSection = memo(TasksSection);
 const MemoNotifySection = memo(NotifySection);
 const MemoDownloadSection = memo(DownloadSection);
+const MemoBackupSection = memo(BackupSection);
 const MemoPluginsSection = memo(PluginsSection);
 const MemoMagicSection = memo(MagicSection);
 const MemoSourceSection = memo(SourceSection);
@@ -126,6 +128,7 @@ export function SettingsPage({
             <MemoTasksSection />
             <MemoNotifySection />
             <MemoDownloadSection />
+            <MemoBackupSection />
             <MemoPluginsSection />
             <MemoMagicSection />
             <MemoSourceSection />

@@ -51,9 +51,11 @@ type downloadPersistJob struct {
 }
 
 type downloadPersistItem struct {
-	Rel  string `json:"rel"`
-	FID  string `json:"fid"`
-	Size int64  `json:"size"`
+	Rel     string `json:"rel"`
+	Target  string `json:"target,omitempty"`
+	FID     string `json:"fid"`
+	Size    int64  `json:"size"`
+	Replace bool   `json:"replace,omitempty"`
 }
 
 // restoreStatus maps a stored status onto the status a restarted process may
@@ -153,7 +155,10 @@ func (q *downloadQueue) restore() {
 		}
 		items := make([]downloadItem, 0, len(entry.Items))
 		for _, item := range entry.Items {
-			items = append(items, downloadItem{RelPath: item.Rel, FID: item.FID, Size: item.Size})
+			items = append(items, downloadItem{
+				RelPath: item.Rel, TargetRel: item.Target,
+				FID: item.FID, Size: item.Size, Replace: item.Replace,
+			})
 		}
 		if len(items) == 0 {
 			continue
@@ -360,7 +365,10 @@ func persistEntry(job *downloadJob) (downloadPersistJob, bool) {
 	items := make([]downloadPersistItem, 0, len(job.Items))
 	done := make([]string, 0, len(job.Items))
 	for _, item := range job.Items {
-		items = append(items, downloadPersistItem{Rel: item.RelPath, FID: item.FID, Size: item.Size})
+		items = append(items, downloadPersistItem{
+			Rel: item.RelPath, Target: item.TargetRel,
+			FID: item.FID, Size: item.Size, Replace: item.Replace,
+		})
 		// "done" and "skipped" both mean the file is on disk: a transfer that
 		// wrote it, or one that found it already there. A failed item is never
 		// recorded, its partial file must be retried.

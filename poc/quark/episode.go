@@ -2,52 +2,16 @@ package quark
 
 import (
 	"fmt"
-	"path"
-	"regexp"
 	"strconv"
 	"strings"
-)
-
-// Episode shapes follow the {E} rules in magic.go, without the regexp2
-// lookbehinds: SxxExx, EPNN, 第N集, then separator-limited numbers. ParseEpisode
-// is the one normalizer both the share summary (server) and the episodes
-// filter (pipeline) use, so "11" means the same thing everywhere.
-var (
-	reEpisodeSxxExx  = regexp.MustCompile(`(?i)[Ss]\d{1,2}[.\- ]?[Ee][Pp]?[.\- ]?(\d{1,3})`)
-	reEpisodeEP      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z])[Ee][Pp]?[.\-_ ]?(\d{1,3})`)
-	reEpisodeChinese = regexp.MustCompile(`第[.\- ]*(\d{1,3})[.\- ]*[集期话部篇]`)
-	reEpisodeMarker  = regexp.MustCompile(`(?:^|[^\d])(\d{1,3})[.\- ]*[集期话部篇]`)
-	reEpisodeNumber  = regexp.MustCompile(`(?:^|[.\-_ ])(\d{1,3})(?:$|[.\-_ ])`)
-	// Codec and quality tokens are stripped before the loose number rules run,
-	// otherwise 264/1080 turn into episodes.
-	reEpisodeCodec   = regexp.MustCompile(`(?i)(?:x|h)\.?26[45]`)
-	reEpisodeQuality = regexp.MustCompile(`(?i)4k|8k|uhd|blu[.\- ]?ray|web[.\- ]?dl|hd[tv]|remux|hdr|\d{3,4}[pi]`)
 )
 
 // ParseEpisode returns the episode number of a file name. It is a heuristic on
 // purpose: the summary counts what it can prove, and files without a number are
 // simply not episodes.
 func ParseEpisode(name string) (int, bool) {
-	base := strings.TrimSuffix(name, path.Ext(name))
-	cleaned := reEpisodeCodec.ReplaceAllString(base, " ")
-	cleaned = reEpisodeQuality.ReplaceAllString(cleaned, " ")
-	for _, pattern := range []*regexp.Regexp{
-		reEpisodeSxxExx,
-		reEpisodeEP,
-		reEpisodeChinese,
-		reEpisodeMarker,
-		reEpisodeNumber,
-	} {
-		match := pattern.FindStringSubmatch(cleaned)
-		if len(match) != 2 {
-			continue
-		}
-		value, err := strconv.Atoi(match[1])
-		if err == nil && value > 0 && value < 1000 {
-			return value, true
-		}
-	}
-	return 0, false
+	info := ParseMedia(name, 1)
+	return info.Episode, info.Episode > 0
 }
 
 // Episode numbers accepted in the "episodes" field. The upper bound keeps a

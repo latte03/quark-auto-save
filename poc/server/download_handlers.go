@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"strings"
+	"time"
 )
 
 func (s *Server) handleDownloads(w http.ResponseWriter, r *http.Request) {
@@ -14,7 +15,10 @@ func (s *Server) handleDownloads(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
-		"data":    map[string]any{"jobs": views},
+		"data": map[string]any{
+			"jobs":              views,
+			"download_timezone": downloadTimezoneLabel(time.Now()),
+		},
 	})
 }
 

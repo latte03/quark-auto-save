@@ -557,6 +557,16 @@ type NetworkError struct {
 	Err  error
 }
 
+// net/http includes the complete request URL in url.Error. Provider endpoint
+// URLs may carry query credentials, so retain only the transport cause.
+func sanitizeNetworkCause(err error) error {
+	var requestError *url.Error
+	for errors.As(err, &requestError) {
+		err = requestError.Err
+	}
+	return err
+}
+
 func (e *NetworkError) Error() string {
 	if e.Path == "" {
 		return "网络错误：" + e.Err.Error()
@@ -735,12 +745,12 @@ func (c *cloudSaverClient) request(ctx context.Context, method, endpoint string,
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
-		return nil, &NetworkError{Path: endpoint, Err: err}
+		return nil, &NetworkError{Path: endpoint, Err: sanitizeNetworkCause(err)}
 	}
 	defer response.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
 	if err != nil {
-		return nil, &NetworkError{Path: endpoint, Err: err}
+		return nil, &NetworkError{Path: endpoint, Err: sanitizeNetworkCause(err)}
 	}
 	if response.StatusCode >= 400 {
 		return nil, &HTTPError{StatusCode: response.StatusCode, Path: endpoint}
@@ -935,12 +945,12 @@ func (c *panSouClient) search(ctx context.Context, keyword string, refresh bool,
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
-		return nil, &NetworkError{Path: "/api/search", Err: err}
+		return nil, &NetworkError{Path: "/api/search", Err: sanitizeNetworkCause(err)}
 	}
 	defer response.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
 	if err != nil {
-		return nil, &NetworkError{Path: "/api/search", Err: err}
+		return nil, &NetworkError{Path: "/api/search", Err: sanitizeNetworkCause(err)}
 	}
 	if response.StatusCode >= 400 {
 		return nil, &HTTPError{StatusCode: response.StatusCode, Path: "/api/search"}

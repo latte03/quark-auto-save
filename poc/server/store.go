@@ -5,11 +5,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"qas-poc/atomicfile"
+	"qas-poc/backup"
 	"qas-poc/notify"
 	"qas-poc/plugins"
 	"qas-poc/quark"
@@ -27,6 +30,11 @@ type Store struct {
 	// mu; Snapshot installs a fresh one under mu.Lock and callers never mutate
 	// the cache itself (Snapshot materializes independent tasks per call).
 	cache *snapshotCache
+	// backup is configured by Server. Standalone Store users (mostly tests)
+	// retain the old save semantics without writing snapshots into an unknown
+	// data directory.
+	backup backup.Options
+	logger *log.Logger
 }
 
 // snapshotCache holds the config-derived parts of a Snapshot plus the task JSON
@@ -699,6 +707,91 @@ func (s *Store) invalidateLocked() {
 	s.cache = nil
 }
 
+func (s *Store) configureBackup(opts backup.Options, logger *log.Logger) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.backup = opts
+	s.logger = logger
+}
+
+// saveLocked snapshots the previous meaningful config before the atomic
+// replacement and refreshes the redacted external copy after success.
+func (s *Store) saveLocked() error {
+	if old, err := os.ReadFile(s.path); err == nil && backup.IsMeaningful(old) && s.backup.DataDir != "" {
+		opts := s.backup
+		opts.ConfigPath = s.path
+		if _, snapshotErr := backup.WriteInternal(opts, old); snapshotErr != nil && s.logger != nil {
+			s.logger.Printf("保存前备份失败: %v", snapshotErr)
+		}
+	}
+	if err := s.cfg.Save(); err != nil {
+		return err
+	}
+	if s.backup.DataDir == "" {
+		return nil
+	}
+	if current, err := os.ReadFile(s.path); err == nil {
+		opts := s.backup
+		opts.ConfigPath = s.path
+		opts.DownloadRoot = localDownloadFromConfig(s.cfg).Dir
+		if _, snapshotErr := backup.WriteExternal(opts, current); snapshotErr != nil && s.logger != nil {
+			s.logger.Printf("保存后外置备份失败: %v", snapshotErr)
+		}
+	}
+	return nil
+}
+
+// reloadLocked replaces the in-memory config from disk and fills defaults
+// introduced by a newer build. Callers hold s.mu.
+func (s *Store) reloadLocked() error {
+	cfg, err := quark.LoadConfig(s.path)
+	if err != nil {
+		return err
+	}
+	if _, err := ensureDefaults(cfg); err != nil {
+		return err
+	}
+	if err := cfg.Save(); err != nil {
+		return err
+	}
+	s.cfg = cfg
+	s.invalidateLocked()
+	return nil
+}
+
+// ReloadFromDisk refreshes all cached config views after an external atomic
+// replacement, such as a restored backup.
+func (s *Store) ReloadFromDisk() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reloadLocked()
+}
+
+// RestoreConfig serializes a restore against every Store mutation, lets the
+// backup package create its rollback snapshot and merged bytes, then installs
+// them atomically and refreshes the in-memory config before releasing the lock.
+func (s *Store) RestoreConfig(restore func(current []byte) ([]byte, error)) ([]byte, []byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, err := os.ReadFile(s.path)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, nil, err
+	}
+	next, err := restore(current)
+	if err != nil {
+		return current, nil, err
+	}
+	if err := atomicfile.Write(s.path, next, 0o600); err != nil {
+		return current, nil, err
+	}
+	if err := s.reloadLocked(); err != nil {
+		return current, nil, fmt.Errorf("配置已写入但重新加载失败: %w", err)
+	}
+	installed, _ := os.ReadFile(s.path)
+	s.invalidateLocked()
+	return current, installed, nil
+}
+
 func (s *Store) Tasks() []*quark.Task {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -776,11 +869,58 @@ func (s *Store) Update(partial map[string]json.RawMessage) error {
 				return fmt.Errorf("network: %w", err)
 			}
 		}
+		if key == "local_download" {
+			if err := validateLocalDownloadPatch(raw); err != nil {
+				return err
+			}
+		}
 		if err := s.cfg.SetKey(key, raw); err != nil {
 			return err
 		}
 	}
-	return s.cfg.Save()
+	return s.saveLocked()
+}
+
+// UpdateDownloadPolicy merges only the five global download policy keys into
+// the stored local_download object. Other settings (dir, concurrency,
+// min_free_gb) are preserved, and keys absent from the patch are never
+// materialised into an old config.
+func (s *Store) UpdateDownloadPolicy(raw json.RawMessage) error {
+	if err := validateLocalDownloadPatch(raw); err != nil {
+		return err
+	}
+	var incoming map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &incoming); err != nil || incoming == nil {
+		return fmt.Errorf("local_download 必须是对象")
+	}
+	if len(incoming) == 0 {
+		return fmt.Errorf("至少提供一个下载策略字段")
+	}
+	allowed := map[string]bool{
+		"rate_limit_mibps": true, "download_window": true, "retries": true,
+		"retry_interval_seconds": true, "same_name": true,
+	}
+	for key := range incoming {
+		if !allowed[key] {
+			return fmt.Errorf("不支持的下载策略字段：%s", key)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored := map[string]json.RawMessage{}
+	if existing := s.cfg.Raw("local_download"); len(existing) > 0 {
+		if err := json.Unmarshal(existing, &stored); err != nil || stored == nil {
+			return fmt.Errorf("local_download 必须是对象")
+		}
+	}
+	for key, value := range incoming {
+		stored[key] = value
+	}
+	s.invalidateLocked()
+	if err := s.cfg.SetKey("local_download", stored); err != nil {
+		return err
+	}
+	return s.saveLocked()
 }
 
 func (s *Store) MutateTasks(fn func([]*quark.Task) ([]*quark.Task, error)) error {
@@ -795,10 +935,40 @@ func (s *Store) MutateTasks(fn func([]*quark.Task) ([]*quark.Task, error)) error
 	if err != nil {
 		return err
 	}
+	used := map[string]bool{}
+	for _, task := range next {
+		if task.ID == "" {
+			continue
+		}
+		if !validWatchTaskID(task.ID) {
+			return fmt.Errorf("任务《%s》的 id 不是 32 位小写十六进制", task.TaskName)
+		}
+		if used[task.ID] {
+			return fmt.Errorf("任务 id 重复：%s", task.ID)
+		}
+		used[task.ID] = true
+	}
+	for _, task := range next {
+		if task.Watch == nil || task.ID != "" {
+			continue
+		}
+		for {
+			random := make([]byte, 16)
+			if _, err := rand.Read(random); err != nil {
+				return fmt.Errorf("生成追更任务 id: %w", err)
+			}
+			candidate := fmt.Sprintf("%x", random)
+			if !used[candidate] {
+				task.ID = candidate
+				used[candidate] = true
+				break
+			}
+		}
+	}
 	if err := s.cfg.ReplaceTasks(next); err != nil {
 		return err
 	}
-	return s.cfg.Save()
+	return s.saveLocked()
 }
 
 // ApplyRunResults persists bans, merged plugin defaults and one-shot
@@ -833,7 +1003,7 @@ func (s *Store) ApplyRunResults(bans map[int]string, additions map[int]json.RawM
 			}
 		}
 	}
-	return s.cfg.Save()
+	return s.saveLocked()
 }
 
 // MarkOnceDone completes a one-shot task after its download finished. The
@@ -854,7 +1024,30 @@ func (s *Store) MarkOnceDone(name string) error {
 		if autoArchiveOnce(s.cfg) {
 			task.ArchivedAt = task.OnceDoneAt
 		}
-		return s.cfg.Save()
+		return s.saveLocked()
+	}
+	return nil
+}
+
+func (s *Store) MarkOnceDoneID(id string) error {
+	if id == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.invalidateLocked()
+	for _, task := range s.cfg.Tasks {
+		if task.ID != id {
+			continue
+		}
+		if !task.IsOnce() || task.OnceDoneAt != "" {
+			return nil
+		}
+		task.OnceDoneAt = time.Now().Format(time.RFC3339)
+		if autoArchiveOnce(s.cfg) {
+			task.ArchivedAt = task.OnceDoneAt
+		}
+		return s.saveLocked()
 	}
 	return nil
 }
@@ -888,7 +1081,7 @@ func (s *Store) RenameMagic(id, name string) error {
 	if err := s.cfg.SetKey("magic_regex", rules); err != nil {
 		return err
 	}
-	return s.cfg.Save()
+	return s.saveLocked()
 }
 
 // UpdateSourceToken persists a refreshed CloudSaver token.
@@ -915,5 +1108,5 @@ func (s *Store) UpdateSourceToken(token string) error {
 	if err := s.cfg.SetKey("source", sourceCfg); err != nil {
 		return err
 	}
-	return s.cfg.Save()
+	return s.saveLocked()
 }

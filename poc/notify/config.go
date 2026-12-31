@@ -11,6 +11,15 @@ import (
 // Config is the push_config object as stored in quark_config.json.
 type Config map[string]any
 
+// KnownConfigKeys returns every channel key understood by this build. Backup
+// redaction uses it as its coverage contract so adding a channel cannot evade
+// the schema test.
+func KnownConfigKeys() []string {
+	out := make([]string, 0, len(knownKeys))
+	out = append(out, knownKeys...)
+	return out
+}
+
 func Decode(raw json.RawMessage) Config {
 	cfg := Config{}
 	if len(raw) > 0 {

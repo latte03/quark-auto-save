@@ -5,8 +5,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
+	"qas-poc/backup"
 	"qas-poc/mcp"
 	"qas-poc/quark"
 )
@@ -33,39 +36,28 @@ type Server struct {
 	// dataDir 是运行数据目录（downloads.json / runs / pansou 缓存都落在它下面）。
 	dataDir string
 	// pansou 是内置 pansou 的初始化状态；调用面见 handlers_links.go。
-	pansou    pansouRuntime
-	mux       *http.ServeMux
-	mcp       *mcp.Server
-	newClient func(string) *quark.Client
-	downloads *downloadQueue
-	runLogs   *runLogStore
-	taskStats *taskStatsStore
-	qr        *qrLogin
+	pansou          pansouRuntime
+	mux             *http.ServeMux
+	mcp             *mcp.Server
+	newClient       func(string) *quark.Client
+	downloads       *downloadQueue
+	runLogs         *runLogStore
+	watchState      *watchStateStore
+	watchIdentityMu sync.Mutex
+	taskStats       *taskStatsStore
+	qr              *qrLogin
+	// maintenance excludes a config restore from new runs and download batch
+	// claims. A restore also checks both active sets after taking the write lock.
+	maintenance     sync.RWMutex
+	autoRestore     *backup.Snapshot
+	cookiePersistMu sync.Mutex
 }
 
 func New(opts Options) (*Server, error) {
-	store, notice, err := OpenStore(opts.ConfigPath)
-	if err != nil {
-		return nil, err
-	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = log.New(os.Stderr, "[qas] ", log.LstdFlags)
 	}
-	client := opts.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
-	}
-	server := &Server{
-		store:     store,
-		runs:      NewRunManager(),
-		logger:    logger,
-		http:      client,
-		opts:      opts,
-		newClient: quark.New,
-	}
-	// The queue file lives next to the run logs, so the batches of the previous
-	// process can be restored before the console starts serving requests.
 	dataDir := opts.DataDir
 	if dataDir == "" {
 		dataDir = os.Getenv("TRIM_PKGVAR")
@@ -73,8 +65,47 @@ func New(opts Options) (*Server, error) {
 	if dataDir == "" {
 		dataDir = filepath.Dir(opts.ConfigPath)
 	}
-	server.dataDir = dataDir
+	autoRestore, restoreErr := maybeAutoRestore(opts.ConfigPath, dataDir, logger)
+	if restoreErr != nil {
+		logger.Printf("自动接回备份失败，继续使用当前配置: %v", restoreErr)
+	}
+	store, notice, err := OpenStore(opts.ConfigPath)
+	if err != nil {
+		return nil, err
+	}
+	store.configureBackup(backup.Options{
+		ConfigPath:        opts.ConfigPath,
+		DataDir:           dataDir,
+		DownloadRootCheck: ValidateExternalBackupRoot,
+	}, logger)
+	store.snapshotStartup()
+	client := opts.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	server := &Server{
+		store:       store,
+		runs:        NewRunManager(),
+		logger:      logger,
+		http:        client,
+		opts:        opts,
+		newClient:   quark.New,
+		dataDir:     dataDir,
+		autoRestore: autoRestore,
+	}
 	server.downloads = newDownloadQueue(logger)
+	if invalid := store.InvalidDownloadPolicyFields(); len(invalid) > 0 {
+		logger.Printf("下载策略旧值无效，本次运行使用默认值（不会改写配置）：%s", strings.Join(invalid, "、"))
+	}
+	server.downloads.applyDownloadPolicy(store.LocalDownload())
+	server.downloads.SetClaimGate(func() func() {
+		server.maintenance.RLock()
+		return server.maintenance.RUnlock
+	})
+	if cookies := store.Cookies(); len(cookies) > 0 {
+		server.downloads.setSessionCookie(cookies[0])
+	}
+	server.downloads.setOnCookieRefreshed(server.persistCookie)
 	// 事件告警：队列是进程级的，恢复自 downloads.json 的批次（下一行）可能在任何
 	// 任务运行之前就 prepare 失败（存储空间还没挂载），所以先挂上告警配置；
 	// run_exec 之后按当次配置重挂，只刷新同一个 emitter，不会出现两份各推一次。
@@ -89,6 +120,11 @@ func New(opts Options) (*Server, error) {
 	})
 	server.qr = newQRLogin(client, logger)
 	server.runLogs = newRunLogStore(filepath.Join(dataDir, "runs"))
+	server.watchState = newWatchStateStore(filepath.Join(dataDir, "watch_state.json"))
+	server.watchState.logger = logger
+	if server.watchState.loadError != nil {
+		logger.Printf("读取追更状态失败，本次使用空状态: %v", server.watchState.loadError)
+	}
 	server.taskStats = newTaskStatsStore(filepath.Join(dataDir, "task_stats.json"))
 	server.runs.Logger = logger
 	server.runs.OnFinish = func(run *Run) {

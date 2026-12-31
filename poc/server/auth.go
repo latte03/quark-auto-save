@@ -169,6 +169,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	clearSessionCookie(w)
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
+func clearSessionCookie(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    "",
@@ -176,7 +181,6 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true,
 		MaxAge:   -1,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
 func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {

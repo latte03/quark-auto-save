@@ -35,7 +35,11 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	stats := s.taskStats.all()
 	views := make([]map[string]any, 0, len(snapshot.Tasks))
 	for index, task := range snapshot.Tasks {
-		views = append(views, taskView(index, task, now, snapshot.Crontab, stats, snapshot.Magic))
+		view := taskView(index, task, now, snapshot.Crontab, stats, snapshot.Magic)
+		if task.Watch != nil {
+			view["watch_state"] = s.watchState.Summary(task.ID)
+		}
+		views = append(views, view)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
@@ -61,9 +65,16 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task.OnceDoneAt = ""
-	if err := s.store.MutateTasks(func(tasks []*quark.Task) ([]*quark.Task, error) {
+	task.ID = ""
+	s.watchIdentityMu.Lock()
+	err = s.store.MutateTasks(func(tasks []*quark.Task) ([]*quark.Task, error) {
 		return append(tasks, task), nil
-	}); err != nil {
+	})
+	if err == nil && task.Watch != nil {
+		s.watchState.SyncIdentity(task.ID, "", task.Watch.EffectiveIdentity(task.TaskName))
+	}
+	s.watchIdentityMu.Unlock()
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -86,15 +97,25 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	oldID, oldIdentity, newIdentity := "", "", ""
+	s.watchIdentityMu.Lock()
 	err = s.store.MutateTasks(func(tasks []*quark.Task) ([]*quark.Task, error) {
 		if index < 0 || index >= len(tasks) {
 			return nil, errors.New("任务不存在")
 		}
 		previous := tasks[index]
+		oldID = previous.ID
+		if previous.Watch != nil {
+			oldIdentity = previous.Watch.EffectiveIdentity(previous.TaskName)
+		}
 		// 归档是只读状态：只能通过 /archive 取消归档，不能带着改动直接保存。
 		if previous.Archived() {
 			return nil, errors.New("任务已归档，请先取消归档再编辑")
 		}
+		if task.ID != "" && task.ID != previous.ID {
+			return nil, errors.New("追更任务 id 不可修改")
+		}
+		task.ID = previous.ID
 		// Editing a finished one-shot task gives it a new run, so the
 		// completion mark only survives an unchanged save.
 		if task.IsOnce() && sameTaskContent(previous, task) {
@@ -102,9 +123,16 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		} else {
 			task.OnceDoneAt = ""
 		}
+		if task.Watch != nil {
+			newIdentity = task.Watch.EffectiveIdentity(task.TaskName)
+		}
 		tasks[index] = task
 		return tasks, nil
 	})
+	if err == nil && oldID != "" {
+		s.watchState.SyncIdentity(oldID, oldIdentity, newIdentity)
+	}
+	s.watchIdentityMu.Unlock()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -162,6 +190,7 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "任务序号无效")
 		return
 	}
+	s.watchIdentityMu.Lock()
 	err = s.store.MutateTasks(func(tasks []*quark.Task) ([]*quark.Task, error) {
 		if index < 0 || index >= len(tasks) {
 			return nil, errors.New("任务不存在")
@@ -170,6 +199,7 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 		s.logger.Printf("删除任务: %s", name)
 		return append(tasks[:index], tasks[index+1:]...), nil
 	})
+	s.watchIdentityMu.Unlock()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -186,7 +216,11 @@ func (s *Server) respondTasks(w http.ResponseWriter) {
 	stats := s.taskStats.all()
 	views := make([]map[string]any, 0, len(snapshot.Tasks))
 	for index, task := range snapshot.Tasks {
-		views = append(views, taskView(index, task, now, snapshot.Crontab, stats, snapshot.Magic))
+		view := taskView(index, task, now, snapshot.Crontab, stats, snapshot.Magic)
+		if task.Watch != nil {
+			view["watch_state"] = s.watchState.Summary(task.ID)
+		}
+		views = append(views, view)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"tasks": views}})
 }
@@ -239,18 +273,79 @@ func validateTask(task *quark.Task) error {
 		// 以为归档成功，直接报错更不容易误导。
 		return errors.New("archived_at 不能通过新建、编辑或临时任务传入：已归档状态由归档接口维护（POST /api/tasks/{index}/archive）")
 	}
-	if strings.TrimSpace(task.TaskName) == "" {
+	if strings.TrimSpace(task.TaskName) == "" &&
+		(task.Watch == nil || strings.TrimSpace(task.Watch.Title) == "") {
 		return errors.New("任务名称不能为空")
 	}
 	if strings.TrimSpace(task.SavePath) == "" || task.SavePath == "/" {
 		return errors.New("保存路径不能为空")
+	}
+	if task.ID != "" && !validWatchTaskID(task.ID) {
+		return errors.New("任务 id 不是 32 位小写十六进制")
+	}
+	if task.Watch != nil {
+		if task.DownloadOnly {
+			return errors.New("追更任务不能同时开启仅下载模式")
+		}
+		if strings.TrimSpace(task.Episodes) != "" {
+			return errors.New("追更任务请改用 watch.skip_units，episodes 必须为空")
+		}
+		if strings.TrimSpace(task.TaskName) == "" && strings.TrimSpace(task.Watch.Title) == "" {
+			return errors.New("任务名称和追更片名不能同时为空")
+		}
+		switch task.Watch.EffectiveKind() {
+		case "tv", "movie", "anime":
+		default:
+			return errors.New("watch.kind 只能是 tv、movie 或 anime")
+		}
+		if year := strings.TrimSpace(task.Watch.Year); year != "" {
+			if len(year) != 4 {
+				return errors.New("watch.year 必须是 4 位年份或留空")
+			}
+			for _, char := range year {
+				if char < '0' || char > '9' {
+					return errors.New("watch.year 必须是 4 位年份或留空")
+				}
+			}
+		}
+		if task.Watch.Season < 0 || task.Watch.Season > 50 {
+			return errors.New("watch.season 只能是 0 或 1–50")
+		}
+		if task.Watch.CadenceDays < 0 || task.Watch.CadenceDays > 31 {
+			return errors.New("watch.cadence_days 只能是 0 或 1–31")
+		}
+		switch task.Watch.EffectiveQuality() {
+		case "auto", "4k", "1080p":
+		default:
+			return errors.New("watch.quality_pref 只能是 auto、4k 或 1080p")
+		}
+		if task.Watch.ExpectedEpisodes < 0 || task.Watch.ExpectedEpisodes > 5000 {
+			return errors.New("watch.expected_episodes 必须在 0–5000")
+		}
+		if task.Watch.DurationMinutes < 0 || task.Watch.DurationMinutes > 600 {
+			return errors.New("watch.duration_minutes 必须在 0–600")
+		}
+		if task.Watch.MaxCandidates < 0 || task.Watch.MaxCandidates > 10 {
+			return errors.New("watch.max_candidates 必须在 0–10")
+		}
+		if task.Watch.MaxSaves < 0 || task.Watch.MaxSaves > 200 {
+			return errors.New("watch.max_saves 必须在 0–200")
+		}
+		if value := strings.TrimSpace(task.Watch.Pubdate); value != "" {
+			if _, err := time.Parse("20060102", value); err != nil {
+				return errors.New("watch.pubdate 必须是 YYYYMMDD 格式的有效日期")
+			}
+		}
+		if _, err := parseWatchSkipUnitsForSeason(task.Watch.SkipUnits, task.Watch.EffectiveSeason()); err != nil {
+			return fmt.Errorf("watch.skip_units: %w", err)
+		}
 	}
 	if task.DownloadOnly {
 		// 仅下载任务以 savepath 为网盘源目录，不解析分享链接。
 		if task.LocalDownload == nil || !task.LocalDownload.Enable {
 			return errors.New("仅下载任务需要开启「下载到 NAS」")
 		}
-	} else {
+	} else if task.Watch == nil {
 		if task.ShareURL == "" {
 			return errors.New("分享链接不能为空")
 		}
@@ -361,9 +456,11 @@ func taskView(index int, task *quark.Task, now time.Time, crontab string, stats 
 	}
 	saved := 0
 	latest := "—"
-	if stat, ok := stats[task.TaskName]; ok && stat.Saved > 0 {
-		saved = stat.Saved
-		latest = fmt.Sprintf("+%d", stat.Saved)
+	if task.Watch == nil {
+		if stat, ok := stats[task.TaskName]; ok && stat.Saved > 0 {
+			saved = stat.Saved
+			latest = fmt.Sprintf("+%d", stat.Saved)
+		}
 	}
 	view["latest"] = latest
 	view["progress"] = map[string]any{
@@ -384,7 +481,7 @@ func statusOf(task *quark.Task, now time.Time) string {
 	if task.OnceFinished() {
 		return "once_done"
 	}
-	if task.ShareURLBan != "" {
+	if task.Watch == nil && task.ShareURLBan != "" {
 		return "banned"
 	}
 	if task.IsOnce() {

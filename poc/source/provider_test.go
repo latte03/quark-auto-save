@@ -71,6 +71,20 @@ func clientFailingHost(failHost string) (*http.Client, *hostFailTransport) {
 	return &http.Client{Transport: transport}, transport
 }
 
+func TestNetworkErrorDoesNotExposeRequestURLSecrets(t *testing.T) {
+	cause := &url.Error{
+		Op: "Get", URL: "https://provider.example/api/search?token=QUERY_SECRET_VALUE",
+		Err: errors.New("dial tcp: connection refused"),
+	}
+	err := &NetworkError{Path: "/api/search", Err: sanitizeNetworkCause(cause)}
+	if !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("transport cause was lost: %v", err)
+	}
+	if strings.Contains(err.Error(), "QUERY_SECRET_VALUE") || strings.Contains(err.Error(), "provider.example") {
+		t.Fatalf("network error leaked endpoint URL: %v", err)
+	}
+}
+
 func TestProvidersImplementInterface(t *testing.T) {
 	var _ Provider = NewCloudSaverProvider(CloudSaverConfig{}, nil)
 	var _ Provider = NewPanSouProvider(PanSouConfig{}, nil)

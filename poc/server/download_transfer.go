@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
+	"time"
 
 	"qas-poc/quark"
 )
@@ -24,23 +24,29 @@ const (
 )
 
 func (q *downloadQueue) transfer(job *downloadJob, ctx context.Context, item downloadItem) transferResult {
-	rel, ok := safeRelPath(item.RelPath)
+	logRel := item.RelPath
+	rel := item.TargetRel
+	if rel == "" {
+		rel = item.RelPath
+	}
+	rel, ok := safeRelPath(rel)
 	if !ok {
-		job.addFailed(fmt.Sprintf("非法路径 %q", item.RelPath))
+		job.addFailed(fmt.Sprintf("非法路径 %q", logRel))
 		return transferFailed
 	}
 	root := filepath.Clean(job.Root)
 	target := filepath.Join(root, rel)
 	if target != root && !strings.HasPrefix(target, root+string(os.PathSeparator)) {
-		job.addFailed(fmt.Sprintf("路径越界 %q", item.RelPath))
+		job.addFailed(fmt.Sprintf("路径越界 %q", logRel))
 		return transferFailed
 	}
+	policy := q.currentDownloadPolicy()
+	mode := effectiveSameName(job, item, policy)
 
 	// A task-driven batch arrives already judged by judgeLocalCopy (see
-	// download_collect.go) and job.Overwrite carries that per-file decision:
-	// verify=size / refresh=update keep files that exist but no longer match.
-	// This check must not second-guess such a batch by name.
-	if info, err := os.Stat(target); err == nil && !info.IsDir() && !job.Overwrite {
+	// download_collect.go). Item.Replace carries verify=size decisions while
+	// keep still wins over that task-level replacement hint.
+	if info, err := os.Stat(target); err == nil && !info.IsDir() && mode != "overwrite" {
 		job.addSkipped()
 		return transferSkipped
 	}
@@ -49,75 +55,63 @@ func (q *downloadQueue) transfer(job *downloadJob, ctx context.Context, item dow
 	// real storage space.
 	if message := checkStorageMounted(job.Root); message != "" {
 		job.fail(message)
-		q.logf("✗ %s：%s", rel, message)
+		q.logf("✗ %s：%s", logRel, message)
 		return transferFailed
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		job.addFailed(fmt.Sprintf("创建目录失败: %v", err))
 		return transferFailed
 	}
-	if message := ensureFreeSpace(job.Root, job.MinFreeGB); message != "" {
+	space, message := q.reserveDownloadSpace(job.Root, item.Size)
+	if message != "" {
 		job.fail(message)
+		q.logf("✗ %s：%s", logRel, message)
 		return transferFailed
 	}
+	defer space.release()
 	if ctx.Err() != nil {
 		return transferInterrupted
 	}
 
-	links, cookies, err := job.Client.Download([]string{item.FID})
-	if err != nil {
-		// A fid that the drive no longer knows is a stale queue entry, not a
-		// transfer failure: unpacking or a manual delete can replace a file
-		// after the job was built. Counting it as failed made a healthy task
-		// look broken in the UI.
-		if isGoneInCloud(err) {
-			job.addSkipped()
-			q.logf("⤵ 云端条目已不存在，跳过 %s: %v", rel, err)
-			return transferSkipped
-		}
-		job.addFailed(fmt.Sprintf("获取下载地址失败: %v", err))
-		q.logf("✗ %s：获取下载地址失败: %v", rel, err)
-		return transferFailed
-	}
-	if len(links) == 0 || links[0].DownloadURL == "" {
-		job.addFailed("未返回下载地址")
-		return transferFailed
-	}
-
-	url := links[0].DownloadURL
-	ua := job.Client.UserAgent()
-	var fileBytes atomic.Int64
-	onProgress := func(delta int64) {
-		fileBytes.Add(delta)
-		job.addProgress(delta)
-	}
-
-	// Large files take the segmented path: the CDN throttles a request that
-	// declares a big byte range, so the workers ask for bounded spans and the
-	// total scales with the number of workers.
 	var size int64
-	if item.Size >= segmentThreshold {
-		err = q.fetchSegmented(ctx, url, cookies, ua, target, item.Size, onProgress)
-		if errors.Is(err, errRangeUnsupported) {
-			removePartialFiles(target)
-			size, err = q.fetchFile(ctx, url, cookies, ua, target, onProgress)
-		} else if err == nil {
-			size = item.Size
+	var err error
+	sessionRecovered := false
+	for attempt := 0; ; attempt++ {
+		var recovered bool
+		size, recovered, err = q.downloadWithSessionRecovery(
+			job, ctx, item, target, !sessionRecovered,
+		)
+		sessionRecovered = sessionRecovered || recovered
+		if err == nil {
+			break
 		}
-	} else {
-		size, err = q.fetchFile(ctx, url, cookies, ua, target, onProgress)
-	}
-	if err != nil {
-		job.dropProgress(fileBytes.Load())
 		if ctx.Err() != nil || job.isPaused() || job.isCanceled() || job.aborted.Load() {
 			return transferInterrupted
 		}
-		job.addFailed(fmt.Sprintf("%s: %v", rel, err))
-		q.logf("✗ %s：%v", rel, err)
+		if isGoneInCloud(err) {
+			job.addSkipped()
+			q.logf("⤵ 云端条目已不存在，跳过 %s: %v", logRel, err)
+			return transferSkipped
+		}
+		if attempt >= policy.Retries || !isRetryableDownloadError(err, ctx.Err()) {
+			break
+		}
+		delay := downloadRetryDelay(
+			err,
+			time.Duration(policy.RetryIntervalSeconds)*time.Second,
+		)
+		q.logf("↻ %s 将在 %s 后重试（%d/%d）：%v",
+			logRel, delay.Round(time.Second), attempt+1, policy.Retries, err)
+		if waitErr := downloadRetryWait(ctx, delay); waitErr != nil {
+			return transferInterrupted
+		}
+	}
+	if err != nil {
+		job.addFailed(fmt.Sprintf("%s: %v", logRel, err))
+		q.logf("✗ %s：%v", logRel, err)
 		return transferFailed
 	}
-	job.addDone(size, fileBytes.Load())
-	q.logf("✓ %s（%s）", rel, formatBytes(size))
+	q.logf("✓ %s（%s）", logRel, formatBytes(size))
 	return transferDone
 }
 
@@ -145,9 +139,14 @@ func (q *downloadQueue) fetchFile(ctx context.Context, url, cookie, ua, target s
 	if offset > 0 {
 		request.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
+	release, err := q.acquireRequest(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("等待下载请求预算: %w", err)
+	}
+	defer release()
 	response, err := q.http.Do(request)
 	if err != nil {
-		return 0, fmt.Errorf("下载失败: %w", err)
+		return 0, fmt.Errorf("下载失败: %w", sanitizeDownloadRequestError(err))
 	}
 	defer response.Body.Close()
 
@@ -166,7 +165,10 @@ func (q *downloadQueue) fetchFile(ctx context.Context, url, cookie, ua, target s
 		}
 		return 0, fmt.Errorf("下载地址拒绝续传")
 	default:
-		return 0, fmt.Errorf("下载失败: HTTP %d", response.StatusCode)
+		return 0, &downloadStatusError{
+			Op: "下载请求", HTTPStatus: response.StatusCode,
+			RetryAfter: retryAfterDuration(response.Header.Get("Retry-After")),
+		}
 	}
 
 	file, err := os.OpenFile(part, flags, 0o644)
@@ -174,8 +176,9 @@ func (q *downloadQueue) fetchFile(ctx context.Context, url, cookie, ua, target s
 		return 0, fmt.Errorf("写入失败: %w", err)
 	}
 	body := io.Reader(response.Body)
+	body = &throttledReader{ctx: ctx, gate: q.rateGate, reader: body}
 	if onProgress != nil {
-		body = &progressReader{reader: response.Body, report: onProgress}
+		body = &progressReader{reader: body, report: onProgress}
 	}
 	written, copyErr := io.CopyBuffer(file, body, make([]byte, 256*1024))
 	closeErr := file.Close()
@@ -203,7 +206,8 @@ func (q *downloadQueue) logf(format string, args ...any) {
 func isGoneInCloud(err error) bool {
 	var apiErr *quark.APIError
 	if errors.As(err, &apiErr) {
-		return apiErr.Code == 21001 || apiErr.Status == http.StatusNotFound
+		return apiErr.Code == 21001 || apiErr.Status == http.StatusNotFound ||
+			apiErr.HTTPStatus == http.StatusNotFound
 	}
 	return false
 }

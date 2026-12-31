@@ -9,6 +9,12 @@ import "net/http"
 //
 // Everything registered here is still wrapped by s.auth like the rest of /api.
 func (s *Server) registerExtraRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("PUT /api/download/policy", s.auth(s.handleUpdateDownloadPolicy))
+	mux.HandleFunc("GET /api/backup", s.auth(s.handleBackupList))
+	mux.HandleFunc("POST /api/backup/run", s.auth(s.handleBackupRun))
+	mux.HandleFunc("POST /api/backup/restore", s.auth(s.handleBackupRestore))
+	mux.HandleFunc("GET /api/backup/export", s.auth(s.handleBackupExport))
+	mux.HandleFunc("POST /api/backup/import", s.auth(s.handleBackupImport))
 	// P1-4: share exploration. Both walk the share with GetDetail and report a
 	// truncated sample instead of paging forever.
 	mux.HandleFunc("POST /api/share/tree", s.auth(s.handleShareTree))

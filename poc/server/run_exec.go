@@ -43,6 +43,13 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 	}
 	write := spec.Write
 	indices := spec.Indices
+	if len(spec.TaskIDs) > 0 {
+		resolved, err := resolveRunTaskIDs(snapshot.Tasks, spec.TaskIDs)
+		if err != nil {
+			return err
+		}
+		indices = resolved
+	}
 
 	logf("===============程序开始===============")
 	logf("⏰ 执行时间: %s", started.Format("2006-01-02 15:04:05"))
@@ -147,7 +154,7 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 	var runTasks []*quark.Task
 	for _, job := range jobs {
 		// Download-only tasks have no cloud destination to pre-create.
-		if job.task.DownloadOnly {
+		if job.task.DownloadOnly || job.task.Watch != nil {
 			continue
 		}
 		runTasks = append(runTasks, job.task)
@@ -179,20 +186,24 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		logf("")
 		logf("#%d------------------", position+1)
 		logf("任务名称: %s", task.TaskName)
-		if task.DownloadOnly {
+		if task.Watch != nil {
+			logf("任务类型: 追更")
+			logf("片名: %s / 年份: %s / 目标目录: %s",
+				task.Watch.EffectiveTitle(task.TaskName), task.Watch.Year, task.SavePath)
+		} else if task.DownloadOnly {
 			logf("任务类型: 仅下载（网盘目录 → 本地）")
 			logf("网盘源目录: %s", task.SavePath)
 		} else {
 			logf("分享链接: %s", task.ShareURL)
 			logf("保存路径: %s", task.SavePath)
 		}
-		if task.Pattern != "" {
+		if task.Watch == nil && task.Pattern != "" {
 			logf("正则匹配: %s", task.Pattern)
 		}
-		if task.Replace != "" {
+		if task.Watch == nil && task.Replace != "" {
 			logf("正则替换: %s", task.Replace)
 		}
-		if task.UpdateSubdir != "" {
+		if task.Watch == nil && task.UpdateSubdir != "" {
 			logf("更子目录: %s", task.UpdateSubdir)
 		}
 		if task.HasRunWeek() {
@@ -207,7 +218,7 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		if task.EndDate != "" {
 			logf("截止日期: %s", task.EndDate)
 		}
-		if task.ShareURLBan != "" {
+		if task.Watch == nil && task.ShareURLBan != "" {
 			logf("《%s》：%s", task.TaskName, task.ShareURLBan)
 			continue
 		}
@@ -232,7 +243,8 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		// needs no download is done as soon as the transfer succeeded.
 		// Failures and bans keep it runnable.
 		finishOnce := func(queued bool) {
-			if !write || index < 0 || !task.IsOnce() || task.OnceFinished() || task.ShareURLBan != "" {
+			if !write || index < 0 || !task.IsOnce() || task.OnceFinished() ||
+				(task.Watch == nil && task.ShareURLBan != "") {
 				return
 			}
 			if !queued {
@@ -243,6 +255,29 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		// 临时任务不在任务列表里；装了回调会按重名误标已有的一次性任务。
 		if write && index >= 0 && task.IsOnce() && !task.OnceFinished() {
 			onDownloadDone = s.onceDoneCallback(task)
+		}
+
+		if task.Watch != nil {
+			taskWrite := watchTaskWrite(write, spec.Scheduled, task.Watch)
+			if write && !taskWrite {
+				logf("自动转存关闭：本次只预览（手动运行或打开自动转存后才会转存）")
+			}
+			result := s.executeWatchTask(
+				run, task, index, snapshot, client, taskWrite, logf, onDownloadDone,
+			)
+			if taskWrite {
+				saved += result.Saved
+			} else {
+				saved += result.Planned
+			}
+			watchFailed := result.Failed || (taskWrite && run.HasErrorSince(markerLine))
+			if watchFailed {
+				taskFailed(task, "追更执行出现错误，详见运行日志")
+			}
+			if taskWrite && !watchFailed {
+				finishOnce(!result.Queued)
+			}
+			continue
 		}
 
 		// 仅下载任务：savepath 是网盘源目录，跳过转存与插件，直接做云端 → 本地增量。
@@ -400,7 +435,13 @@ func (s *Server) onceDoneCallback(task *quark.Task) func(string) {
 		if status != "done" {
 			return
 		}
-		if err := s.store.MarkOnceDone(task.TaskName); err != nil {
+		var err error
+		if task.ID != "" {
+			err = s.store.MarkOnceDoneID(task.ID)
+		} else {
+			err = s.store.MarkOnceDone(task.TaskName)
+		}
+		if err != nil {
 			s.logger.Printf("标记单次任务完成失败: %v", err)
 		}
 	}

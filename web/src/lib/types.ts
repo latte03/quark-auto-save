@@ -32,6 +32,11 @@ export type TaskProgress = {
 };
 
 export type Task = {
+  /** 服务端为追更任务生成的稳定 ID；新建时不提交。 */
+  id?: string;
+
+  watch?: WatchSpec;
+  watch_state?: WatchSummary;
   index?: number;
   taskname: string;
   shareurl: string;
@@ -73,6 +78,37 @@ export type Task = {
   next_run_at?: string;
   status: TaskStatus;
   progress: TaskProgress;
+};
+
+export type WatchSpec = {
+  kind?: "tv" | "movie" | "anime" | "";
+  title?: string;
+  year?: string;
+  season?: number;
+  keywords?: string;
+  aliases?: string;
+  include_words?: string;
+  exclude_words?: string;
+  quality_pref?: "auto" | "4k" | "1080p" | "";
+  expected_episodes?: number;
+  duration_minutes?: number;
+  pubdate?: string;
+  cadence_days?: number;
+  skip_units?: string;
+  max_candidates?: number;
+  max_saves?: number;
+  auto_save?: boolean;
+};
+
+export type WatchSummary = {
+  at?: string;
+  status?: "preview" | "running" | "ok" | "failed" | "canceled" | string;
+  existing?: string[];
+  available?: string[];
+  missing?: string[];
+  planned?: string[];
+  unaligned?: string[];
+  notes?: string[];
 };
 
 export type TaskDownload = {
@@ -242,6 +278,11 @@ export type LocalDownload = {
   dir: string;
   concurrency: number;
   min_free_gb: number;
+  rate_limit_mibps?: number;
+  download_window?: string;
+  retries?: number;
+  retry_interval_seconds?: number;
+  same_name?: "skip" | "overwrite" | "keep";
 };
 
 export type RunLogSettings = {
@@ -275,6 +316,7 @@ export type AppConfig = {
   run_logs: RunLogSettings;
   task_archive: TaskArchiveSettings;
   network: NetworkSettings;
+  download_timezone?: string;
 };
 
 export type TasksPayload = {

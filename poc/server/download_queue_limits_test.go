@@ -101,16 +101,13 @@ func TestCancelQueuedBatchesBoundsFinishedHistory(t *testing.T) {
 	}
 }
 
-func TestDownloadTransportCoversSegmentIdleConnections(t *testing.T) {
+func TestDownloadTransportIdlePoolFollowsRequestBudget(t *testing.T) {
 	queue := newDownloadQueue(nil)
 	transport, ok := queue.http.Transport.(*http.Transport)
 	if !ok {
 		t.Fatalf("download transport type = %T", queue.http.Transport)
 	}
-	want := downloadMaxConcurrentFiles * segmentCountLarge * defaultDownloadWorkers
-	if want != downloadMaxIdleConns {
-		t.Fatalf("idle constants disagree: %d != %d", want, downloadMaxIdleConns)
-	}
+	want := queue.maxInflight
 	if transport.MaxIdleConnsPerHost != want || transport.MaxIdleConns != want {
 		t.Fatalf("idle pool = perHost %d / total %d, want %d / %d",
 			transport.MaxIdleConnsPerHost, transport.MaxIdleConns, want, want)

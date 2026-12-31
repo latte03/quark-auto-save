@@ -18,6 +18,7 @@ var derivedTaskKeys = map[string]bool{
 	"next_run_at": true,
 	"progress":    true,
 	"magic_name":  true,
+	"watch_state": true,
 }
 
 // normalizeTaskFields accepts the shapes MCP clients commonly produce for
@@ -219,6 +220,13 @@ func mergeTaskPatch(current, patch map[string]any) map[string]any {
 			continue
 		}
 		merged[key] = value
+	}
+	// Task IDs are server-owned after creation. A partial update must keep the
+	// persisted value so a caller cannot rewrite the state key by accident.
+	if id, exists := current["id"]; exists && id != nil {
+		merged["id"] = id
+	} else {
+		delete(merged, "id")
 	}
 	return merged
 }

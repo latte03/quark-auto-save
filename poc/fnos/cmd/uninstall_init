@@ -1,5 +1,29 @@
 #!/bin/bash
 set -u
+
+# Keep a final portable snapshot before uninstall removes the package. Running
+# as the package user avoids root-owned backup directories on the NAS.
+APP_DIR="${TRIM_APPDEST:-/var/apps/qas-console/target}"
+CONFIG="${TRIM_PKGETC:-/var/apps/qas-console/etc}/config.json"
+DATA="${TRIM_PKGVAR:-/var/apps/qas-console/var}"
+BIN="$APP_DIR/qas"
+PKG_USER="${TRIM_USERNAME:-qas}"
+PKG_GROUP="${TRIM_GROUPNAME:-$PKG_USER}"
+if [ -x "$BIN" ] && [ -f "$CONFIG" ]; then
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$PKG_USER" -- sh -c '"$1" backup -config "$2" -data "$3" >> "$4/qas.log" 2>&1' \
+      qas-backup "$BIN" "$CONFIG" "$DATA" "$DATA" || true
+  elif command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid "$PKG_USER" --regid "$PKG_GROUP" --init-groups \
+      sh -c '"$1" backup -config "$2" -data "$3" >> "$4/qas.log" 2>&1' \
+      qas-backup "$BIN" "$CONFIG" "$DATA" "$DATA" || true
+  elif [ "$(id -un 2>/dev/null)" = "$PKG_USER" ]; then
+    "$BIN" backup -config "$CONFIG" -data "$DATA" >> "$DATA/qas.log" 2>&1 || true
+  else
+    echo "QAS 卸载前备份跳过：无法以包用户 $PKG_USER 执行" >&2
+  fi
+fi
+
 if [ -f "${TRIM_PKGVAR:-/var/apps/qas-console/var}/qas.pid" ]; then
   kill "$(cat "${TRIM_PKGVAR:-/var/apps/qas-console/var}/qas.pid")" 2>/dev/null
   rm -f "${TRIM_PKGVAR:-/var/apps/qas-console/var}/qas.pid"

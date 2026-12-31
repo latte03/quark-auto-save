@@ -279,12 +279,12 @@ func xiagebaDoJSONOnce(
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, &NetworkError{Path: path, Err: err}
+		return nil, &NetworkError{Path: path, Err: sanitizeNetworkCause(err)}
 	}
 	defer response.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(response.Body, xiagebaMaxBodyBytes+1))
 	if err != nil {
-		return nil, &NetworkError{Path: path, Err: err}
+		return nil, &NetworkError{Path: path, Err: sanitizeNetworkCause(err)}
 	}
 	if len(raw) > xiagebaMaxBodyBytes {
 		return nil, &XiagebaError{Status: http.StatusBadGateway, Path: path, Message: "下歌吧响应体积过大"}
@@ -541,9 +541,10 @@ func xiagebaCheckIDs(ctx context.Context, base string, results []Result, client 
 
 // XiagebaResolved is the trusted share link returned by /api/source/geturl.
 type XiagebaResolved struct {
-	ShareURL string `json:"shareurl"`
-	DiskType string `json:"disk_type"`
-	Password string `json:"password,omitempty"`
+	ShareURL            string `json:"shareurl"`
+	DiskType            string `json:"disk_type"`
+	Password            string `json:"password,omitempty"`
+	PasswordFromPayload bool   `json:"-"`
 }
 
 type xiagebaResolveEntry struct {
@@ -704,6 +705,7 @@ func ResolveXiageba(
 			return XiagebaResolved{}, &XiagebaError{Status: http.StatusBadGateway, Path: "/api/source/geturl", Message: "下歌吧返回的链接类型与候选不一致"}
 		}
 		password := strings.TrimSpace(payload.Password)
+		passwordFromPayload := password != ""
 		if password == "" {
 			password = strings.TrimSpace(parsed.Query().Get("pwd"))
 		}
@@ -711,9 +713,10 @@ func ResolveXiageba(
 			password = strings.TrimSpace(parsed.Query().Get("password"))
 		}
 		return XiagebaResolved{
-			ShareURL: shareURL,
-			DiskType: actualDisk,
-			Password: password,
+			ShareURL:            shareURL,
+			DiskType:            actualDisk,
+			Password:            password,
+			PasswordFromPayload: passwordFromPayload,
 		}, nil
 	})
 	if resolveErr != nil {

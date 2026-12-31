@@ -513,8 +513,19 @@ func TestEnqueueFlagsPerFileReplace(t *testing.T) {
 	if job == nil {
 		t.Fatal("verify=size job not found")
 	}
-	if !job.Overwrite {
-		t.Fatal("a verify=size batch must keep the per-file replace decision")
+	if job.Overwrite {
+		t.Fatal("verify=size must not become a whole-batch overwrite")
+	}
+	replaced := 0
+	job.mu.Lock()
+	for _, item := range job.Items {
+		if item.Replace {
+			replaced++
+		}
+	}
+	job.mu.Unlock()
+	if replaced == 0 {
+		t.Fatal("verify=size batch lost its per-file replace decision")
 	}
 
 	// The default task gets its own copy of the local state so the two jobs

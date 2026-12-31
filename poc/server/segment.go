@@ -20,7 +20,7 @@ import (
 // therefore walk their segment in spans of segmentRequestSpan, and the segment
 // count is the parallelism knob.
 const (
-	segmentThreshold   = 64 << 20
+	segmentThreshold   = 16 << 20
 	segmentLargeSize   = 1 << 30
 	segmentCountSmall  = 8
 	segmentCountLarge  = 16
@@ -142,6 +142,8 @@ func removePartialFiles(target string) {
 // once every segment is complete. Progress lives in a sidecar file so a pause,
 // restart or retry continues instead of starting over.
 func (q *downloadQueue) fetchSegmented(ctx context.Context, url, cookie, ua, target string, size int64, onProgress func(int64)) error {
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
 	part := target + ".part"
 	statePath := part + segmentStateSuffix
 	state, ok := loadSegmentState(statePath, size)
@@ -198,12 +200,17 @@ func (q *downloadQueue) fetchSegmented(ctx context.Context, url, cookie, ua, tar
 		wait.Add(1)
 		go func(index int) {
 			defer wait.Done()
-			if err := q.fetchSegment(ctx, url, cookie, ua, file, &state.Segments[index], &mu, onProgress); err != nil {
+			if err := q.fetchSegment(attemptCtx, url, cookie, ua, file, &state.Segments[index], &mu, onProgress); err != nil {
 				mu.Lock()
 				if failure == nil {
 					failure = err
 				}
 				mu.Unlock()
+				// Any terminal span error makes this attempt unusable. Stop
+				// siblings now; wait.Wait below proves they exited and their
+				// sidecar progress is persisted before session recovery or an
+				// ordinary whole-file retry starts.
+				cancelAttempt()
 			}
 		}(index)
 	}
@@ -276,9 +283,14 @@ func (q *downloadQueue) fetchSpan(ctx context.Context, url, cookie, ua string, f
 		request.Header.Set("User-Agent", ua)
 	}
 	request.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, end))
+	release, err := q.acquireRequest(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("等待下载请求预算: %w", err)
+	}
+	defer release()
 	response, err := q.http.Do(request)
 	if err != nil {
-		return 0, err
+		return 0, sanitizeDownloadRequestError(err)
 	}
 	defer response.Body.Close()
 	switch response.StatusCode {
@@ -288,7 +300,10 @@ func (q *downloadQueue) fetchSpan(ctx context.Context, url, cookie, ua string, f
 	case http.StatusRequestedRangeNotSatisfiable:
 		return 0, fmt.Errorf("分段请求被拒绝")
 	default:
-		return 0, fmt.Errorf("下载失败: HTTP %d", response.StatusCode)
+		return 0, &downloadStatusError{
+			Op: "分段请求", HTTPStatus: response.StatusCode,
+			RetryAfter: retryAfterDuration(response.Header.Get("Retry-After")),
+		}
 	}
 
 	var written int64
@@ -303,6 +318,9 @@ func (q *downloadQueue) fetchSpan(ctx context.Context, url, cookie, ua string, f
 		}
 		n, readErr := response.Body.Read(chunk)
 		if n > 0 {
+			if err := q.rateGate.wait(ctx, int64(n)); err != nil {
+				return written, err
+			}
 			if _, err := file.WriteAt(buffer[:n], cursor); err != nil {
 				return written, fmt.Errorf("写入失败: %w", err)
 			}

@@ -19,14 +19,21 @@ func TestQuarkQRLoginReplacesFirstAccount(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/cas/ajax/getTokenForQrcodeLogin":
+			http.SetCookie(w, &http.Cookie{Name: "_UP_QR", Value: "one", Path: "/"})
 			_, _ = io.WriteString(w, `{"status":2000000,"message":"ok","data":{"members":{"token":"tok-1"}}}`)
 		case "/cas/ajax/getServiceTicketByQrcodeToken":
+			if cookie, err := r.Cookie("_UP_QR"); err != nil || cookie.Value != "one" {
+				t.Errorf("QR poll did not reuse the start session cookie: %v", err)
+			}
 			if atomic.AddInt32(&ticketCalls, 1) < 2 {
 				_, _ = io.WriteString(w, `{"status":50004001,"message":"waiting"}`)
 				return
 			}
 			_, _ = io.WriteString(w, `{"status":2000000,"message":"ok","data":{"members":{"service_ticket":"st-1"}}}`)
 		case "/account/info":
+			if cookie, err := r.Cookie("_UP_QR"); err != nil || cookie.Value != "one" {
+				t.Errorf("redeem did not reuse the QR session cookie: %v", err)
+			}
 			if got := r.URL.Query().Get("st"); got != "st-1" {
 				t.Errorf("st = %q", got)
 			}
@@ -34,6 +41,12 @@ func TestQuarkQRLoginReplacesFirstAccount(t *testing.T) {
 			w.Header().Add("Set-Cookie", "__uid=42; Domain=quark.cn; Path=/")
 			w.Header().Add("Set-Cookie", "__kps=def; Domain=quark.cn; Path=/")
 			_, _ = io.WriteString(w, `{"status":200,"data":{"nickname":"阿甘"}}`)
+		case "/1/clouddrive/member", "/1/clouddrive/config", "/api/client_version":
+			if cookie, err := r.Cookie("_UP_QR"); err != nil || cookie.Value != "one" {
+				t.Errorf("web-session completion did not reuse the QR session: %v", err)
+			}
+			http.SetCookie(w, &http.Cookie{Name: "__puus", Value: "qr-web-session", Domain: "quark.cn", Path: "/"})
+			_, _ = io.WriteString(w, `{"status":200,"data":{}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -41,10 +54,13 @@ func TestQuarkQRLoginReplacesFirstAccount(t *testing.T) {
 	defer upstream.Close()
 
 	instance.qr.urls = qrEndpoints{
-		token:   upstream.URL + "/cas/ajax/getTokenForQrcodeLogin",
-		ticket:  upstream.URL + "/cas/ajax/getServiceTicketByQrcodeToken",
-		scan:    "https://su.quark.cn/4_eMHBJ",
-		account: upstream.URL + "/account/info",
+		token:         upstream.URL + "/cas/ajax/getTokenForQrcodeLogin",
+		ticket:        upstream.URL + "/cas/ajax/getServiceTicketByQrcodeToken",
+		scan:          "https://su.quark.cn/4_eMHBJ",
+		account:       upstream.URL + "/account/info",
+		member:        upstream.URL + "/1/clouddrive/member",
+		config:        upstream.URL + "/1/clouddrive/config",
+		clientVersion: upstream.URL + "/api/client_version",
 	}
 	var verified string
 	instance.qr.verify = func(cookie string) (string, error) {
@@ -88,6 +104,9 @@ func TestQuarkQRLoginReplacesFirstAccount(t *testing.T) {
 	}
 	if !strings.Contains(cookies[0], "__pus=abc") {
 		t.Fatalf("stored cookie = %q", cookies[0])
+	}
+	if !strings.Contains(cookies[0], "__puus=qr-web-session") {
+		t.Fatalf("stored cookie lacks completed web session: %q", cookies[0])
 	}
 	if strings.Contains(cookies[0], "kps=placeholder") {
 		t.Fatalf("old cookie kept: %q", cookies[0])

@@ -13,6 +13,7 @@ import { priorityOf } from "./priority";
  */
 export function normalizeDraft(next: Task): Task {
   const result: Task = { ...next };
+  delete result.watch_state;
   const episodes = result.episodes?.trim() ?? "";
   if (episodes) {
     result.episodes = episodes;
@@ -22,5 +23,25 @@ export function normalizeDraft(next: Task): Task {
   const priority = priorityOf(result.priority);
   if (priority === "normal") delete result.priority;
   else result.priority = priority;
+  if (result.watch) {
+    const watch = { ...result.watch } as Record<string, unknown>;
+    for (const [key, value] of Object.entries(watch)) {
+      if (
+        value === undefined ||
+        value === "" ||
+        value === 0 ||
+        value === false ||
+        (key === "quality_pref" && value === "auto")
+      ) {
+        delete watch[key];
+      }
+    }
+    if (Object.keys(watch).length === 0) {
+      delete result.watch;
+    } else {
+      result.watch = watch as Task["watch"];
+      delete (result as Partial<Task>).shareurl;
+    }
+  }
   return result;
 }

@@ -24,6 +24,9 @@ const (
 	qrTicketURL  = "https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken"
 	qrScanURL    = "https://su.quark.cn/4_eMHBJ"
 	qrAccountURL = "https://pan.quark.cn/account/info"
+	qrMemberURL  = quark.BaseURL + "/1/clouddrive/member?pr=ucpro&fr=pc&uc_param_str=&sys=pc&ve=2&fetch_subscribe=true"
+	qrConfigURL  = quark.BaseURL + "/1/clouddrive/config?pr=ucpro&fr=pc&uc_param_str="
+	qrVersionURL = "https://pan.quark.cn/api/client_version?fr=pc&platform=pc"
 	qrClientID   = "532"
 	qrVersion    = "1.2"
 	qrBizStr     = "S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0"
@@ -40,16 +43,21 @@ const (
 var errQRSession = errors.New("二维码会话不存在或已过期")
 
 type qrEndpoints struct {
-	token   string
-	ticket  string
-	scan    string
-	account string
+	token         string
+	ticket        string
+	scan          string
+	account       string
+	member        string
+	config        string
+	clientVersion string
 }
 
 type qrSession struct {
 	id        string
 	token     string
 	createdAt time.Time
+	client    *http.Client
+	jar       *recordingJar
 }
 
 // qrLogin drives the Quark web QR login: token → scan URL → service ticket →
@@ -69,10 +77,13 @@ func newQRLogin(client *http.Client, logger *log.Logger) *qrLogin {
 		client: client,
 		logger: logger,
 		urls: qrEndpoints{
-			token:   qrTokenURL,
-			ticket:  qrTicketURL,
-			scan:    qrScanURL,
-			account: qrAccountURL,
+			token:         qrTokenURL,
+			ticket:        qrTicketURL,
+			scan:          qrScanURL,
+			account:       qrAccountURL,
+			member:        qrMemberURL,
+			config:        qrConfigURL,
+			clientVersion: qrVersionURL,
 		},
 		now: time.Now,
 		verify: func(cookie string) (string, error) {
@@ -96,25 +107,34 @@ func (q *qrLogin) start(ctx context.Context) (qrStart, error) {
 	if err != nil {
 		return qrStart{}, err
 	}
+	id, err := randomID()
+	if err != nil {
+		return qrStart{}, err
+	}
+	jar := newRecordingJar()
+	flowClient := &http.Client{Jar: jar, Timeout: 20 * time.Second}
+	if q.client != nil {
+		flowClient.Transport = q.client.Transport
+		flowClient.Timeout = q.client.Timeout
+	}
 	endpoint := q.urls.token + "?" + url.Values{
 		"client_id":  {qrClientID},
 		"v":          {qrVersion},
 		"request_id": {requestID},
 	}.Encode()
 	var payload qrResponse
-	if err := q.fetchJSON(ctx, endpoint, &payload); err != nil {
+	if err := q.fetchJSONWithClient(ctx, flowClient, endpoint, &payload); err != nil {
 		return qrStart{}, err
 	}
 	token := payload.Data.Members.Token
 	if token == "" {
 		return qrStart{}, fmt.Errorf("夸克没有返回二维码 token（status=%d）", payload.Status)
 	}
-	id, err := randomID()
-	if err != nil {
-		return qrStart{}, err
-	}
 	q.mu.Lock()
-	q.session = &qrSession{id: id, token: token, createdAt: q.now()}
+	q.session = &qrSession{
+		id: id, token: token, createdAt: q.now(),
+		client: flowClient, jar: jar,
+	}
 	q.mu.Unlock()
 	query := url.Values{
 		"token":        {token},
@@ -146,6 +166,7 @@ func (q *qrLogin) ticket(ctx context.Context, id string) (int, string, error) {
 		return 0, "", errQRSession
 	}
 	token := session.token
+	client := session.client
 	q.mu.Unlock()
 
 	endpoint := q.urls.ticket + "?" + url.Values{
@@ -155,7 +176,7 @@ func (q *qrLogin) ticket(ctx context.Context, id string) (int, string, error) {
 		"request_id": {id},
 	}.Encode()
 	var payload qrResponse
-	if err := q.fetchJSON(ctx, endpoint, &payload); err != nil {
+	if err := q.fetchJSONWithClient(ctx, client, endpoint, &payload); err != nil {
 		return 0, "", err
 	}
 	if payload.Status == qrStatusExpired || payload.Status == qrStatusFailed || payload.Status == qrStatusCancelled {
@@ -174,15 +195,19 @@ func (q *qrLogin) finish(id string) {
 	q.mu.Unlock()
 }
 
-// redeem exchanges a service ticket for drive cookies. Quark answers with a
-// redirect chain, so every hop's Set-Cookie is recorded, not just the last one.
-func (q *qrLogin) redeem(ctx context.Context, ticket string) (string, string, error) {
-	jar := newRecordingJar()
-	client := &http.Client{
-		Transport: q.client.Transport,
-		Timeout:   20 * time.Second,
-		Jar:       jar,
+// redeem exchanges a service ticket on the exact per-QR client/Jar that
+// requested and polled it. The same session then completes rolling web cookies.
+func (q *qrLogin) redeem(ctx context.Context, id, ticket string) (string, string, error) {
+	q.mu.Lock()
+	session := q.session
+	if session == nil || session.id != id || session.client == nil || session.jar == nil {
+		q.mu.Unlock()
+		return "", "", errQRSession
 	}
+	q.mu.Unlock()
+	defer q.finish(id)
+	jar := session.jar
+	client := session.client
 	endpoint := q.urls.account + "?" + url.Values{"st": {ticket}, "lw": {"scan"}}.Encode()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -199,8 +224,12 @@ func (q *qrLogin) redeem(ctx context.Context, ticket string) (string, string, er
 		return "", "", fmt.Errorf("兑换登录票据返回 HTTP %d", response.StatusCode)
 	}
 	cookie := jar.header()
-	if cookie == "" {
+	if cookie == "" || !quark.HasCookie(cookie, "__pus") {
 		return "", "", errors.New("夸克没有下发 Cookie，请重新扫码")
+	}
+	cookie, err = q.completeWebSession(ctx, client, jar, cookie)
+	if err != nil {
+		return "", "", err
 	}
 	nickname, err := q.verify(cookie)
 	if err != nil {
@@ -250,8 +279,7 @@ func (s *Server) handleQuarkQRStatus(w http.ResponseWriter, r *http.Request) {
 			"data":    map[string]any{"status": "expired"},
 		})
 	case qrStatusOK:
-		s.qr.finish(id)
-		cookie, nickname, err := s.qr.redeem(ctx, ticket)
+		cookie, nickname, err := s.qr.redeem(ctx, id, ticket)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
@@ -271,6 +299,7 @@ func (s *Server) handleQuarkQRStatus(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		s.syncDownloadSessionCookie()
 		s.logger.Printf("扫码登录成功：%s", nickname)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success": true,
@@ -331,13 +360,19 @@ type qrResponse struct {
 	} `json:"data"`
 }
 
-func (q *qrLogin) fetchJSON(ctx context.Context, endpoint string, out *qrResponse) error {
+func (q *qrLogin) fetchJSONWithClient(ctx context.Context, client *http.Client, endpoint string, out *qrResponse) error {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
 	}
 	applyQRHeaders(request)
-	response, err := q.client.Do(request)
+	if client == nil {
+		client = q.client
+	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+	response, err := client.Do(request)
 	if err != nil {
 		return err
 	}
@@ -353,6 +388,58 @@ func (q *qrLogin) fetchJSON(ctx context.Context, endpoint string, out *qrRespons
 		return fmt.Errorf("夸克登录接口返回异常: %w", err)
 	}
 	return nil
+}
+
+func (q *qrLogin) completeWebSession(ctx context.Context, client *http.Client, jar *recordingJar, base string) (string, error) {
+	type step struct {
+		name string
+		url  string
+	}
+	steps := make([]step, 0, 3)
+	member := q.urls.member
+	if member == "" {
+		member = qrMemberURL
+	}
+	config := q.urls.config
+	if config == "" {
+		config = qrConfigURL
+	}
+	version := q.urls.clientVersion
+	if version == "" {
+		version = qrVersionURL
+	}
+	steps = append(steps,
+		step{name: "member", url: member},
+		step{name: "config", url: config},
+		step{name: "client_version", url: version},
+	)
+	var failures []string
+	for _, item := range steps {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, item.url, nil)
+		if err != nil {
+			failures = append(failures, item.name+": 构造请求失败")
+			continue
+		}
+		applyQRHeaders(request)
+		response, err := client.Do(request)
+		if err != nil {
+			failures = append(failures, item.name+": 请求失败")
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+		_ = response.Body.Close()
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			failures = append(failures, fmt.Sprintf("%s: HTTP %d", item.name, response.StatusCode))
+		}
+	}
+	cookie := quark.MergeCookies(base, jar.header())
+	if len(failures) > 0 {
+		return cookie, errors.New("补全网页会话失败：" + strings.Join(failures, "；"))
+	}
+	if !quark.HasPuus(cookie) {
+		return cookie, errors.New("扫码登录未取得网页会话 __puus")
+	}
+	return cookie, nil
 }
 
 func applyQRHeaders(request *http.Request) {

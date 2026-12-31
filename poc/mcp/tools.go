@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -20,7 +21,7 @@ func (s *Server) buildTools() []*Tool {
 		},
 		{
 			Name:        "list_tasks",
-			Description: "列出全部转存任务（含序号、状态、下次运行、失效原因；已归档任务 status=archived），序号可直接用于 update_task / delete_task / archive_task / run_tasks。",
+			Description: "列出全部任务（含序号、状态、下次运行、失效原因；已归档任务 status=archived）。序号可直接用于 update_task / delete_task / archive_task / run_tasks；追更任务还有稳定 id，可直接用于 run_tasks 的 task_ids。",
 			Schema:      objectSchema(nil),
 			Handler:     s.toolListTasks,
 		},
@@ -38,6 +39,21 @@ func (s *Server) buildTools() []*Tool {
 			Description: "查看全局配置（crontab、插件、通知渠道、搜索源等）。Cookie、API token、密码类字段会被自动替换为 ***。",
 			Schema:      objectSchema(nil),
 			Handler:     s.toolGetConfig,
+		},
+		{
+			Name: "list_backups",
+			Description: "列出配置备份快照：来源（internal 全量 / external 脱敏）、名称、大小、创建时间、是否有效。" +
+				"不返回服务器上的目录路径；之后可在设置页按 source + name 选择恢复。",
+			Schema:  objectSchema(nil),
+			Handler: s.toolListBackups,
+		},
+		{
+			Name: "run_backup",
+			Description: "立即生成一份配置快照：内部全量快照，以及配置了下载目录时的外置脱敏快照。" +
+				"只新增快照并按保留份数轮转，不会修改当前配置。",
+			Schema:  objectSchema(nil),
+			Write:   true,
+			Handler: s.toolRunBackup,
 		},
 		{
 			Name:        "browse_files",
@@ -162,7 +178,7 @@ func (s *Server) buildTools() []*Tool {
 		},
 		{
 			Name:        "add_task",
-			Description: "新增一个持久化转存任务。必填 taskname、shareurl、savepath；pattern/replace 决定命名。新增后不会自动运行。",
+			Description: "新增一个持久化任务。分享任务必填 taskname、shareurl、savepath；追更任务传 watch 且 shareurl 可留空。新增后不会自动运行。",
 			Schema: objectSchema(map[string]any{
 				"task": taskSchema("任务对象"),
 			}, "task"),
@@ -212,10 +228,12 @@ func (s *Server) buildTools() []*Tool {
 		},
 		{
 			Name: "run_tasks",
-			Description: "立即运行任务。可传 tasks（任务序号）或 task（临时任务，不保存到任务列表，二者互斥），都不传则运行全部。" +
+			Description: "立即运行任务。可传 task_ids（追更任务的稳定 id，优先推荐）、tasks（任务序号）或 task（临时任务，不保存到任务列表），三者互斥，都不传则运行全部。" +
+				"task_ids 与 tasks 不能同时指定；返回实际命中的任务（index/id/taskname）。" +
 				"默认 write=false 仅演练；write=true 会真实转存，必须同时传 confirm=true。",
 			Schema: objectSchema(map[string]any{
 				"tasks":        arraySchema(integerSchema("任务序号"), "要运行的任务序号；空为全部"),
+				"task_ids":     arraySchema(stringSchema("追更任务的稳定 id"), "按稳定任务 id 运行；与 tasks 互斥"),
 				"task":         taskSchema("临时任务（执行后不写入配置）"),
 				"write":        booleanSchema("true 会真正转存与改名；默认 false 仅演练"),
 				"confirm":      booleanSchema("write=true 时必须为 true，表示确认真实写入网盘"),
@@ -286,6 +304,27 @@ func (s *Server) buildTools() []*Tool {
 				"detail": booleanSchema("true 时返回每文件明细，默认只返回批次概览"),
 			}),
 			Handler: s.toolListDownloads,
+		},
+		{
+			Name: "set_download_policy",
+			Description: "修改全局下载队列策略（不是单个任务），只写传入的字段，其它下载设置保持不变。" +
+				"限速单位 MiB/s，0 表示不限速；下载时段按服务本地时区解释（返回值含 download_timezone），支持跨午夜；" +
+				"重试只针对 408/429/5xx 与可重试网络错误，401/403/412 走会话续签，不占重试次数。",
+			Schema: objectSchema(map[string]any{
+				"rate_limit_mibps": map[string]any{
+					"type": "number", "description": "全局限速 MiB/s，范围 0–10000，0 表示不限速",
+				},
+				"download_window":        stringSchema("下载时段 HH:MM-HH:MM，空字符串表示全天；起止相同也为全天"),
+				"retries":                integerSchema("普通重试次数 0–20（不含首次尝试），默认 0"),
+				"retry_interval_seconds": integerSchema("重试间隔秒数 1–600，默认 15"),
+				"same_name": map[string]any{
+					"type":        "string",
+					"enum":        []string{"skip", "overwrite", "keep"},
+					"description": "同名处理：skip 跳过 / overwrite 覆盖 / keep 保留并加 (N) 后缀",
+				},
+			}),
+			Write:   true,
+			Handler: s.toolSetDownloadPolicy,
 		},
 		{
 			Name: "pause_download",
@@ -745,6 +784,7 @@ func (s *Server) toolAddTask(ctx context.Context, args map[string]any) (any, err
 	if err := normalizeTaskFields(task); err != nil {
 		return nil, err
 	}
+	delete(task, "id")
 	var data map[string]any
 	if err := s.api.post(ctx, "/api/tasks", map[string]any{"task": task}, &data); err != nil {
 		return nil, err
@@ -853,9 +893,26 @@ func (s *Server) toolRunTasks(ctx context.Context, args map[string]any) (any, er
 			indices = append(indices, index)
 		}
 	}
+	var taskIDs []string
+	if raw, ok := args["task_ids"]; ok && raw != nil {
+		items, ok := raw.([]any)
+		if !ok {
+			return nil, errors.New("task_ids 必须是任务 id 数组")
+		}
+		for _, item := range items {
+			id, ok := item.(string)
+			if !ok || strings.TrimSpace(id) == "" {
+				return nil, fmt.Errorf("task_ids 含无效 id: %v", item)
+			}
+			taskIDs = append(taskIDs, strings.TrimSpace(id))
+		}
+	}
+	if len(indices) > 0 && len(taskIDs) > 0 {
+		return nil, errors.New("tasks 与 task_ids 不能同时指定")
+	}
 	task, hasTask := args["task"].(map[string]any)
-	if hasTask && len(indices) > 0 {
-		return nil, errors.New("task 与 tasks 不能同时指定")
+	if hasTask && (len(indices) > 0 || len(taskIDs) > 0) {
+		return nil, errors.New("task 与 tasks/task_ids 不能同时指定")
 	}
 	if hasTask {
 		if err := normalizeTaskFields(task); err != nil {
@@ -863,16 +920,23 @@ func (s *Server) toolRunTasks(ctx context.Context, args map[string]any) (any, er
 		}
 	}
 	body := map[string]any{"tasks": indices, "write": write}
+	if len(taskIDs) > 0 {
+		body = map[string]any{"task_ids": taskIDs, "write": write}
+	}
 	if hasTask {
 		body["task"] = task
 	}
 	var created struct {
-		RunID string `json:"run_id"`
+		RunID string           `json:"run_id"`
+		Tasks []map[string]any `json:"tasks"`
 	}
 	if err := s.api.post(ctx, "/api/run", body, &created); err != nil {
 		return nil, err
 	}
 	result := map[string]any{"run_id": created.RunID, "write": write}
+	if len(created.Tasks) > 0 {
+		result["tasks"] = created.Tasks
+	}
 	if wait, err := intArg(args, "wait_seconds", 0); err != nil {
 		return nil, err
 	} else if wait > 0 {
@@ -887,6 +951,106 @@ func (s *Server) toolRunTasks(ctx context.Context, args map[string]any) (any, er
 		result["wait"] = waited
 	}
 	return result, nil
+}
+
+func (s *Server) toolListBackups(ctx context.Context, args map[string]any) (any, error) {
+	var data map[string]any
+	if err := s.api.get(ctx, "/api/backup", nil, &data); err != nil {
+		return nil, err
+	}
+	// The REST view also carries server-side directory paths; MCP callers
+	// address snapshots by source + name and do not need them.
+	out := map[string]any{
+		"external_available": data["external_available"],
+		"snapshots":          data["snapshots"],
+	}
+	if out["snapshots"] == nil {
+		out["snapshots"] = []any{}
+	}
+	if last, ok := data["last_auto_restore"]; ok && last != nil {
+		out["last_auto_restore"] = last
+	}
+	return out, nil
+}
+
+func (s *Server) toolRunBackup(ctx context.Context, args map[string]any) (any, error) {
+	var data map[string]any
+	if err := s.api.post(ctx, "/api/backup/run", map[string]any{}, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (s *Server) toolSetDownloadPolicy(ctx context.Context, args map[string]any) (any, error) {
+	patch := map[string]any{}
+	if raw, ok := args["rate_limit_mibps"]; ok && raw != nil {
+		number, ok := raw.(float64)
+		if !ok {
+			return nil, errors.New("rate_limit_mibps 必须是数字")
+		}
+		if math.IsNaN(number) || math.IsInf(number, 0) || number < 0 || number > 10000 {
+			return nil, errors.New("rate_limit_mibps 必须是 0–10000 的有限数字")
+		}
+		patch["rate_limit_mibps"] = number
+	}
+	if raw, ok := args["download_window"]; ok && raw != nil {
+		text, ok := raw.(string)
+		if !ok {
+			return nil, errors.New("download_window 必须是字符串")
+		}
+		text = strings.TrimSpace(text)
+		if text != "" && !validDownloadWindow(text) {
+			return nil, errors.New("download_window 格式应为 HH:MM-HH:MM")
+		}
+		patch["download_window"] = text
+	}
+	if raw, ok := args["retries"]; ok && raw != nil {
+		number, err := toInt(raw)
+		if err != nil || number < 0 || number > 20 {
+			return nil, errors.New("retries 必须是 0–20 的整数")
+		}
+		patch["retries"] = number
+	}
+	if raw, ok := args["retry_interval_seconds"]; ok && raw != nil {
+		number, err := toInt(raw)
+		if err != nil || number < 1 || number > 600 {
+			return nil, errors.New("retry_interval_seconds 必须是 1–600 的整数")
+		}
+		patch["retry_interval_seconds"] = number
+	}
+	if raw, ok := args["same_name"]; ok && raw != nil {
+		text, ok := raw.(string)
+		if !ok || (text != "skip" && text != "overwrite" && text != "keep") {
+			return nil, errors.New("same_name 仅支持 skip、overwrite 或 keep")
+		}
+		patch["same_name"] = text
+	}
+	if len(patch) == 0 {
+		return nil, errors.New("至少提供 rate_limit_mibps、download_window、retries、retry_interval_seconds、same_name 之一")
+	}
+	var data map[string]any
+	if err := s.api.put(ctx, "/api/download/policy", patch, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func validDownloadWindow(value string) bool {
+	parts := strings.Split(value, "-")
+	if len(parts) != 2 {
+		return false
+	}
+	for _, part := range parts {
+		if len(part) != 5 || part[2] != ':' {
+			return false
+		}
+		hour, hourErr := strconv.Atoi(part[:2])
+		minute, minuteErr := strconv.Atoi(part[3:])
+		if hourErr != nil || minuteErr != nil || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) toolSignIn(ctx context.Context, args map[string]any) (any, error) {

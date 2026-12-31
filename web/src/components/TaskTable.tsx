@@ -53,11 +53,41 @@ function TypeBadges({ task }: { task: Task }) {
           仅下载
         </Badge>
       ) : null}
+      {task.watch ? (
+        <Badge variant="neutral" dot>
+          追更
+        </Badge>
+      ) : null}
       {task.shareurl_ban ? (
         <Wrench className="h-3 w-3 shrink-0 text-danger" />
       ) : null}
     </>
   );
+}
+
+function watchSummaryText(task: Task): string {
+  if (!task.watch) return "";
+  const state = task.watch_state;
+  if (!state?.status) return "尚未检查";
+  const existing = state.existing?.length ?? 0;
+  const available = state.available?.length ?? 0;
+  const missing = state.missing?.length ?? 0;
+  const planned = state.planned?.length ?? 0;
+  const label =
+    state.status === "failed"
+      ? "失败"
+      : state.status === "preview"
+        ? "预览"
+        : state.status === "running"
+          ? "运行中"
+          : state.status === "ok"
+            ? "已对账"
+            : state.status;
+  const summary = `已存 ${existing} · 资源共 ${available} · 缺 ${missing} · 将补 ${planned}`;
+  if (state.status === "failed" && state.notes?.[0]) {
+    return `${label}：${state.notes[0]}`;
+  }
+  return `${label} · ${summary}`;
 }
 
 function ActionMenu({
@@ -210,7 +240,9 @@ export function TaskTable({
                         <TypeBadges task={task} />
                       </div>
                       <div className="mt-0.5 max-w-[220px] truncate font-mono text-[13px] text-subtle">
-                        {task.magic_name || task.pattern}
+                        {task.watch
+                          ? watchSummaryText(task)
+                          : task.magic_name || task.pattern}
                       </div>
                     </div>
                   </td>
@@ -424,6 +456,11 @@ export function TaskTable({
                 {task.savepath}
               </span>
             </div>
+            {task.watch ? (
+              <div className="mt-1 truncate text-[12px] text-muted-ink">
+                {watchSummaryText(task)}
+              </div>
+            ) : null}
             <div className="mt-2 flex items-center justify-between gap-2">
               <span className="font-mono text-[12px] text-muted-ink">
                 {task.next_run === "—" ? "无排程" : `下次 ${task.next_run}`}

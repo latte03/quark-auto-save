@@ -37,8 +37,12 @@ func arraySchema(items map[string]any, description string) map[string]any {
 
 func taskSchema(description string) map[string]any {
 	schema := objectSchema(map[string]any{
+		"id": map[string]any{
+			"type": "string", "readOnly": true,
+			"description": "只读稳定任务 ID，由服务端为追更任务生成；创建时忽略，更新时不可修改",
+		},
 		"taskname":                  stringSchema("任务名称，也用于 {TASKNAME} 变量"),
-		"shareurl":                  stringSchema("夸克分享链接"),
+		"shareurl":                  stringSchema("夸克分享链接；追更任务可留空"),
 		"savepath":                  stringSchema("保存目录，例如 /video/tv/剧名"),
 		"pattern":                   stringSchema("正则匹配式，支持 $TV_MAGIC 等魔法键"),
 		"replace":                   stringSchema("正则替换式，支持 {TASKNAME}/{SXX}/{E}/{EXT} 等变量"),
@@ -87,6 +91,30 @@ func taskSchema(description string) map[string]any {
 			"type":                 "object",
 			"description":          "插件配置（auto_unarchive/alist/aria2 等）",
 			"additionalProperties": true,
+		},
+		"watch": map[string]any{
+			"type":                 "object",
+			"description":          "追更任务配置；存在即表示追更任务，空对象归一为普通分享任务",
+			"additionalProperties": false,
+			"properties": map[string]any{
+				"kind":              map[string]any{"type": "string", "enum": []string{"tv", "movie", "anime"}, "description": "媒体类型，空为 tv"},
+				"title":             stringSchema("片名；空时回退 taskname"),
+				"year":              stringSchema("四位年份，可空"),
+				"season":            integerSchema("季：0 或 1–50，0 表示 1"),
+				"keywords":          stringSchema("仅用于搜索，逗号分隔；不参与片名身份匹配"),
+				"aliases":           stringSchema("片名别名，逗号分隔；参与身份匹配"),
+				"include_words":     stringSchema("标题必须包含其一"),
+				"exclude_words":     stringSchema("排除词，逗号分隔"),
+				"quality_pref":      map[string]any{"type": "string", "enum": []string{"auto", "4k", "1080p"}},
+				"expected_episodes": integerSchema("期望集数 0–5000"),
+				"duration_minutes":  integerSchema("单集分钟数 0–600"),
+				"pubdate":           stringSchema("首播日 YYYYMMDD"),
+				"cadence_days":      integerSchema("更新节奏 0 或 1–31 天"),
+				"skip_units":        stringSchema("已看/跳过集，例如 1-10,S02E01-05"),
+				"max_candidates":    integerSchema("最多扫描候选数 0–10，0 为默认 4"),
+				"max_saves":         integerSchema("单次最多转存 0–200，0 为默认 30"),
+				"auto_save":         booleanSchema("定时运行是否自动转存，默认 false 只预览"),
+			},
 		},
 	})
 	schema["description"] = description

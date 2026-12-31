@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"qas-poc/atomicfile"
 )
 
 // Config reads quark_config.json and keeps every field it does not know
@@ -48,20 +50,23 @@ const (
 )
 
 type Task struct {
-	TaskName               string
-	ShareURL               string
-	SavePath               string
-	Pattern                string
-	Replace                string
-	MagicID                string
-	StartFID               string
-	EndDate                string
-	RunWeek                []int
-	runWeekSet             bool
-	RunTime                []string
-	runTimeSet             bool
-	Mode                   string
-	OnceDoneAt             string
+	// ID is generated only for durable state such as watch tasks. Classic
+	// share tasks keep this empty and retain their original JSON bytes.
+	ID         string
+	TaskName   string
+	ShareURL   string
+	SavePath   string
+	Pattern    string
+	Replace    string
+	MagicID    string
+	StartFID   string
+	EndDate    string
+	RunWeek    []int
+	runWeekSet bool
+	RunTime    []string
+	runTimeSet bool
+	Mode       string
+	OnceDoneAt string
 	// ArchivedAt marks a task as archived: it stays in the config as a record
 	// but leaves the default list, the scheduler and "run everything", and is
 	// read-only until it is unarchived.
@@ -96,6 +101,7 @@ type Task struct {
 	Disabled      bool
 	ShareURLBan   string
 	LocalDownload *TaskDownload
+	Watch         *WatchSpec
 	Addition      json.RawMessage
 	raw           map[string]json.RawMessage
 	order         []string
@@ -382,7 +388,7 @@ func (c *Config) Save() error {
 	if err := json.Indent(&indented, buf.Bytes(), "", "  "); err != nil {
 		return err
 	}
-	return os.WriteFile(c.Path, indented.Bytes(), 0o644)
+	return atomicfile.Write(c.Path, indented.Bytes(), 0o600)
 }
 
 func (t *Task) UnmarshalJSON(data []byte) error {
@@ -412,9 +418,19 @@ func (t *Task) UnmarshalJSON(data []byte) error {
 	t.Episodes = stringField(m, "episodes")
 	t.Resave = boolField(m, "resave")
 	t.Priority = stringField(m, "priority")
+	t.ID = stringField(m, "id")
 	t.DownloadOnly = boolField(m, "download_only")
 	t.Disabled = boolField(m, "disabled")
 	t.Addition = m["addition"]
+	if value, ok := m["watch"]; ok && string(value) != "null" {
+		var watch WatchSpec
+		if err := json.Unmarshal(value, &watch); err != nil {
+			return fmt.Errorf("parse watch: %w", err)
+		}
+		if !watch.Empty() {
+			t.Watch = &watch
+		}
+	}
 	if value, ok := m["local_download"]; ok {
 		var download TaskDownload
 		if err := json.Unmarshal(value, &download); err != nil {
@@ -463,6 +479,11 @@ func (t *Task) MarshalJSON() ([]byte, error) {
 	setString(m, "episodes", t.Episodes)
 	setBool(m, "resave", t.Resave)
 	setString(m, "priority", t.Priority)
+	if t.ID != "" {
+		setString(m, "id", t.ID)
+	} else {
+		delete(m, "id")
+	}
 	// Empty values are dropped so switching back to the scheduled mode does
 	// not leave stale keys in the config.
 	if t.Mode != "" {
@@ -500,6 +521,15 @@ func (t *Task) MarshalJSON() ([]byte, error) {
 			return nil, err
 		}
 		m["local_download"] = encoded
+	}
+	if t.Watch != nil && !t.Watch.Empty() {
+		encoded, err := json.Marshal(t.Watch)
+		if err != nil {
+			return nil, err
+		}
+		m["watch"] = encoded
+	} else {
+		delete(m, "watch")
 	}
 	if len(t.Addition) > 0 {
 		m["addition"] = t.Addition
@@ -646,7 +676,7 @@ func (t *Task) RemoveFields(names ...string) {
 // StripDerivedFields drops every key the API computes per request, so a task
 // echoed back from the console never persists derived values into config.json.
 func (t *Task) StripDerivedFields() {
-	t.RemoveFields("index", "status", "latest", "next_run", "next_run_at", "progress", "magic_name")
+	t.RemoveFields("index", "status", "latest", "next_run", "next_run_at", "progress", "magic_name", "watch_state")
 }
 
 // IsScheduled mirrors is_time(): the end date is inclusive and runweek uses

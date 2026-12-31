@@ -179,6 +179,7 @@ func filterLocalCopies(root string, items []downloadItem, compareSize, overwrite
 		// bigger) or when the batch-level overwrite switch says so; a larger
 		// local file is kept on purpose (see judgeLocalCopy).
 		if overwrite || (verdict != localCopySame && verdict != localCopyLarger) {
+			item.Replace = overwrite || verdict == localCopyDiffers
 			kept = append(kept, item)
 		}
 	}
@@ -358,6 +359,10 @@ func (s *Server) collectLocalCopies(client *quark.Client, task *quark.Task, root
 // status. The snapshot carries both the download settings and the plugin
 // config, which decides whether transferred archives are carriers only.
 func (s *Server) enqueueTaskDownload(task *quark.Task, tree *quark.Tree, snapshot Snapshot, client *quark.Client, logf func(string, ...any), onFinish func(status string)) (bool, int) {
+	return s.enqueueTaskDownloadFiltered(task, tree, snapshot, client, logf, onFinish, nil)
+}
+
+func (s *Server) enqueueTaskDownloadFiltered(task *quark.Task, tree *quark.Tree, snapshot Snapshot, client *quark.Client, logf func(string, ...any), onFinish func(status string), include func(downloadItem) bool) (bool, int) {
 	settings := snapshot.Download
 	if task.LocalDownload == nil || !task.LocalDownload.Enable {
 		return false, 0
@@ -379,6 +384,8 @@ func (s *Server) enqueueTaskDownload(task *quark.Task, tree *quark.Tree, snapsho
 		return false, 0
 	}
 	overwrite := task.LocalDownload.Overwrite
+	policy := s.downloads.currentDownloadPolicy()
+	scanOverwrite := overwrite || policy.SameName == "overwrite"
 	compareSize := task.ComparesSize()
 	var items []downloadItem
 	var verdicts localVerdicts
@@ -396,15 +403,27 @@ func (s *Server) enqueueTaskDownload(task *quark.Task, tree *quark.Tree, snapsho
 		// as the repair walk below: a same-size copy already on disk is up to
 		// date and is not fetched again. The defaults keep the old flow, where
 		// the transfer decides by name.
-		if compareSize {
-			items, verdicts = filterLocalCopies(root, items, compareSize, overwrite)
+		if compareSize || scanOverwrite {
+			items, verdicts = filterLocalCopies(root, items, compareSize, scanOverwrite)
 		}
 	}
-	missing, missingVerdicts := s.collectLocalCopies(client, task, root, overwrite, skip, logf)
+	missing, missingVerdicts := s.collectLocalCopies(client, task, root, scanOverwrite, skip, logf)
 	verdicts.merge(missingVerdicts)
 	logf("本地增量：本次新增 %d，云端已有但本地缺失 %d", len(items), len(missing))
 	logf("本地比对：%s%s", verdicts.line(compareSize), overwriteNote(overwrite))
 	items = append(items, missing...)
+	if include != nil {
+		kept := items[:0]
+		for _, item := range items {
+			if include(item) {
+				kept = append(kept, item)
+			}
+		}
+		if filtered := len(items) - len(kept); filtered > 0 {
+			logf("按跳过集过滤 %d 项", filtered)
+		}
+		items = kept
+	}
 	if len(items) == 0 {
 		logf("⚠ 已开启本地下载：云端与本地都已是最新，无需下载")
 		return false, 0
@@ -413,7 +432,7 @@ func (s *Server) enqueueTaskDownload(task *quark.Task, tree *quark.Tree, snapsho
 	// per-file "replace" decision was already made above: Overwrite tells the
 	// transfer not to skip those by name again (that is what the per-task
 	// switch used to do for the whole batch).
-	jobOverwrite := overwrite || compareSize
+	jobOverwrite := overwrite
 	job := &downloadJob{
 		TaskName:    task.TaskName,
 		Root:        root,

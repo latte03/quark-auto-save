@@ -2,7 +2,9 @@ package quark
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -41,6 +43,19 @@ func New(cookie string) *Client {
 	}
 }
 
+// WithCookie returns an immutable client snapshot with a recomputed mparam.
+// The HTTP transport is shared; Cookie and mparam are never mutated in place,
+// so concurrent downloads can safely use independent snapshots.
+func (c *Client) WithCookie(cookie string) *Client {
+	if c == nil {
+		return nil
+	}
+	snapshot := *c
+	snapshot.cookie = cookie
+	snapshot.mparam = parseMParam(cookie)
+	return &snapshot
+}
+
 func (c *Client) SetBaseURL(base, app string) {
 	c.baseURL = base
 	c.baseURLApp = app
@@ -48,6 +63,12 @@ func (c *Client) SetBaseURL(base, app string) {
 
 func (c *Client) SetDebug(v bool)       { c.debug = v }
 func (c *Client) HasMobileParams() bool { return len(c.mparam) == 3 }
+
+// RequiresWebSession reports whether this client targets the default Quark
+// API, whose downloads use rolling web-session cookies.
+func (c *Client) RequiresWebSession() bool {
+	return c != nil && c.baseURL == BaseURL
+}
 
 func (c *Client) CookieLength() int { return len(c.cookie) }
 
@@ -59,6 +80,7 @@ type envelope struct {
 	Metadata struct {
 		Total int `json:"_total"`
 	} `json:"metadata"`
+	httpStatus int
 }
 
 // flexInt tolerates the mixed code/status shapes Quark returns: numbers,
@@ -208,11 +230,14 @@ var mobileParams = map[string]string{
 }
 
 type APIError struct {
-	Op      string
-	Status  int
-	Code    int
-	Message string
-	Body    string
+	Op     string
+	Status int
+	Code   int
+	// HTTPStatus keeps the actual response status; Status and Code retain the
+	// Quark envelope values for backwards-compatible diagnostics.
+	HTTPStatus int
+	Message    string
+	Body       string
 }
 
 func (e *APIError) Error() string {
@@ -220,11 +245,18 @@ func (e *APIError) Error() string {
 	if msg == "" {
 		msg = e.Body
 	}
-	return fmt.Sprintf("%s: status=%d code=%d %s", e.Op, e.Status, e.Code, msg)
+	status := e.HTTPStatus
+	if status == 0 {
+		status = e.Status
+	}
+	return fmt.Sprintf("%s: status=%d code=%d %s", e.Op, status, e.Code, msg)
 }
 
 func apiErr(op string, env *envelope, raw []byte) error {
-	return &APIError{Op: op, Status: int(env.Status), Code: int(env.Code), Message: env.Message, Body: snippet(raw)}
+	return &APIError{
+		Op: op, Status: int(env.Status), Code: int(env.Code),
+		HTTPStatus: env.httpStatus, Message: env.Message, Body: snippet(raw),
+	}
 }
 
 func snippet(raw []byte) string {
@@ -241,6 +273,10 @@ func (c *Client) request(method, rawURL string, params url.Values, body any) (*e
 }
 
 func (c *Client) doJSON(method, rawURL string, params url.Values, body any) (*envelope, []byte, []*http.Cookie, error) {
+	return c.doJSONContext(context.Background(), method, rawURL, params, body)
+}
+
+func (c *Client) doJSONContext(ctx context.Context, method, rawURL string, params url.Values, body any) (*envelope, []byte, []*http.Cookie, error) {
 	if params == nil {
 		params = url.Values{}
 	}
@@ -271,7 +307,7 @@ func (c *Client) doJSON(method, rawURL string, params url.Values, body any) (*en
 		}
 		reader = bytes.NewReader(payload)
 	}
-	req, err := http.NewRequest(method, u.String(), reader)
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -286,7 +322,7 @@ func (c *Client) doJSON(method, rawURL string, params url.Values, body any) (*en
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, sanitizeClientRequestError(err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
@@ -295,12 +331,14 @@ func (c *Client) doJSON(method, rawURL string, params url.Values, body any) (*en
 	}
 	var env envelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, raw, nil, &APIError{
-			Op:     "decode",
-			Status: resp.StatusCode,
-			Body:   snippet(raw),
+		return nil, raw, resp.Cookies(), &APIError{
+			Op:         "decode",
+			Status:     resp.StatusCode,
+			HTTPStatus: resp.StatusCode,
+			Body:       snippet(raw),
 		}
 	}
+	env.httpStatus = resp.StatusCode
 	if c.debug {
 		fmt.Printf("[debug] status=%d code=%d msg=%s\n", env.Status, env.Code, env.Message)
 	}
@@ -308,6 +346,17 @@ func (c *Client) doJSON(method, rawURL string, params url.Values, body any) (*en
 		return &env, raw, resp.Cookies(), apiErr("http", &env, raw)
 	}
 	return &env, raw, resp.Cookies(), nil
+}
+
+// net/http wraps transport failures in url.Error, whose URL field contains the
+// complete request URL (including signed or mobile query credentials). Keep
+// the actionable transport cause but never return that URL to callers or logs.
+func sanitizeClientRequestError(err error) error {
+	var requestError *url.Error
+	for errors.As(err, &requestError) {
+		err = requestError.Err
+	}
+	return err
 }
 
 func (c *Client) GetStoken(pwdID, passcode string) (Stoken, error) {
@@ -379,6 +428,48 @@ func (c *Client) GetDetail(pwdID, stoken, pdirFID string, fetchShare, fetchFullP
 	return out, nil
 }
 
+// GetDetailPage reads exactly one share-listing page. Watch traversal uses it
+// so the caller can prove exhaustion or set a truncated flag before using a
+// listing as a complete target.
+func (c *Client) GetDetailPage(pwdID, stoken, pdirFID string, page, size int) ([]ShareFile, int, error) {
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 || size > 50 {
+		size = 50
+	}
+	params := url.Values{
+		"pr":                    {"ucpro"},
+		"fr":                    {"pc"},
+		"pwd_id":                {pwdID},
+		"stoken":                {stoken},
+		"pdir_fid":              {pdirFID},
+		"force":                 {"0"},
+		"_page":                 {strconv.Itoa(page)},
+		"_size":                 {strconv.Itoa(size)},
+		"_fetch_banner":         {"0"},
+		"_fetch_share":          {"1"},
+		"_fetch_total":          {"1"},
+		"_sort":                 {"file_type:asc,updated_at:desc"},
+		"ver":                   {"2"},
+		"fetch_share_full_path": {"1"},
+	}
+	env, raw, err := c.request(http.MethodGet, c.baseURL+"/1/clouddrive/share/sharepage/detail", params, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	if env.Code != 0 {
+		return nil, 0, apiErr("share detail", env, raw)
+	}
+	var data struct {
+		List []ShareFile `json:"list"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		return nil, 0, fmt.Errorf("share detail decode: %w", err)
+	}
+	return data.List, env.Metadata.Total, nil
+}
+
 func (c *Client) GetFids(paths []string) ([]PathFID, error) {
 	normalized := make([]string, len(paths))
 	for i, path := range paths {
@@ -440,6 +531,21 @@ func (c *Client) Mkdir(dirPath string) (string, error) {
 }
 
 func (c *Client) SaveFile(fidList, fidTokenList []string, toPdirFID, pwdID, stoken string) (string, error) {
+	return c.SaveFileFromDir(fidList, fidTokenList, toPdirFID, pwdID, stoken, "0")
+}
+
+func (c *Client) SaveFileFromDir(fidList, fidTokenList []string, toPdirFID, pwdID, stoken, srcPdirFID string) (string, error) {
+	if strings.TrimSpace(srcPdirFID) == "" {
+		srcPdirFID = "0"
+	}
+	taskID, err := c.saveFileFromDirOnce(fidList, fidTokenList, toPdirFID, pwdID, stoken, srcPdirFID)
+	if err == nil || srcPdirFID == "0" || !sourceParentUnsupported(err) {
+		return taskID, err
+	}
+	return c.saveFileFromDirOnce(fidList, fidTokenList, toPdirFID, pwdID, stoken, "0")
+}
+
+func (c *Client) saveFileFromDirOnce(fidList, fidTokenList []string, toPdirFID, pwdID, stoken, srcPdirFID string) (string, error) {
 	params := url.Values{
 		"pr":           {"ucpro"},
 		"fr":           {"pc"},
@@ -454,7 +560,7 @@ func (c *Client) SaveFile(fidList, fidTokenList []string, toPdirFID, pwdID, stok
 		"to_pdir_fid":    toPdirFID,
 		"pwd_id":         pwdID,
 		"stoken":         stoken,
-		"pdir_fid":       "0",
+		"pdir_fid":       srcPdirFID,
 		"scene":          "link",
 	})
 	if err != nil {
@@ -473,6 +579,27 @@ func (c *Client) SaveFile(fidList, fidTokenList []string, toPdirFID, pwdID, stok
 		return "", fmt.Errorf("save: empty task_id (%s)", env.Message)
 	}
 	return data.TaskID, nil
+}
+
+func sourceParentUnsupported(err error) bool {
+	var apiError *APIError
+	if !errors.As(err, &apiError) {
+		return false
+	}
+	message := strings.ToLower(apiError.Message + " " + apiError.Body)
+	hasSource := strings.Contains(message, "pdir_fid") ||
+		strings.Contains(message, "pdir") ||
+		strings.Contains(message, "parent dir") ||
+		strings.Contains(message, "源目录") ||
+		strings.Contains(message, "来源目录")
+	hasUnsupported := strings.Contains(message, "unsupported") ||
+		strings.Contains(message, "not support") ||
+		strings.Contains(message, "不支持") ||
+		strings.Contains(message, "invalid pdir") ||
+		strings.Contains(message, "pdir_fid invalid") ||
+		strings.Contains(message, "源目录无效") ||
+		strings.Contains(message, "来源目录无效")
+	return hasSource && hasUnsupported
 }
 
 type TaskResult struct {
@@ -520,6 +647,9 @@ func (c *Client) WaitTask(taskID string, timeout time.Duration) (TaskResult, err
 			if err := json.Unmarshal(env.Data, &data); err != nil {
 				return TaskResult{}, fmt.Errorf("task decode: %w", err)
 			}
+		}
+		if data.Status == 3 {
+			return TaskResult{}, fmt.Errorf("task %s failed (status 3)", taskID)
 		}
 		if data.Status == 2 {
 			return TaskResult{
@@ -583,6 +713,45 @@ func (c *Client) LsDir(pdirFID string) ([]ShareFile, error) {
 		}
 	}
 	return out, nil
+}
+
+// LsDirPage reads exactly one cloud-directory page and returns the total the
+// API supplied (zero means unknown). It deliberately does not continue paging.
+func (c *Client) LsDirPage(pdirFID string, page, size int) ([]ShareFile, int, error) {
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 || size > 50 {
+		size = 50
+	}
+	params := url.Values{
+		"pr":                   {"ucpro"},
+		"fr":                   {"pc"},
+		"uc_param_str":         {""},
+		"pdir_fid":             {pdirFID},
+		"_page":                {strconv.Itoa(page)},
+		"_size":                {strconv.Itoa(size)},
+		"_fetch_total":         {"1"},
+		"_fetch_sub_dirs":      {"0"},
+		"_sort":                {"file_type:asc,updated_at:desc"},
+		"_fetch_full_path":     {"0"},
+		"fetch_all_file":       {"1"},
+		"fetch_risk_file_name": {"1"},
+	}
+	env, raw, err := c.request(http.MethodGet, c.baseURL+"/1/clouddrive/file/sort", params, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	if env.Code != 0 {
+		return nil, 0, apiErr("ls", env, raw)
+	}
+	var data struct {
+		List []ShareFile `json:"list"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		return nil, 0, fmt.Errorf("ls decode: %w", err)
+	}
+	return data.List, env.Metadata.Total, nil
 }
 
 // LsDirEach walks a directory page by page in the same order as LsDir and
@@ -666,25 +835,36 @@ type DownloadItem struct {
 
 // Download resolves direct download URLs plus the cookie they need.
 func (c *Client) Download(fids []string) ([]DownloadItem, string, error) {
+	return c.DownloadContext(context.Background(), fids)
+}
+
+// DownloadContext resolves direct download URLs while honoring cancellation.
+// Set-Cookie values from both successful and failed responses are returned so
+// the caller can merge rolling session cookies before its next attempt.
+func (c *Client) DownloadContext(ctx context.Context, fids []string) ([]DownloadItem, string, error) {
 	params := url.Values{"pr": {"ucpro"}, "fr": {"pc"}, "uc_param_str": {""}}
-	env, raw, cookies, err := c.doJSON(http.MethodPost, c.baseURL+"/1/clouddrive/file/download", params, map[string]any{
+	env, raw, cookies, err := c.doJSONContext(ctx, http.MethodPost, c.baseURL+"/1/clouddrive/file/download", params, map[string]any{
 		"fids": fids,
 	})
-	if err != nil {
-		return nil, "", err
-	}
-	if env.Code != 0 {
-		return nil, "", apiErr("download", env, raw)
-	}
-	var items []DownloadItem
-	if err := json.Unmarshal(env.Data, &items); err != nil {
-		return nil, "", fmt.Errorf("download decode: %w", err)
-	}
 	var parts []string
 	for _, cookie := range cookies {
 		parts = append(parts, cookie.Name+"="+cookie.Value)
 	}
-	return items, strings.Join(parts, "; "), nil
+	updates := strings.Join(parts, "; ")
+	if err != nil {
+		return nil, updates, err
+	}
+	if env.Code != 0 {
+		return nil, updates, apiErr("download", env, raw)
+	}
+	var items []DownloadItem
+	if err := json.Unmarshal(env.Data, &items); err != nil {
+		return nil, updates, &APIError{
+			Op: "download decode", HTTPStatus: env.httpStatus,
+			Message: "下载地址响应格式错误",
+		}
+	}
+	return items, updates, nil
 }
 
 // moveBatch is the largest file list one /file/move call carries; bigger calls

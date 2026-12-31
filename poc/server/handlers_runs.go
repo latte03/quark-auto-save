@@ -15,12 +15,17 @@ import (
 
 func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Tasks []int           `json:"tasks"`
-		Write *bool           `json:"write"`
-		Task  json.RawMessage `json:"task"`
+		Tasks   []int           `json:"tasks"`
+		TaskIDs []string        `json:"task_ids"`
+		Write   *bool           `json:"write"`
+		Task    json.RawMessage `json:"task"`
 	}
 	if err := decodeJSON(r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if len(request.Tasks) > 0 && len(request.TaskIDs) > 0 {
+		writeError(w, http.StatusBadRequest, "任务序号与任务 id 不能同时指定")
 		return
 	}
 	write := request.Write != nil && *request.Write
@@ -28,8 +33,8 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 
 	var inline *quark.Task
 	if raw := strings.TrimSpace(string(request.Task)); raw != "" && raw != "null" {
-		if len(request.Tasks) > 0 {
-			writeError(w, http.StatusBadRequest, "临时任务与任务序号不能同时指定")
+		if len(request.Tasks) > 0 || len(request.TaskIDs) > 0 {
+			writeError(w, http.StatusBadRequest, "临时任务与任务序号或任务 id 不能同时指定")
 			return
 		}
 		var task quark.Task
@@ -38,6 +43,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		task.StripDerivedFields()
+		task.ID = ""
 		task.SavePath = quark.NormalizePath(task.SavePath)
 		task.NormalizeMode()
 		if err := validateTask(&task); err != nil {
@@ -47,7 +53,16 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		inline = &task
 	}
 
-	for _, index := range request.Tasks {
+	resolved := request.Tasks
+	if len(request.TaskIDs) > 0 {
+		indices, err := resolveRunTaskIDs(snapshot.Tasks, request.TaskIDs)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		resolved = indices
+	}
+	for _, index := range resolved {
 		if index < 0 || index >= len(snapshot.Tasks) {
 			writeError(w, http.StatusBadRequest, "任务序号无效")
 			return
@@ -61,32 +76,94 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case inline != nil:
 		label = "临时任务 · " + inline.TaskName
-	case len(request.Tasks) > 0:
+	case len(resolved) > 0:
 		var names []string
-		for _, index := range request.Tasks {
+		for _, index := range resolved {
 			names = append(names, snapshot.Tasks[index].TaskName)
 		}
 		label = strings.Join(names, "、")
 	}
-	run, err := s.startRun(runSpec{Label: label, Indices: request.Tasks, Write: write, Inline: inline})
+	spec := runSpec{Label: label, Write: write, Inline: inline}
+	if len(request.TaskIDs) > 0 {
+		// Keep the IDs in the spec so executeRun re-resolves them against the
+		// snapshot it actually runs with.
+		spec.TaskIDs = request.TaskIDs
+	} else {
+		spec.Indices = request.Tasks
+	}
+	run, err := s.startRun(spec)
 	if err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "run_id": run.ID})
+	payload := map[string]any{"success": true, "run_id": run.ID}
+	if inline == nil && (len(request.TaskIDs) > 0 || len(request.Tasks) > 0) {
+		payload["tasks"] = runSelectionView(snapshot.Tasks, resolved)
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+// resolveRunTaskIDs maps stable task IDs to the indices of the supplied task
+// snapshot. Classic share tasks have no ID; only watch tasks can be addressed
+// this way. Duplicate IDs are collapsed so one task never runs twice.
+func resolveRunTaskIDs(tasks []*quark.Task, ids []string) ([]int, error) {
+	byID := make(map[string]int, len(tasks))
+	for index, task := range tasks {
+		if task.ID != "" {
+			byID[task.ID] = index
+		}
+	}
+	seen := make(map[int]bool, len(ids))
+	indices := make([]int, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return nil, fmt.Errorf("任务 id 不能为空")
+		}
+		index, ok := byID[id]
+		if !ok {
+			return nil, fmt.Errorf("任务 id 无效：%s", id)
+		}
+		if tasks[index].Archived() {
+			return nil, fmt.Errorf("任务《%s》已归档，请先取消归档再运行", tasks[index].TaskName)
+		}
+		if seen[index] {
+			continue
+		}
+		seen[index] = true
+		indices = append(indices, index)
+	}
+	return indices, nil
+}
+
+func runSelectionView(tasks []*quark.Task, indices []int) []map[string]any {
+	out := make([]map[string]any, 0, len(indices))
+	for _, index := range indices {
+		if index < 0 || index >= len(tasks) {
+			continue
+		}
+		out = append(out, map[string]any{
+			"index": index, "id": tasks[index].ID, "taskname": tasks[index].TaskName,
+		})
+	}
+	return out
 }
 
 // runSpec describes one job for the single-run manager. Sign-only jobs share
 // the lock so a sign cannot race a transfer on the same account.
 type runSpec struct {
-	Label    string
-	Indices  []int
-	Write    bool
-	SignOnly bool
-	Inline   *quark.Task
+	Label     string
+	Indices   []int
+	TaskIDs   []string
+	Write     bool
+	SignOnly  bool
+	Scheduled bool
+	Inline    *quark.Task
 }
 
 func (s *Server) startRun(spec runSpec) (*Run, error) {
+	s.maintenance.RLock()
+	defer s.maintenance.RUnlock()
 	return s.runs.Start(spec.Label, spec.Write, func(run *Run) error {
 		return s.executeRun(run, spec)
 	})
@@ -239,10 +316,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"task_count":     len(snapshot.Tasks) - archived,
 			"archived_count": archived,
 			"banned_count":   banned,
-			"crontab":      snapshot.Crontab,
-			"version":      s.opts.Version,
-			"active_run":   s.runs.ActiveID(),
-			"latest_run":   latest,
+			"crontab":        snapshot.Crontab,
+			"version":        s.opts.Version,
+			"active_run":     s.runs.ActiveID(),
+			"latest_run":     latest,
 		},
 	})
 }

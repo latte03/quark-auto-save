@@ -85,10 +85,13 @@ func downloadClient(t *testing.T, url string) *quark.Client {
 }
 
 func TestSegmentPlan(t *testing.T) {
-	if plan := segmentPlan(32 << 20); plan != nil {
-		t.Fatalf("small files must not be segmented: %+v", plan)
+	if plan := segmentPlan(segmentThreshold - 1); plan != nil {
+		t.Fatalf("files below threshold must not be segmented: %+v", plan)
 	}
-	for _, size := range []int64{64 << 20, 512 << 20, 2 << 30} {
+	if plan := segmentPlan(segmentThreshold); len(plan) != 4 {
+		t.Fatalf("16 MiB threshold plan = %+v, want four 4 MiB segments", plan)
+	}
+	for _, size := range []int64{16 << 20, 64 << 20, 512 << 20, 2 << 30} {
 		plan := segmentPlan(size)
 		if len(plan) == 0 {
 			t.Fatalf("size %d got no plan", size)

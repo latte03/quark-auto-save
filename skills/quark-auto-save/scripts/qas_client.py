@@ -28,7 +28,10 @@ PASSWORD = os.environ.get("QAS_PASSWORD", "")
 TIMEOUT = int(os.environ.get("QAS_TIMEOUT", "60"))
 
 # Keys the task editor computes; sending them back would persist junk.
-DERIVED_TASK_KEYS = ("index", "status", "latest", "next_run", "next_run_at", "progress", "magic_name")
+DERIVED_TASK_KEYS = (
+    "index", "status", "latest", "next_run", "next_run_at", "progress",
+    "magic_name", "watch_state",
+)
 
 
 class ApiError(Exception):
@@ -207,6 +210,9 @@ def cmd_task(client, args):
 
 def cmd_add(client, args):
     task = read_json_arg(args.payload)
+    task.pop("id", None)
+    for key in DERIVED_TASK_KEYS:
+        task.pop(key, None)
     tasks = client.call("POST", "/api/tasks", {"task": task})["tasks"]
     created = next(
         (item for item in tasks if item.get("taskname") == task.get("taskname")), None
@@ -224,6 +230,8 @@ def cmd_update(client, args):
         raise ApiError("修改内容必须是 JSON 对象")
     merged = {key: value for key, value in task.items() if key not in DERIVED_TASK_KEYS}
     merged.update(partial)
+    if task.get("id"):
+        merged["id"] = task["id"]
     tasks = client.put_task(index, merged)
     ok(next((item for item in tasks if item.get("taskname") == merged.get("taskname")), None))
 

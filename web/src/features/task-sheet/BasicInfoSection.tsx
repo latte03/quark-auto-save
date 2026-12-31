@@ -45,6 +45,7 @@ export function BasicInfoSection() {
   // 固定 id 供表单校验失败时 scrollIntoView 定位。
   const downloadDirId = "download-dir";
   const downloadOnly = Boolean(draft.download_only);
+  const watchMode = Boolean(draft.watch);
 
   const pickLocalDirectory = async () => {
     setPickingLocal(true);
@@ -68,7 +69,7 @@ export function BasicInfoSection() {
 
   return (
     <section className="space-y-3">
-      {!downloadOnly && draft.shareurl_ban ? (
+      {!downloadOnly && !watchMode && draft.shareurl_ban ? (
         <div className="flex items-start gap-2 rounded-md border border-danger/20 bg-danger-soft px-3 py-2.5 text-danger">
           <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="min-w-0 flex-1 text-[12px] leading-5">
@@ -87,7 +88,7 @@ export function BasicInfoSection() {
 
       <div className="flex items-center justify-between">
         <h3 className={sectionTitle}>基本信息</h3>
-        {downloadOnly ? null : (
+        {downloadOnly || watchMode ? null : (
           <Badge
             variant={
               link.state === "bad"
@@ -108,10 +109,25 @@ export function BasicInfoSection() {
       <Field>
         <FieldLabel>任务类型</FieldLabel>
         <Tabs
-          value={downloadOnly ? "download" : "transfer"}
+          value={downloadOnly ? "download" : watchMode ? "watch" : "transfer"}
           onValueChange={(value) => {
             const next = value === "download";
-            update("download_only", next);
+            if (value === "watch") {
+              update("download_only", false);
+              update("watch", {
+                ...(draft.watch ?? {}),
+                title: draft.watch?.title || draft.taskname,
+                exclude_words:
+                  draft.watch?.exclude_words ||
+                  "预告,花絮,解说,速看,片段,片花",
+              });
+              update("shareurl", "");
+              update("episodes", undefined);
+              link.reset();
+            } else {
+              update("watch", undefined);
+              update("download_only", next);
+            }
             if (next) {
               // 仅下载任务强制开启本地下载，目录就是它的落点。
               update("local_download", {
@@ -130,6 +146,13 @@ export function BasicInfoSection() {
               转存任务
             </TabsTrigger>
             <TabsTrigger
+              value="watch"
+              className="text-[12px]"
+              icon={<Search />}
+            >
+              追更任务
+            </TabsTrigger>
+            <TabsTrigger
               value="download"
               className="text-[12px]"
               icon={<HardDrive />}
@@ -141,6 +164,8 @@ export function BasicInfoSection() {
         <FieldDescription>
           {downloadOnly
             ? "不填分享链接：定时扫描网盘源目录，把本地缺少的文件下载到 NAS。"
+            : watchMode
+              ? "输入片名、年份和跳过集；每次运行搜索并只补云端目录缺失的集。"
             : "按分享链接转存新文件到网盘保存目录，可选下载到 NAS。"}
         </FieldDescription>
       </Field>
@@ -149,11 +174,19 @@ export function BasicInfoSection() {
         <Input
           id="taskname"
           value={draft.taskname}
-          onChange={(event) => update("taskname", event.target.value)}
+          onChange={(event) => {
+            update("taskname", event.target.value);
+            if (watchMode && !draft.watch?.title?.trim()) {
+              update("watch", {
+                ...(draft.watch ?? {}),
+                title: event.target.value,
+              });
+            }
+          }}
           placeholder="例如：黑镜"
         />
       </Field>
-      {downloadOnly ? null : (
+      {downloadOnly || watchMode ? null : (
         <Field>
           <FieldLabel htmlFor="shareurl">分享链接</FieldLabel>
           <div className="flex items-center gap-1.5">

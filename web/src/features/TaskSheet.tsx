@@ -28,6 +28,7 @@ import { AdvancedSection } from "./task-sheet/AdvancedSection";
 import { ScheduleSection } from "./task-sheet/ScheduleSection";
 import { MatchSection } from "./task-sheet/MatchSection";
 import { PluginsSection } from "./task-sheet/PluginsSection";
+import { WatchSection } from "./task-sheet/WatchSection";
 import {
   TaskDraftProvider,
   type PickerMode,
@@ -90,6 +91,7 @@ export function TaskSheet({
   const banned = Boolean(draft.shareurl_ban);
   const onceMode = draft.mode === "once";
   const downloadOnly = Boolean(draft.download_only);
+  const watchMode = Boolean(draft.watch);
 
   const requestClose = () => {
     if (!dirty) {
@@ -118,6 +120,14 @@ export function TaskSheet({
       if (!draft.local_download?.dir?.trim()) {
         notify("仅下载任务需要选择本地下载目录", "warn");
         focusField("download-dir");
+        return null;
+      }
+    } else if (watchMode) {
+      const subject =
+        draft.watch?.title?.trim() || draft.taskname.trim();
+      if (!subject || !draft.savepath.trim()) {
+        notify("追更任务需要片名（或任务名称）与云端保存路径", "warn");
+        focusField(!subject ? "watch-title" : "savepath");
         return null;
       }
     } else if (
@@ -240,7 +250,9 @@ export function TaskSheet({
             >
               <BasicInfoSection />
               <ScheduleSection open={open} />
-              {downloadOnly ? (
+              {watchMode ? (
+                <WatchSection />
+              ) : downloadOnly ? (
                 <p className="rounded-md border border-line bg-line-soft/40 px-3 py-2.5 text-[12px] leading-5 text-muted-ink">
                   仅下载任务按网盘目录与本地目录的差集增量下载，命名规则与插件不参与。
                 </p>

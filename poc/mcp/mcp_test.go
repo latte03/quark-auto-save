@@ -14,13 +14,15 @@ import (
 )
 
 type fakeAPI struct {
-	mu        sync.Mutex
-	runBodies []map[string]any
-	deletes   []map[string]any
-	taskPosts int
-	patches   []map[string]any
-	taskPuts  []fakePost
-	tasks     []map[string]any
+	mu            sync.Mutex
+	runBodies     []map[string]any
+	policyPatches []map[string]any
+	backupRuns    int
+	deletes       []map[string]any
+	taskPosts     int
+	patches       []map[string]any
+	taskPuts      []fakePost
+	tasks         []map[string]any
 	// queue and cloud batch/exploration payloads, recorded to prove which path
 	// and which query the tools actually hit.
 	downloadQueries []string
@@ -89,7 +91,11 @@ func (f *fakeAPI) handler(t *testing.T) http.HandlerFunc {
 			f.mu.Lock()
 			f.runBodies = append(f.runBodies, body)
 			f.mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "run_id": "run-1"})
+			response := map[string]any{"success": true, "run_id": "run-1"}
+			if ids, ok := body["task_ids"].([]any); ok && len(ids) > 0 {
+				response["tasks"] = []map[string]any{{"index": 1, "id": ids[0], "taskname": "剧B"}}
+			}
+			_ = json.NewEncoder(w).Encode(response)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/sign":
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "run_id": "sign-1"})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/runs/run-1":
@@ -133,6 +139,31 @@ func (f *fakeAPI) handler(t *testing.T) http.HandlerFunc {
 			f.patches = append(f.patches, body)
 			f.mu.Unlock()
 			write(w, map[string]any{"cookie": []string{"__pus=SECRET"}, "api_token": "SECRETTOKEN", "crontab": body["crontab"]})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/backup":
+			write(w, map[string]any{
+				"internal_dir": "/secret/internal", "download_root": "/secret/root", "external_dir": "/secret/external",
+				"external_available": true,
+				"snapshots": []map[string]any{{
+					"source": "internal", "name": "20261231-160000-000.json", "size": 123,
+					"created_at": "2026-12-31T16:00:00Z", "redacted": false, "valid": true,
+				}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/backup/run":
+			f.mu.Lock()
+			f.backupRuns++
+			f.mu.Unlock()
+			write(w, map[string]any{"snapshots": []map[string]any{}, "skipped": []any{}})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/download/policy":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.mu.Lock()
+			f.policyPatches = append(f.policyPatches, body)
+			f.mu.Unlock()
+			write(w, map[string]any{
+				"rate_limit_mibps": body["rate_limit_mibps"], "download_window": body["download_window"],
+				"retries": body["retries"], "retry_interval_seconds": body["retry_interval_seconds"],
+				"same_name": body["same_name"], "download_timezone": "Local (UTC+08:00)",
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/downloads":
 			f.mu.Lock()
 			f.downloadQueries = append(f.downloadQueries, r.URL.RawQuery)
@@ -747,6 +778,69 @@ func TestHTTPInitializeAndToolsList(t *testing.T) {
 	}
 }
 
+func TestTaskSchemaExposesWatchAndEnums(t *testing.T) {
+	schema := taskSchema("test")
+	properties, _ := schema["properties"].(map[string]any)
+	id, _ := properties["id"].(map[string]any)
+	if id == nil || id["readOnly"] != true {
+		t.Fatalf("id schema = %#v", id)
+	}
+	watch, _ := properties["watch"].(map[string]any)
+	watchProperties, _ := watch["properties"].(map[string]any)
+	if watch == nil || watchProperties == nil {
+		t.Fatalf("watch schema = %#v", watch)
+	}
+	for _, field := range []string{
+		"kind", "title", "year", "season", "keywords", "aliases", "include_words",
+		"exclude_words", "quality_pref", "expected_episodes", "duration_minutes",
+		"pubdate", "cadence_days", "skip_units", "max_candidates", "max_saves", "auto_save",
+	} {
+		if _, exists := watchProperties[field]; !exists {
+			t.Fatalf("watch schema is missing %q", field)
+		}
+	}
+	kind, _ := watchProperties["kind"].(map[string]any)
+	if values, _ := kind["enum"].([]string); !reflect.DeepEqual(values, []string{"tv", "movie", "anime"}) {
+		t.Fatalf("kind enum = %#v", kind["enum"])
+	}
+	quality, _ := watchProperties["quality_pref"].(map[string]any)
+	if values, _ := quality["enum"].([]string); !reflect.DeepEqual(values, []string{"auto", "4k", "1080p"}) {
+		t.Fatalf("quality enum = %#v", quality["enum"])
+	}
+}
+
+func TestMergeTaskPatchPreservesIDAndStripsDerivedWatchState(t *testing.T) {
+	current := map[string]any{
+		"id":          "0123456789abcdef0123456789abcdef",
+		"taskname":    "天赋",
+		"watch":       map[string]any{"title": "天赋"},
+		"watch_state": map[string]any{"status": "ok"},
+	}
+	patch := map[string]any{
+		"id":          "ffffffffffffffffffffffffffffffff",
+		"watch":       map[string]any{"title": "天赋", "season": 2},
+		"watch_state": map[string]any{"status": "failed"},
+	}
+	merged := mergeTaskPatch(current, patch)
+	if merged["id"] != current["id"] {
+		t.Fatalf("stable id was overwritten: %#v", merged["id"])
+	}
+	if _, exists := merged["watch_state"]; exists {
+		t.Fatalf("derived watch_state was sent back: %#v", merged)
+	}
+	if watch, _ := merged["watch"].(map[string]any); watch["season"] != 2 {
+		t.Fatalf("watch patch was not preserved: %#v", merged["watch"])
+	}
+
+	withoutID := mergeTaskPatch(
+		map[string]any{"taskname": "经典任务"},
+		map[string]any{"id": strings.Repeat("a", 32), "taskname": "经典任务改名"},
+	)
+	if _, exists := withoutID["id"]; exists {
+		t.Fatalf("update introduced an id on a task without one: %#v", withoutID)
+	}
+}
+
 func TestHTTPUnsupportedProtocolFallsBack(t *testing.T) {
 	server, _, _ := newTestServer(t, false)
 	recorder := postMCP(t, server.HTTPHandler(), `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}`)
@@ -892,14 +986,16 @@ func TestToolsListExposesDownloadBatchAndShareTools(t *testing.T) {
 	server, _, _ := newTestServer(t, false)
 	catalog := toolCatalog(t, server)
 	// 22 original tools + 8 queue/batch/share tools + 2 pansou tools
-	// + local_batch/media_index/archive_task + resolve_search_result.
-	if len(catalog) != 36 {
-		t.Fatalf("tool count = %d, want 36", len(catalog))
+	// + local_batch/media_index/archive_task + resolve_search_result
+	// + list_backups/run_backup/set_download_policy.
+	if len(catalog) != 39 {
+		t.Fatalf("tool count = %d, want 39", len(catalog))
 	}
 	for _, name := range []string{
 		"get_status", "list_tasks", "run_tasks", "delete_file", "add_task", "notify_test",
 		"archive_task",
 		"list_downloads", "pause_download", "resume_download", "cancel_download", "clear_downloads",
+		"list_backups", "run_backup", "set_download_policy",
 		"batch_files", "share_tree", "share_summary",
 		"search_shares", "resolve_search_result", "check_links", "pansou_health",
 		"local_batch", "media_index",
@@ -1613,5 +1709,101 @@ func TestMediaIndexMapsParamsAndSurfaces404(t *testing.T) {
 	}
 	if got := resultText(t, missingIndex); !strings.Contains(got, message) {
 		t.Fatalf("404 message not forwarded verbatim: %s", got)
+	}
+}
+
+func TestRunTasksSupportsStableTaskIDs(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	result := callTool(t, server, "run_tasks", map[string]any{"task_ids": []any{"abc123"}})
+	if result.IsError {
+		t.Fatalf("run_tasks task_ids failed: %s", resultText(t, result))
+	}
+	text := resultText(t, result)
+	if !strings.Contains(text, "abc123") || !strings.Contains(text, "剧B") {
+		t.Fatalf("resolved tasks missing from result: %s", text)
+	}
+	if len(fake.runBodies) != 1 {
+		t.Fatalf("run bodies = %#v", fake.runBodies)
+	}
+	body := fake.runBodies[0]
+	if fmt.Sprint(body["task_ids"]) != "[abc123]" {
+		t.Fatalf("task_ids body = %#v", body["task_ids"])
+	}
+	if _, hasIndices := body["tasks"]; hasIndices {
+		t.Fatalf("task_ids call must not send tasks: %#v", body)
+	}
+
+	both := callTool(t, server, "run_tasks", map[string]any{
+		"task_ids": []any{"abc123"}, "tasks": []any{0},
+	})
+	if !both.IsError || !strings.Contains(resultText(t, both), "不能同时指定") {
+		t.Fatalf("task_ids + tasks = %#v", both)
+	}
+	inline := callTool(t, server, "run_tasks", map[string]any{
+		"task_ids": []any{"abc123"},
+		"task":     map[string]any{"taskname": "临时", "savepath": "/tv", "watch": map[string]any{"title": "临时"}},
+	})
+	if !inline.IsError || !strings.Contains(resultText(t, inline), "不能同时指定") {
+		t.Fatalf("task_ids + task = %#v", inline)
+	}
+	blank := callTool(t, server, "run_tasks", map[string]any{"task_ids": []any{"  "}})
+	if !blank.IsError || !strings.Contains(resultText(t, blank), "无效 id") {
+		t.Fatalf("blank task id = %#v", blank)
+	}
+	if len(fake.runBodies) != 1 {
+		t.Fatalf("rejected calls reached the API: %#v", fake.runBodies)
+	}
+}
+
+func TestBackupToolsAndDownloadPolicyTool(t *testing.T) {
+	server, fake, _ := newTestServer(t, false)
+	catalog := toolCatalog(t, server)
+	if kind := schemaProperty(t, schemaOf(t, catalog, "run_tasks"), "task_ids")["type"]; kind != "array" {
+		t.Fatalf("run_tasks.task_ids type = %v", kind)
+	}
+
+	listed := resultText(t, callTool(t, server, "list_backups", nil))
+	if strings.Contains(listed, "/secret/") {
+		t.Fatalf("list_backups leaked server paths: %s", listed)
+	}
+	if !strings.Contains(listed, "20261231-160000-000.json") {
+		t.Fatalf("list_backups = %s", listed)
+	}
+	if run := callTool(t, server, "run_backup", nil); run.IsError || fake.backupRuns != 1 {
+		t.Fatalf("run_backup = %#v runs=%d", run, fake.backupRuns)
+	}
+
+	applied := callTool(t, server, "set_download_policy", map[string]any{
+		"rate_limit_mibps": 5.5, "same_name": "keep",
+	})
+	if applied.IsError {
+		t.Fatalf("set_download_policy failed: %s", resultText(t, applied))
+	}
+	if got := resultText(t, applied); !strings.Contains(got, "UTC+08:00") {
+		t.Fatalf("policy result missing timezone: %s", got)
+	}
+	if len(fake.policyPatches) != 1 {
+		t.Fatalf("policy patches = %#v", fake.policyPatches)
+	}
+	patch := fake.policyPatches[0]
+	if len(patch) != 2 || patch["rate_limit_mibps"] != 5.5 || patch["same_name"] != "keep" {
+		t.Fatalf("policy patch must carry only supplied keys: %#v", patch)
+	}
+
+	for _, args := range []map[string]any{
+		{"same_name": "rename"},
+		{"retries": 21},
+		{"rate_limit_mibps": -1},
+		{"retry_interval_seconds": 601},
+		{"download_window": "9:00-10:00"},
+		{},
+	} {
+		bad := callTool(t, server, "set_download_policy", args)
+		if !bad.IsError {
+			t.Fatalf("invalid policy %v must be rejected: %#v", args, bad)
+		}
+	}
+	if len(fake.policyPatches) != 1 {
+		t.Fatalf("rejected policies reached the API: %#v", fake.policyPatches)
 	}
 }
