@@ -1,5 +1,5 @@
 appname=qas-console
-version=0.5.9
+version=0.6.0
 display_name=QAS 控制台
 desc=自托管夸克自动转存控制台（Go + React）。
 source=thirdparty
@@ -15,4 +15,4 @@ desktop_applaunchname=qas-console.main
 service_port=8710
 checkport=true
 ctl_stop=true
-changelog=修复运行日志弹窗在超长链接、长路径和异常错误信息等极端内容下超出窗口的问题：日志自动换行并保留原内容，窄屏和矮屏下高度自适应，标题与操作按钮不会被挤出，超长错误提示独立滚动。包含 0.5.8 安全修复：默认仅监听 IPv4，如需 IPv6 请在「设置 → 外部接入」显式开启并重启，开启前请阅读风险提示。
+changelog=新增追更任务：按片名/年份/季自动搜索网盘资源，对齐已有文件后只补齐缺失集并规范命名；默认关闭自动转存，可先预览再手动转存。新增配置备份与恢复：配置原子保存、内部全量/外置脱敏快照轮转、导出导入、空配置自动接回，升级和卸载前以包用户自动备份。下载加固：会话自动续签、全进程并发请求预算、全局限速与下载时段、重试间隔、同名保留 (N) 后缀、队列级空间预留。新增下歌吧搜索源与影视发现。MCP 新增 run_tasks 按稳定任务 ID 运行、list_backups/run_backup/set_download_policy，update_task 支持局部更新。安全：默认仅监听 IPv4，如需 IPv6 请在「设置 → 外部接入」显式开启并重启；修复运行日志弹窗在超长内容下溢出。
