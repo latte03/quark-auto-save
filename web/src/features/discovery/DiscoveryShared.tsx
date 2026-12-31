@@ -1,7 +1,15 @@
-import type { ReactNode } from "react";
+import { createContext, useContext, useId, type ReactNode } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
+import { motion, useReducedMotion } from "motion/react";
 import { Button } from "../../components/ui/button";
+import {
+  CHOICE_SCALE,
+  SPRING_LAYOUT,
+  SPRING_PRESS,
+} from "../../lib/ease";
 import { cn } from "../../lib/utils";
+
+const FilterRowContext = createContext<string | null>(null);
 
 export function FilterChip({
   active,
@@ -12,20 +20,36 @@ export function FilterChip({
   children: ReactNode;
   onClick: () => void;
 }) {
+  const rowId = useContext(FilterRowContext);
+  const reduce = useReducedMotion();
+
   return (
-    <button
+    <motion.button
       type="button"
       aria-pressed={active}
       onClick={onClick}
+      initial={{ transform: "scale(1)" }}
+      whileTap={{
+        transform: `scale(${reduce ? 1 : CHOICE_SCALE})`,
+      }}
+      transition={SPRING_PRESS}
       className={cn(
-        "h-7 shrink-0 whitespace-nowrap rounded-lg px-2.5 text-[12px] transition-colors",
+        "relative isolate h-7 shrink-0 whitespace-nowrap rounded-lg border border-transparent px-2.5 text-[12px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/35",
         active
-          ? "bg-brand-soft font-medium text-brand-ink"
-          : "text-muted-ink hover:bg-line-soft hover:text-ink",
+          ? "border-brand/20 font-medium text-brand-ink"
+          : "border-transparent text-muted-ink hover:bg-panel/70 hover:text-ink",
       )}
     >
-      {children}
-    </button>
+      {active && rowId ? (
+        <motion.span
+          aria-hidden="true"
+          layoutId={`filter-indicator-${rowId}`}
+          transition={reduce ? { duration: 0 } : SPRING_LAYOUT}
+          className="absolute inset-0 -z-10 rounded-lg border border-brand/20 bg-panel shadow-sm"
+        />
+      ) : null}
+      <span className="relative z-10 inline-flex items-center">{children}</span>
+    </motion.button>
   );
 }
 
@@ -36,13 +60,19 @@ export function FilterRow({
   label: string;
   children: ReactNode;
 }) {
+  const rowId = useId();
+
   return (
-    <div className="flex min-w-0 items-start gap-2">
-      <span className="mt-1.5 w-8 shrink-0 text-[12px] text-subtle">{label}</span>
-      <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        {children}
+    <FilterRowContext.Provider value={rowId}>
+      <div className="flex min-w-0 items-start gap-2">
+        <span className="mt-1.5 w-8 shrink-0 text-[12px] text-subtle">
+          {label}
+        </span>
+        <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {children}
+        </div>
       </div>
-    </div>
+    </FilterRowContext.Provider>
   );
 }
 

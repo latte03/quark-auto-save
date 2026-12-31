@@ -422,8 +422,7 @@ export default function App() {
             />
 
             <ScrollArea className="min-h-0 flex-1">
-              {/* 顶部悬浮工具条占用 8+48px，内容再留 12px 呼吸 */}
-              <div className="px-3 pt-[68px] pb-4 sm:px-4 lg:px-7 lg:pt-[76px] lg:pb-5">
+              <div className="px-3 pt-[72px] pb-4 sm:px-4 lg:px-7 lg:pt-[76px] lg:pb-5">
                 <div ref={contentRef} className="mx-auto w-full max-w-[1320px]">
                   <Suspense
                     fallback={
@@ -471,7 +470,11 @@ export default function App() {
                       />
                     ) : null}
 
-                    {page === "files" ? <FilesPage /> : null}
+                    {page === "files" ? (
+                      <FilesPage
+                        onOpenSettings={() => navigateHash("settings")}
+                      />
+                    ) : null}
 
                     {page === "search" ? (
                       <SearchPage

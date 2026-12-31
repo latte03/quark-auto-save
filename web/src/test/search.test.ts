@@ -11,6 +11,7 @@ import {
   cleanTaskName,
   filterNotices,
   filterValidResults,
+  searchViewPhase,
   seedFromResult,
   shareUrlWithPassword,
 } from "../features/search/model";
@@ -178,11 +179,70 @@ describe("搜索源缺失的引导态", () => {
         onOpenSettings: noop,
       }),
     );
-    expect(html).toContain("输入关键词开始搜索");
+    expect(html).not.toContain("输入关键词开始搜索");
+    expect(html).not.toContain("没有找到相关分享");
     expect(html).toMatch(/aria-pressed="true"[^<]*夸克/);
     expect(html).toMatch(/aria-pressed="true"[^<]*只显示有效链接/);
     // 未设置有效期筛选时不该显示「强制刷新」被选中。
     expect(html).toMatch(/aria-pressed="false"[^<]*强制刷新/);
+  });
+
+  it("初始态只展示发现区与重置按钮，不展示引导卡或空结果", () => {
+    const html = renderToStaticMarkup(
+      createElement(SearchPage, {
+        searchReady: true,
+        xiagebaEnabled: true,
+        onNewTask: noop,
+        onOpenSettings: noop,
+      }),
+    );
+    expect(html).not.toContain("输入关键词开始搜索");
+    expect(html).not.toContain("没有找到相关分享");
+    expect(html).toContain("影视发现");
+    expect(html).toContain("重置");
+  });
+
+  it("搜索提交后立即离开初始态，0 条结果仍停留在搜索完成态", () => {
+    expect(
+      searchViewPhase({
+        searching: true,
+        submitted: "沧元图",
+        error: "",
+        hits: [],
+      }),
+    ).toBe("searching");
+    expect(
+      searchViewPhase({
+        searching: false,
+        submitted: "沧元图",
+        error: "",
+        hits: [],
+      }),
+    ).toBe("empty");
+    expect(
+      searchViewPhase({
+        searching: false,
+        submitted: "沧元图",
+        error: "",
+        hits: [hit],
+      }),
+    ).toBe("results");
+    expect(
+      searchViewPhase({
+        searching: false,
+        submitted: "沧元图",
+        error: "上游超时",
+        hits: [],
+      }),
+    ).toBe("error");
+    expect(
+      searchViewPhase({
+        searching: false,
+        submitted: "",
+        error: "",
+        hits: [],
+      }),
+    ).toBe("idle");
   });
 
   it("盘搜在路由白名单里，刷新后能保持", () => {

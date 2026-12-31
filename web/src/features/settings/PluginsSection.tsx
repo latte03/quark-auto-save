@@ -1,14 +1,14 @@
 import { useState } from "react";
-import { ChevronDown, Loader2, Plug, Radar } from "lucide-react";
+import { Loader2, Plug, Radar } from "lucide-react";
 import { pluginDescriptions, pluginLabels } from "../../lib/mock";
 import type { PluginConfig } from "../../lib/types";
-import { cn } from "../../lib/utils";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { SwitchField } from "../../components/SwitchField";
 import { PluginNumberField, PluginTextField } from "../../components/PluginField";
 import { PageSection } from "../../components/PageSection";
 import { isSecret, pluginFieldLabels } from "./constants";
+import { SettingsAccordion } from "./SettingsAccordion";
 import { useSettingsSelector } from "./SettingsContext";
 
 function fieldLabel(key: string) {
@@ -120,59 +120,33 @@ export function PluginsSection() {
         {pluginNames.map((plugin) => {
           const open = openPlugin === plugin;
           const values = plugins[plugin] ?? {};
+          const connected = Boolean(pluginStatus[plugin]);
           return (
-            <div key={plugin}>
-              <button
-                type="button"
-                className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-line-soft/30"
-                onClick={() => setOpenPlugin(open ? null : plugin)}
-                aria-expanded={open}
-              >
-                <span
-                  className={cn(
-                    "grid h-7 w-7 shrink-0 place-items-center rounded-md",
-                    pluginStatus[plugin]
-                      ? "bg-ok-soft text-ok"
-                      : "bg-line-soft text-muted-ink",
-                  )}
-                >
-                  <Plug className="h-3.5 w-3.5" />
+            <SettingsAccordion
+              key={plugin}
+              title={pluginLabels[plugin] ?? plugin}
+              description={pluginDescriptions[plugin] ?? ""}
+              icon={Plug}
+              iconTone={connected ? "ok" : "neutral"}
+              status={{
+                label: connected ? "已连接" : "未配置",
+                tone: connected ? "ok" : "neutral",
+                dot: true,
+              }}
+              open={open}
+              onToggle={() => setOpenPlugin(open ? null : plugin)}
+            >
+              <PluginFields
+                plugin={plugin}
+                values={values}
+                onChange={(key, value) => updatePlugin(plugin, key, value)}
+              />
+              <div className="mt-2 flex items-center justify-between">
+                <span className="font-mono text-[12px] uppercase tracking-[0.08em] text-subtle">
+                  {plugin} · default_config
                 </span>
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-center gap-1.5">
-                    <span className="truncate text-[13px] font-medium text-ink">
-                      {pluginLabels[plugin] ?? plugin}
-                    </span>
-                  </span>
-                  <span className="mt-0.5 block truncate text-[12px] text-muted-ink">
-                    {pluginDescriptions[plugin] ?? ""}
-                  </span>
-                </span>
-                <Badge variant={pluginStatus[plugin] ? "ok" : "neutral"} dot>
-                  {pluginStatus[plugin] ? "已连接" : "未配置"}
-                </Badge>
-                <ChevronDown
-                  className={cn(
-                    "h-3.5 w-3.5 shrink-0 text-subtle transition-transform",
-                    open && "rotate-180",
-                  )}
-                />
-              </button>
-              {open ? (
-                <div className="bg-line-soft/30 px-4 py-3">
-                  <PluginFields
-                    plugin={plugin}
-                    values={values}
-                    onChange={(key, value) => updatePlugin(plugin, key, value)}
-                  />
-                  <div className="mt-2 flex items-center justify-between">
-                    <span className="font-mono text-[12px] uppercase tracking-[0.08em] text-subtle">
-                      {plugin} · default_config
-                    </span>
-                  </div>
-                </div>
-              ) : null}
-            </div>
+              </div>
+            </SettingsAccordion>
           );
         })}
       </div>

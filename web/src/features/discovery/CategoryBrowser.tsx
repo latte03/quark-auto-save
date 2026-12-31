@@ -55,20 +55,20 @@ export function CategoryBrowser({
   return (
     <div className="space-y-2">
       {error ? <ErrorNotice message={error} onRetry={retry} /> : null}
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-x-5 gap-y-7 sm:grid-cols-2 lg:grid-cols-3">
         {categories.map((category) => {
           const latest = category.latest ?? [];
           return (
             <section
               key={String(category.id)}
-              className="min-w-0 rounded-xl border border-line bg-line-soft/30 p-3"
+              className="min-w-0"
             >
               <div className="mb-2 flex items-center justify-between gap-2">
                 <h3 className="truncate text-[13px] font-medium text-ink">
                   {category.name}
                 </h3>
                 {latest.length > 0 ? (
-                  <span className="shrink-0 font-mono text-[11px] text-subtle">
+                  <span className="shrink-0 rounded-md bg-line-soft px-1.5 py-0.5 font-mono text-[10px] text-subtle">
                     {latest.length} 条
                   </span>
                 ) : null}
@@ -80,7 +80,7 @@ export function CategoryBrowser({
                       key={item.id}
                       type="button"
                       onClick={() => onSearch(item.title)}
-                      className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[12px] text-muted-ink transition-colors hover:bg-panel hover:text-brand-ink"
+                      className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[12px] text-muted-ink transition-colors hover:bg-panel hover:text-brand-ink"
                       title={item.title}
                     >
                       <Search className="h-3 w-3 shrink-0 text-subtle" />

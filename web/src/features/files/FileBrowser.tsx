@@ -64,8 +64,10 @@ function saveViewMode(mode: ViewMode) {
 
 export function FileBrowser({
   cache: sharedCache,
+  onOpenSettings,
 }: {
   cache?: DirectoryCache;
+  onOpenSettings?: () => void;
 } = {}) {
   const notify = useToast();
   const ownedCache = useDirectoryCache();
@@ -104,6 +106,8 @@ export function FileBrowser({
       }),
     [dir.entries],
   );
+  const missingCookie =
+    Boolean(dir.error) && /未配置\s*Cookie/i.test(dir.error);
 
   const segments = useMemo(
     () => (path === "/" ? [] : path.slice(1).split("/")),
@@ -245,6 +249,7 @@ export function FileBrowser({
           <Button
             variant="secondary"
             size="sm"
+            disabled={Boolean(dir.error)}
             onClick={() => actions.openMkdir(path)}
           >
             <FolderPlus className="h-3.5 w-3.5" />
@@ -270,13 +275,19 @@ export function FileBrowser({
           title="无法读取这个目录"
           description={dir.error}
           action={
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void cache.refresh(path)}
-            >
-              重试
-            </Button>
+            missingCookie && onOpenSettings ? (
+              <Button size="sm" onClick={onOpenSettings}>
+                前往设置
+              </Button>
+            ) : (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void cache.refresh(path)}
+              >
+                重试
+              </Button>
+            )
           }
         />
       ) : dir.updatedAt === 0 && sorted.length === 0 ? (

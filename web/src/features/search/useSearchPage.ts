@@ -142,6 +142,7 @@ export function useSearchPage(searchReady: boolean) {
     (rawKeyword: string, nextFilters: SearchFilters) => {
       const word = rawKeyword.trim();
       if (!searchReady || !word) {
+        setSubmitted("");
         reset();
         return;
       }
@@ -201,6 +202,12 @@ export function useSearchPage(searchReady: boolean) {
     [],
   );
 
+  /** 重置盘搜页：作废在途请求，并退回尚未提交搜索的初始态。 */
+  const resetSearch = useCallback(() => {
+    setSubmitted("");
+    reset();
+  }, [reset]);
+
   const notices = filterNotices({
     onlyValid: filters.onlyValid,
     serverFiltered: runner.filtered,
@@ -220,6 +227,7 @@ export function useSearchPage(searchReady: boolean) {
     setPlugins,
     submit,
     ...runner,
+    reset: resetSearch,
     notices,
   };
 }

@@ -3,6 +3,7 @@ import { Link2 } from "lucide-react";
 import type { SearchResult } from "../../lib/types";
 import { cn } from "../../lib/utils";
 import { Badge } from "../../components/ui/badge";
+import { Disclosure } from "../../components/ui/disclosure";
 import { needsSearchResolution, resultBadges } from "./model";
 
 type ResultCardProps = {
@@ -17,6 +18,8 @@ type ResultCardProps = {
   actions?: ReactNode;
   /** 就地展开的内容（探查摘要、校验结果）。 */
   expanded?: ReactNode;
+  /** 就地展开区域的显示状态；关闭时保留内容以获得连续折叠动画。 */
+  expandedOpen?: boolean;
   /** 摘要行右侧信息，例如弹窗里的文件数。 */
   trailing?: ReactNode;
   className?: string;
@@ -47,6 +50,7 @@ export function ResultCard({
   variant = "card",
   actions,
   expanded,
+  expandedOpen = true,
   trailing,
   className,
 }: ResultCardProps) {
@@ -121,7 +125,14 @@ export function ResultCard({
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">{actions}</div>
       ) : null}
 
-      {expanded}
+      {expanded ? (
+        <Disclosure
+          open={expandedOpen}
+          label={`${hit.taskname || "分享"}详细信息`}
+        >
+          {expanded}
+        </Disclosure>
+      ) : null}
     </article>
   );
 }

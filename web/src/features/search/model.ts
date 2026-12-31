@@ -48,6 +48,30 @@ export type BadgeTone = "neutral" | "info" | "ok" | "warn" | "danger";
 
 export type ResultBadge = { key: string; label: string; tone: BadgeTone };
 
+export type SearchViewPhase =
+  | "idle"
+  | "searching"
+  | "error"
+  | "empty"
+  | "results";
+
+/**
+ * 盘搜页只由一套阶段驱动内容显隐：提交搜索后立即离开 idle，因此发现区
+ * 不需要等请求返回；请求成功但 0 条则进入 empty，而不是退回初始态。
+ */
+export function searchViewPhase(input: {
+  searching: boolean;
+  submitted: string;
+  error: string;
+  hits: unknown[];
+}): SearchViewPhase {
+  if (input.searching) return "searching";
+  if (!input.submitted.trim()) return "idle";
+  if (input.error) return "error";
+  if (input.hits.length === 0) return "empty";
+  return "results";
+}
+
 export function diskTypeLabel(diskType?: string): string {
   if (!diskType) return "";
   return diskTypeLabels[diskType] ?? diskType;

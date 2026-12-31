@@ -2,7 +2,11 @@ import { PageHeader } from "../components/PageHeader";
 import { DownloadQueue } from "./files/DownloadQueue";
 import { FileBrowser } from "./files/FileBrowser";
 
-export function FilesPage() {
+export function FilesPage({
+  onOpenSettings,
+}: {
+  onOpenSettings: () => void;
+}) {
   return (
     <div className="space-y-4">
       <PageHeader
@@ -10,7 +14,7 @@ export function FilesPage() {
         description="夸克网盘目录与本地下载队列。"
       />
       <DownloadQueue />
-      <FileBrowser />
+      <FileBrowser onOpenSettings={onOpenSettings} />
     </div>
   );
 }

@@ -175,6 +175,7 @@ export function TasksPage({
   }, [tasks]);
 
   const visibleTotal = filter === "archived" ? counts.archived : counts.all;
+  const hasFilters = filter !== "all" || query.trim() !== "";
 
   return (
     <div className="space-y-4">
@@ -250,23 +251,46 @@ export function TasksPage({
         </div>
 
         {filtered.length === 0 ? (
-          <EmptyState
-            icon={ListFilter}
-            title="没有匹配的任务"
-            description="换一个筛选条件，或清除搜索关键词。"
-            action={
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  setFilter("all");
-                  onQueryChange("");
-                }}
-              >
-                清除筛选
-              </Button>
-            }
-          />
+          tasks.length === 0 ? (
+            <EmptyState
+              icon={ListFilter}
+              title="还没有任务"
+              description="点击右上角「新增任务」，创建第一个追更或一次性任务。"
+            />
+          ) : !hasFilters && counts.archived > 0 ? (
+            <EmptyState
+              icon={ListFilter}
+              title="没有进行中的任务"
+              description="当前任务都已归档，可以切换到「已归档」查看和恢复。"
+              action={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setFilter("archived")}
+                >
+                  查看已归档
+                </Button>
+              }
+            />
+          ) : (
+            <EmptyState
+              icon={ListFilter}
+              title="没有匹配的任务"
+              description="换一个筛选条件，或清除搜索关键词。"
+              action={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setFilter("all");
+                    onQueryChange("");
+                  }}
+                >
+                  清除筛选
+                </Button>
+              }
+            />
+          )
         ) : (
           <TaskTable
             tasks={filtered}

@@ -220,8 +220,9 @@ export function DoubanBrowser({
         <div className="flex justify-center pt-1">
           <Button
             type="button"
-            variant="secondary"
+            variant="ghost"
             size="sm"
+            className="text-muted-ink"
             disabled={loadingList}
             onClick={loadMore}
           >

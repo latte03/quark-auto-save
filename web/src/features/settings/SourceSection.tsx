@@ -1,5 +1,12 @@
 import { useEffect, useId, useState } from "react";
-import { Loader2, Radar, Search } from "lucide-react";
+import {
+  Cloud,
+  Globe2,
+  Loader2,
+  Radar,
+  Search,
+  type LucideIcon,
+} from "lucide-react";
 import { searchShares } from "../../lib/api";
 import type { PansouEmbeddedConfig } from "../../lib/types";
 import { Button } from "../../components/ui/button";
@@ -12,7 +19,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../../components/ui/select";
-import { SwitchField } from "../../components/SwitchField";
+import { Switch } from "../../components/ui/switch";
 import { PageSection } from "../../components/PageSection";
 import { useToast } from "../../components/ToastProvider";
 import {
@@ -30,8 +37,54 @@ import {
   type EmbeddedNumberKey,
 } from "./pansouConfig";
 import { PansouPluginsField } from "./PansouPluginsField";
+import { SettingsAccordion } from "./SettingsAccordion";
 import { useAsyncAction } from "./useAsyncAction";
 import { useSettingsSelector } from "./SettingsContext";
+
+type SourceKey = "cloudsaver" | "pansou" | "xiageba";
+
+function SourcePanel({
+  label,
+  description,
+  icon: Icon,
+  enabled,
+  open,
+  onToggle,
+  onEnabledChange,
+  children,
+}: {
+  label: string;
+  description: string;
+  icon: LucideIcon;
+  enabled: boolean;
+  open: boolean;
+  onToggle: () => void;
+  onEnabledChange: (checked: boolean) => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <SettingsAccordion
+      title={label}
+      description={description}
+      icon={Icon}
+      status={{
+        label: enabled ? "已启用" : "未启用",
+        tone: enabled ? "info" : "neutral",
+      }}
+      open={open}
+      onToggle={onToggle}
+      trailing={
+        <Switch
+          aria-label={`启用${label}`}
+          checked={enabled}
+          onCheckedChange={onEnabledChange}
+        />
+      }
+    >
+      {children}
+    </SettingsAccordion>
+  );
+}
 
 /** 服务端可能把提示下发成数组，也可能只给一条字符串。 */
 function pansouNotices(value: string[] | string | undefined): string[] {
@@ -185,6 +238,12 @@ export function SourceSection() {
     enable: false,
     server: "https://so.liumingye.cn",
   };
+  const [openSource, setOpenSource] = useState<SourceKey | null>(() => {
+    if (source.cloudsaver.enable) return "cloudsaver";
+    if (source.pansou.enable) return "pansou";
+    if (xiageba.enable) return "xiageba";
+    return "cloudsaver";
+  });
   // mode/embedded 可能落在 source.pansou（今天）或 search.pansou（task-13 契约）：
   // readPansou 负责挑一处读，writePansou 写回同一处，老后端不会丢字段。
   const shelf = readPansou({ source });
@@ -247,6 +306,10 @@ export function SourceSection() {
       }
     });
 
+  const toggleSource = (key: SourceKey) => {
+    setOpenSource((current) => (current === key ? null : key));
+  };
+
   return (
     <PageSection
       id="settings-source"
@@ -283,173 +346,185 @@ export function SourceSection() {
         </div>
       }
     >
-      <div className="space-y-4">
+      <div className="space-y-3">
         {searchNote ? (
           <div className="rounded-md bg-line-soft/50 px-3 py-2 text-[12px] text-muted-ink">
             {searchNote}
           </div>
         ) : null}
-        <div className="rounded-md bg-line-soft/50 px-3 py-2.5">
-          <SwitchField
+        <div className="divide-y divide-line/80 border-y border-line/80">
+          <SourcePanel
             label="CloudSaver"
             description="需要服务器地址与账号；token 失效时自动重新登录。"
-            checked={source.cloudsaver.enable}
-            onCheckedChange={(checked) =>
+            icon={Cloud}
+            enabled={source.cloudsaver.enable}
+            open={openSource === "cloudsaver"}
+            onToggle={() => toggleSource("cloudsaver")}
+            onEnabledChange={(checked) =>
               updateSource("cloudsaver", "enable", checked)
             }
-          />
-          <div className="grid gap-2 md:grid-cols-2">
-            <SourceTextField
-              label="服务器"
-              mono
-              value={source.cloudsaver.server}
-              onChange={(next) => updateSource("cloudsaver", "server", next)}
-            />
-            <SourceTextField
-              label="用户名"
-              value={source.cloudsaver.username}
-              onChange={(next) => updateSource("cloudsaver", "username", next)}
-            />
-            <SourceTextField
-              label="密码"
-              secret
-              value={source.cloudsaver.password}
-              onChange={(next) => updateSource("cloudsaver", "password", next)}
-            />
-            <SourceTextField
-              label="Token"
-              secret
-              value={source.cloudsaver.token}
-              onChange={(next) => updateSource("cloudsaver", "token", next)}
-            />
-          </div>
-        </div>
-        <div className="rounded-md bg-line-soft/50 px-3 py-2.5">
-          <SwitchField
+          >
+            <div className="grid gap-2 md:grid-cols-2">
+              <SourceTextField
+                label="服务器"
+                mono
+                value={source.cloudsaver.server}
+                onChange={(next) => updateSource("cloudsaver", "server", next)}
+              />
+              <SourceTextField
+                label="用户名"
+                value={source.cloudsaver.username}
+                onChange={(next) => updateSource("cloudsaver", "username", next)}
+              />
+              <SourceTextField
+                label="密码"
+                secret
+                value={source.cloudsaver.password}
+                onChange={(next) => updateSource("cloudsaver", "password", next)}
+              />
+              <SourceTextField
+                label="Token"
+                secret
+                value={source.cloudsaver.token}
+                onChange={(next) => updateSource("cloudsaver", "token", next)}
+              />
+            </div>
+          </SourcePanel>
+
+          <SourcePanel
             label="PanSou"
             description="按关键词返回夸克网盘分享；内置模式省掉独立服务，远程模式沿用现有 HTTP 适配器。"
-            checked={source.pansou.enable}
-            onCheckedChange={(checked) =>
+            icon={Radar}
+            enabled={source.pansou.enable}
+            open={openSource === "pansou"}
+            onToggle={() => toggleSource("pansou")}
+            onEnabledChange={(checked) =>
               updateSource("pansou", "enable", checked)
             }
-          />
-          <div className="grid gap-2 md:grid-cols-2">
-            <SourceTextField
-              label="服务器"
-              mono
-              value={source.pansou.server}
-              onChange={(next) => updateSource("pansou", "server", next)}
-            />
-            <Field>
-              <FieldLabel htmlFor={modeId}>运行模式</FieldLabel>
-              <Select
-                value={mode}
-                items={PANSOU_MODE_OPTIONS}
-                onValueChange={commitMode}
-              >
-                <SelectTrigger id={modeId} className="h-8" aria-label="PanSou 运行模式">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {PANSOU_MODE_OPTIONS.map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
-                      {option.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-          </div>
-          <p className="mt-1 text-[12px] leading-4 text-muted-ink">
-            {modeOption.hint}
-          </p>
+          >
+            <div className="grid gap-2 md:grid-cols-2">
+              <SourceTextField
+                label="服务器"
+                mono
+                value={source.pansou.server}
+                onChange={(next) => updateSource("pansou", "server", next)}
+              />
+              <Field>
+                <FieldLabel htmlFor={modeId}>运行模式</FieldLabel>
+                <Select
+                  value={mode}
+                  items={PANSOU_MODE_OPTIONS}
+                  onValueChange={commitMode}
+                >
+                  <SelectTrigger
+                    id={modeId}
+                    className="h-8"
+                    aria-label="PanSou 运行模式"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {PANSOU_MODE_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+            </div>
+            <p className="mt-1 text-[12px] leading-4 text-muted-ink">
+              {modeOption.hint}
+            </p>
 
-          {mode === "remote" ? (
-            <div className="mt-2 rounded border border-line bg-panel px-2.5 py-2">
-              <div className="text-[12px] font-medium text-ink">远程实例</div>
-              {servers.length > 0 ? (
-                <div className="mt-1 flex flex-wrap gap-1">
-                  {servers.map((server) => (
-                    <span
-                      key={server}
-                      className="rounded bg-line-soft px-1.5 py-0.5 font-mono text-[11px] text-muted-ink"
-                    >
-                      {server}
-                    </span>
+            {mode === "remote" ? (
+              <div className="mt-2 rounded-md border border-line bg-line-soft/35 px-2.5 py-2">
+                <div className="text-[12px] font-medium text-ink">远程实例</div>
+                {servers.length > 0 ? (
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {servers.map((server) => (
+                      <span
+                        key={server}
+                        className="rounded bg-panel px-1.5 py-0.5 font-mono text-[11px] text-muted-ink"
+                      >
+                        {server}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="mt-1 text-[12px] leading-4 text-muted-ink">
+                    没有配置多实例：只使用上面的服务器地址。
+                  </p>
+                )}
+                <p className="mt-1 text-[12px] leading-4 text-subtle">
+                  只用这些远程实例，不会启用内置 pansou；按顺序尝试，服务器地址视为第一个实例。
+                </p>
+              </div>
+            ) : (
+              <div className="mt-2 space-y-2 rounded-md border border-line bg-panel/70 px-2.5 py-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[12px] font-medium text-ink">内置参数</span>
+                  <span className="text-[12px] text-subtle">留空＝用服务端默认档</span>
+                </div>
+                <p className="text-[12px] leading-4 text-warn">
+                  {EMBEDDED_RESTART_HINT}
+                </p>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {EMBEDDED_FIELDS.map((field) => (
+                    <PansouNumberField
+                      key={field.key}
+                      field={field}
+                      value={embedded[field.key]}
+                      onCommit={(value) => commitEmbedded(field.key, value)}
+                    />
                   ))}
                 </div>
-              ) : (
-                <p className="mt-1 text-[12px] leading-4 text-muted-ink">
-                  没有配置多实例：只使用上面的服务器地址。
-                </p>
-              )}
-              <p className="mt-1 text-[12px] leading-4 text-subtle">
-                只用这些远程实例，不会启用内置 pansou；按顺序尝试，服务器地址视为第一个实例。
-              </p>
-            </div>
-          ) : (
-            <div className="mt-2 space-y-2 rounded border border-line bg-panel px-2.5 py-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[12px] font-medium text-ink">内置参数</span>
-                <span className="text-[12px] text-subtle">留空＝用服务端默认档</span>
+                <PansouChannelsField
+                  channels={embedded.channels}
+                  onCommit={commitChannels}
+                />
+                <PansouPluginsField
+                  catalog={pluginsCatalog}
+                  configured={embedded.plugins}
+                  missing={pansouHealth.health?.embedded?.missing}
+                  onCommit={commitPlugins}
+                />
               </div>
-              <p className="text-[12px] leading-4 text-warn">
-                {EMBEDDED_RESTART_HINT}
-              </p>
-              <div className="grid gap-2 sm:grid-cols-2">
-                {EMBEDDED_FIELDS.map((field) => (
-                  <PansouNumberField
-                    key={field.key}
-                    field={field}
-                    value={embedded[field.key]}
-                    onCommit={(value) => commitEmbedded(field.key, value)}
-                  />
+            )}
+
+            {notices.length > 0 ? (
+              <div className="mt-2 space-y-1 rounded-md border border-line bg-panel/70 px-2.5 py-1.5 text-[12px] text-muted-ink">
+                {notices.map((notice, index) => (
+                  <div key={`${index}-${notice}`}>{notice}</div>
                 ))}
               </div>
-              <PansouChannelsField
-                channels={embedded.channels}
-                onCommit={commitChannels}
-              />
-              <PansouPluginsField
-                catalog={pluginsCatalog}
-                configured={embedded.plugins}
-                missing={pansouHealth.health?.embedded?.missing}
-                onCommit={commitPlugins}
-              />
-            </div>
-          )}
+            ) : null}
+          </SourcePanel>
 
-          {notices.length > 0 ? (
-            <div className="mt-2 space-y-1 rounded border border-line bg-panel px-2.5 py-1.5 text-[12px] text-muted-ink">
-              {notices.map((notice, index) => (
-                <div key={`${index}-${notice}`}>{notice}</div>
-              ))}
-            </div>
-          ) : null}
-        </div>
-        <div className="rounded-md bg-line-soft/50 px-3 py-2.5">
-          <SwitchField
+          <SourcePanel
             label="下歌吧"
             description="第三方网盘资源搜索引擎；默认关闭，启用后参与盘搜聚合。"
-            checked={xiageba.enable}
-            onCheckedChange={(checked) =>
+            icon={Globe2}
+            enabled={xiageba.enable}
+            open={openSource === "xiageba"}
+            onToggle={() => toggleSource("xiageba")}
+            onEnabledChange={(checked) =>
               updateSource("xiageba", "enable", checked)
             }
-          />
-          <div className="grid gap-2 md:grid-cols-2">
+          >
             <SourceTextField
               label="站点地址"
               mono
               value={xiageba.server}
               onChange={(next) => updateSource("xiageba", "server", next)}
             />
-            <div className="self-end rounded border border-warn/30 bg-warn-soft px-2.5 py-2 text-[12px] leading-5 text-warn">
+            <div className="mt-3 rounded-md border border-warn/30 bg-warn-soft px-3 py-2 text-[12px] leading-5 text-warn">
               搜索约 30 次/分钟、获取链接约 15 次/分钟；仅建议个人低频使用，关键词会发送给该第三方站点。
             </div>
-          </div>
-          <p className="mt-1 text-[12px] leading-4 text-muted-ink">
-            搜索结果先显示候选，点击复制、探查、校验或新建任务时才会换取真实链接。七种网盘均可搜索与复制，任务操作仅开放夸克。
-          </p>
+            <p className="mt-2 text-[12px] leading-4 text-muted-ink">
+              搜索结果先显示候选，点击复制、探查、校验或新建任务时才会换取真实链接。七种网盘均可搜索与复制，任务操作仅开放夸克。
+            </p>
+          </SourcePanel>
         </div>
       </div>
     </PageSection>

@@ -25,7 +25,7 @@ export function Topbar({
   onOpenLog,
 }: TopbarProps) {
   return (
-    <header className="absolute top-2 left-2 right-2 z-20 flex h-12 items-center gap-2 rounded-xl border border-line bg-panel/85 px-3 shadow-panel backdrop-blur-md supports-backdrop-filter:bg-panel/75">
+    <header className="absolute inset-x-0 top-0 z-20 flex h-14 items-center gap-2 border-b border-line bg-canvas/80 px-3 backdrop-blur-md supports-backdrop-filter:bg-canvas/65 sm:px-4 lg:px-7">
       <SidebarTrigger
         aria-label="切换侧边栏"
         title="切换侧边栏"

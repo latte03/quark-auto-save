@@ -4,20 +4,24 @@ import {
   Copy,
   Loader2,
   Plus,
+  RotateCcw,
   Search,
   SearchX,
   ShieldCheck,
   Telescope,
 } from "lucide-react";
+import { motion, useReducedMotion } from "motion/react";
 import type { LinkState, SearchResult, TaskSeed } from "../lib/types";
 import { checkLinks, shareSummary, type ShareSummary } from "../lib/api";
 import { canCopyText } from "../lib/clipboard";
+import { CHOICE_SCALE, SPRING_PRESS } from "../lib/ease";
 import { cn } from "../lib/utils";
 import { formatBytes } from "../lib/mock";
 import { AlertStrip } from "../components/AlertStrip";
 import { EmptyState } from "../components/EmptyState";
 import { PageHeader } from "../components/PageHeader";
 import { Button } from "../components/ui/button";
+import { Disclosure } from "../components/ui/disclosure";
 import { Input } from "../components/ui/input";
 import { Skeleton } from "../components/ui/skeleton";
 import { useToast } from "../components/ToastProvider";
@@ -28,6 +32,7 @@ import {
   diskTypeLabel,
   diskTypeOptions,
   searchResultKey,
+  searchViewPhase,
   seedFromResult,
   shareUrlWithPassword,
   supportsQuarkTaskActions,
@@ -77,11 +82,18 @@ function FilterChip({
   onClick: () => void;
   children: React.ReactNode;
 }) {
+  const reduce = useReducedMotion();
+
   return (
-    <button
+    <motion.button
       type="button"
       aria-pressed={active}
       onClick={onClick}
+      initial={{ transform: "scale(1)" }}
+      whileTap={{
+        transform: `scale(${reduce ? 1 : CHOICE_SCALE})`,
+      }}
+      transition={SPRING_PRESS}
       className={cn(
         "flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] transition-[background-color,color] duration-150 ease-out",
         active
@@ -90,7 +102,7 @@ function FilterChip({
       )}
     >
       {children}
-    </button>
+    </motion.button>
   );
 }
 
@@ -103,9 +115,11 @@ type KeywordSeed = {
 function SearchForm({
   search,
   keywordSeed,
+  onReset,
 }: {
   search: SearchPageState;
   keywordSeed: KeywordSeed | null;
+  onReset: () => void;
 }) {
   const [keyword, setKeyword] = useState("");
   const [advanced, setAdvanced] = useState(false);
@@ -145,6 +159,19 @@ function SearchForm({
               <Search className="h-3.5 w-3.5" />
             )}
             搜索
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={
+              !keyword.trim() && !search.submitted && !search.searching
+            }
+            title="清空关键词和搜索结果，返回未搜索状态"
+            onClick={onReset}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            重置
           </Button>
         </div>
 
@@ -191,13 +218,18 @@ function SearchForm({
             size="sm"
             className="ml-auto text-muted-ink"
             aria-expanded={advanced}
+            aria-controls="search-advanced-panel"
             onClick={() => setAdvanced((value) => !value)}
           >
             {advanced ? "收起高级" : "高级"}
           </Button>
         </div>
 
-        {advanced ? (
+        <Disclosure
+          open={advanced}
+          id="search-advanced-panel"
+          label="高级搜索选项"
+        >
           <div className="grid gap-2 rounded-md bg-line-soft/40 p-2 sm:grid-cols-2">
             <label className="flex items-center gap-2 text-[12px] text-muted-ink">
               <span className="shrink-0">频道</span>
@@ -224,7 +256,7 @@ function SearchForm({
               网盘筛选参与聚合，不受频道与插件限制。
             </p>
           </div>
-        ) : null}
+        </Disclosure>
       </form>
     </section>
   );
@@ -509,7 +541,8 @@ function ResultItem({
           ) : null}
         </>
       }
-      expanded={probe?.open ? <ProbePanel probe={probe} /> : null}
+      expanded={probe ? <ProbePanel probe={probe} /> : null}
+      expandedOpen={probe?.open ?? false}
     />
   );
 }
@@ -578,6 +611,13 @@ export function SearchPage({
     },
     [search.submit],
   );
+  const handleReset = useCallback(() => {
+    setKeywordSeed((previous) => ({
+      keyword: "",
+      nonce: (previous?.nonce ?? 0) + 1,
+    }));
+    search.reset();
+  }, [search.reset]);
 
   if (!searchReady) {
     return (
@@ -591,6 +631,8 @@ export function SearchPage({
     );
   }
 
+  const phase = searchViewPhase(search);
+
   return (
     <div className="space-y-4">
       <PageHeader
@@ -598,7 +640,11 @@ export function SearchPage({
         description="手动搜索网盘分享，挑到合适的直接建任务；建任务仍走任务页同一个面板。"
       />
 
-      <SearchForm search={search} keywordSeed={keywordSeed} />
+      <SearchForm
+        search={search}
+        keywordSeed={keywordSeed}
+        onReset={handleReset}
+      />
 
       {/* 过滤提示与结果条数分开：0 结果时也要说清是「没搜到」还是「被过滤了」。 */}
       {!search.searching &&
@@ -616,7 +662,7 @@ export function SearchPage({
         />
       ) : null}
 
-      {search.searching ? (
+      {phase === "searching" ? (
         <div className="space-y-2">
           {[0, 1, 2].map((index) => (
             <Skeleton key={index} className="h-[92px] w-full rounded-panel" />
@@ -624,7 +670,7 @@ export function SearchPage({
         </div>
       ) : null}
 
-      {!search.searching && search.error ? (
+      {phase === "error" ? (
         <AlertStrip
           tone="danger"
           title="搜索失败"
@@ -634,7 +680,7 @@ export function SearchPage({
         />
       ) : null}
 
-      {!search.searching && !search.error && search.submitted && search.hits.length === 0 ? (
+      {phase === "empty" ? (
         <section className="overflow-hidden rounded-panel bg-panel shadow-panel">
           <EmptyState
             icon={SearchX}
@@ -659,17 +705,7 @@ export function SearchPage({
         </section>
       ) : null}
 
-      {!search.searching && !search.submitted ? (
-        <section className="overflow-hidden rounded-panel bg-panel shadow-panel">
-          <EmptyState
-            icon={Search}
-            title="输入关键词开始搜索"
-            description="盘搜只是入口：搜到结果后点「新建任务」，打开的仍是任务页那个面板，只有链接与任务名会被预填。"
-          />
-        </section>
-      ) : null}
-
-      {!search.searching && search.hits.length > 0 ? (
+      {phase === "results" ? (
         <ResultList
           hits={search.hits}
           submitted={search.submitted}
@@ -677,10 +713,12 @@ export function SearchPage({
         />
       ) : null}
 
-      <DiscoverySection
-        enabled={xiagebaEnabled}
-        onSearch={handleDiscoverySearch}
-      />
+      {phase === "idle" ? (
+        <DiscoverySection
+          enabled={xiagebaEnabled}
+          onSearch={handleDiscoverySearch}
+        />
+      ) : null}
 
       <footer className="flex flex-col gap-1 pb-2 font-mono text-[12px] text-subtle sm:flex-row sm:items-center sm:justify-between">
         <span>

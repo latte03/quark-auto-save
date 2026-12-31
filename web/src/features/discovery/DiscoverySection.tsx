@@ -5,6 +5,8 @@ import {
   Flame,
   FolderKanban,
 } from "lucide-react";
+import { motion, useReducedMotion } from "motion/react";
+import { SPRING_LAYOUT } from "../../lib/ease";
 import { cn } from "../../lib/utils";
 import { BangumiBrowser } from "./BangumiBrowser";
 import { CategoryBrowser } from "./CategoryBrowser";
@@ -30,6 +32,7 @@ export function DiscoverySection({
   const [visited, setVisited] = useState<Set<DiscoveryTab>>(
     () => new Set(["douban"]),
   );
+  const reduce = useReducedMotion();
 
   if (!enabled) return null;
 
@@ -44,10 +47,7 @@ export function DiscoverySection({
   };
 
   return (
-    <section
-      aria-labelledby="discovery-title"
-      className="overflow-hidden rounded-panel bg-panel shadow-panel"
-    >
+    <section aria-labelledby="discovery-title">
       <div className="border-b border-line px-3 py-3">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
@@ -87,13 +87,21 @@ export function DiscoverySection({
                 aria-controls={`discovery-panel-${tab.value}`}
                 onClick={() => selectTab(tab.value)}
                 className={cn(
-                  "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[12px] transition-colors",
+                  "relative isolate inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-transparent px-2.5 text-[12px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/35",
                   selected
-                    ? "bg-brand-soft font-medium text-brand-ink"
-                    : "text-muted-ink hover:bg-line-soft hover:text-ink",
+                    ? "border-brand/20 font-medium text-brand-ink"
+                    : "border-transparent text-muted-ink hover:bg-panel/70 hover:text-ink",
                 )}
               >
-                <Icon className="h-3.5 w-3.5" />
+                {selected ? (
+                  <motion.span
+                    aria-hidden="true"
+                    layoutId="discovery-tab-indicator"
+                    transition={reduce ? { duration: 0 } : SPRING_LAYOUT}
+                    className="absolute inset-0 -z-10 rounded-lg border border-brand/20 bg-panel shadow-sm"
+                  />
+                ) : null}
+                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                 {tab.label}
               </button>
             );

@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { Film, Loader2 } from "lucide-react";
+import { motion, useReducedMotion } from "motion/react";
+import { CHOICE_SCALE, SPRING_PRESS } from "../../lib/ease";
 import { cn } from "../../lib/utils";
 import { scoreText } from "./model";
 
@@ -21,15 +23,21 @@ export function PosterCard({
   loading = false,
 }: PosterCardProps) {
   const [imageFailed, setImageFailed] = useState(false);
+  const reduce = useReducedMotion();
   const scoreValue = scoreText(score);
   const showImage = Boolean(image) && !imageFailed;
 
   return (
-    <button
+    <motion.button
       type="button"
       onClick={onSelect}
       disabled={loading}
-      className="group relative min-w-0 overflow-hidden rounded-xl border border-line bg-panel text-left shadow-sm transition duration-200 hover:-translate-y-0.5 hover:border-brand/45 hover:shadow-panel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40 disabled:pointer-events-none disabled:opacity-70"
+      initial={{ transform: "scale(1)" }}
+      whileTap={{
+        transform: `scale(${reduce ? 1 : CHOICE_SCALE})`,
+      }}
+      transition={SPRING_PRESS}
+      className="group relative min-w-0 overflow-hidden rounded-xl border border-line bg-panel text-left shadow-sm transition-[translate,border-color,box-shadow] duration-200 ease-out hover:-translate-y-0.5 hover:border-brand/45 hover:shadow-panel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40 disabled:pointer-events-none disabled:opacity-70"
     >
       <div className="aspect-[2/3] overflow-hidden bg-line-soft">
         {showImage ? (
@@ -39,7 +47,7 @@ export function PosterCard({
             loading="lazy"
             decoding="async"
             onError={() => setImageFailed(true)}
-            className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
+            className="h-full w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.04] group-focus-visible:scale-[1.04] motion-reduce:transform-none motion-reduce:transition-none"
           />
         ) : (
           <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-subtle">
@@ -76,6 +84,6 @@ export function PosterCard({
           <Loader2 className="h-5 w-5 animate-spin" />
         </span>
       ) : null}
-    </button>
+    </motion.button>
   );
 }
