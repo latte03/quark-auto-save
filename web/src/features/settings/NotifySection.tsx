@@ -16,10 +16,14 @@ import { useToast } from "../../components/ToastProvider";
 import { isSecret, pushLabels } from "./constants";
 import {
   applyEvents,
+  applyDigestInterval,
   canUncheckEvent,
   channelEntries,
+  DIGEST_INTERVAL_KEY,
+  DIGEST_INTERVALS,
   EVENTS_KEY,
   NOTIFY_EVENTS,
+  selectedDigestInterval,
   selectedEvents,
 } from "./notifyEvents";
 import { useAsyncAction } from "./useAsyncAction";
@@ -37,6 +41,9 @@ export function NotifySection() {
   // events 不是推送渠道：渠道列表单独算，事件订阅单独一块控件。
   const channels = channelEntries(pushConfig);
   const events = selectedEvents(pushConfig[EVENTS_KEY]);
+  const digestInterval = selectedDigestInterval(
+    pushConfig[DIGEST_INTERVAL_KEY],
+  );
   const allEventsOn = events.length === NOTIFY_EVENTS.length;
 
   const toggleEvent = (key: string) => {
@@ -75,7 +82,7 @@ export function NotifySection() {
       id="settings-notify"
       className="overflow-visible"
       title="通知"
-      description="任务结束、签到结果与失效提醒统一汇总；支持多渠道并行推送，并按事件订阅。"
+      description="故障首次出现时实时提醒；转存、下载和签到成功按周期汇总，无变化不推送。"
       action={
         <Button
           variant="secondary"
@@ -94,9 +101,41 @@ export function NotifySection() {
     >
       {/* 事件订阅：与渠道列表平级但独立的一块，全选＝跟随默认（不写死名单）。 */}
       <div className="mb-2 rounded-md bg-line-soft/50 p-2.5">
+        <div className="mb-2 flex flex-wrap items-center gap-2 border-b border-line/60 pb-2">
+          <span className="text-[12px] font-medium text-ink">成功摘要</span>
+          <span className="text-[12px] text-subtle">
+            合并该时间桶内的成功结果；空周期不发送
+          </span>
+          <Select
+            value={digestInterval}
+            items={DIGEST_INTERVALS.map((option) => ({ ...option }))}
+            onValueChange={(value) =>
+              setConfig((prev) => ({
+                ...prev,
+                push_config: applyDigestInterval(prev.push_config, value),
+              }))
+            }
+          >
+            <SelectTrigger
+              className="ml-auto h-7 w-[132px] text-[12px]"
+              aria-label="成功摘要间隔"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {DIGEST_INTERVALS.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[12px] font-medium text-ink">事件</span>
-          <span className="text-[12px] text-subtle">这些告警会推送到渠道</span>
+          <span className="text-[12px] text-subtle">
+            故障首次出现或原因变化时实时提醒
+          </span>
           {allEventsOn ? (
             <span className="ml-auto font-mono text-[11px] text-subtle">
               跟随默认
@@ -135,7 +174,7 @@ export function NotifySection() {
         </div>
         <p className="mt-1.5 text-[12px] leading-4 text-muted-ink">
           全选表示「跟随默认」：保存时不会写死事件名单，以后后端新增的事件会自动订阅。
-          至少要留一项——空名单在服务端等于全开。
+          至少要留一项——空名单在服务端等于全开。同一故障持续期间不重复提醒，恢复后记入成功摘要。
         </p>
       </div>
 

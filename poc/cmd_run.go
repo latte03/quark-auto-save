@@ -164,7 +164,7 @@ func cmdRun(args []string) {
 		fmt.Println("PoC 不会删除任何网盘文件。")
 	}
 
-	messages := append(collected, runner.Notifications...)
+	messages := append(collected, runner.NotificationMessages()...)
 	if len(messages) > 0 {
 		switch {
 		case !*write:

@@ -18,17 +18,26 @@ type Options struct {
 }
 
 type Result struct {
-	Index    int
-	Nickname string
-	Active   bool
-	NoUID    bool
-	Already  bool
-	Signed   bool
-	Reward   int64
-	Progress int
-	Target   int
-	Err      string
+	Index      int
+	AccountKey string
+	Nickname   string
+	Active     bool
+	NoUID      bool
+	Already    bool
+	Signed     bool
+	Reward     int64
+	Progress   int
+	Target     int
+	Err        string
+	ErrorKind  string
+	Message    string
 }
+
+const (
+	ErrorLogin    = "login"
+	ErrorProgress = "progress"
+	ErrorSign     = "sign"
+)
 
 func (o Options) logf(format string, args ...any) {
 	if o.Out != nil {
@@ -71,7 +80,7 @@ func Run(accounts []*quark.Client, opts Options) []Result {
 }
 
 func runOne(account *quark.Client, index int, opts Options) Result {
-	result := Result{Index: index}
+	result := Result{Index: index, AccountKey: account.AccountKey()}
 	opts.logf("▶️ 验证第%d个账号", index)
 	if !account.HasUID() {
 		opts.logf("💡 不存在cookie必要参数，判断为仅签到")
@@ -81,6 +90,8 @@ func runOne(account *quark.Client, index int, opts Options) Result {
 		opts.logf("%s（%s）", message, errorText(err))
 		opts.collect(message)
 		result.Err = errorText(err)
+		result.ErrorKind = ErrorLogin
+		result.Message = message
 	} else {
 		result.Active = true
 		result.Nickname = info.Nickname
@@ -99,6 +110,8 @@ func runOne(account *quark.Client, index int, opts Options) Result {
 		opts.logf("")
 		if result.Err == "" {
 			result.Err = errorText(err)
+			result.ErrorKind = ErrorProgress
+			result.Message = "签到进度读取失败，可能登录失效"
 		}
 		return result
 	}
@@ -125,6 +138,8 @@ func runOne(account *quark.Client, index int, opts Options) Result {
 		opts.logf("📅 签到异常: %s", errorText(err))
 		opts.logf("")
 		result.Err = errorText(err)
+		result.ErrorKind = ErrorSign
+		result.Message = "签到失败：" + errorText(err)
 		return result
 	}
 	result.Signed = true
@@ -138,6 +153,7 @@ func runOne(account *quark.Client, index int, opts Options) Result {
 		}
 		opts.collect(message)
 	}
+	result.Message = message
 	opts.logf("")
 	return result
 }

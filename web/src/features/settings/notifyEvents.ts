@@ -5,22 +5,57 @@ export type PushValue = PushConfig[string];
 
 /** push_config 里保留给事件订阅的键，它不是推送渠道。 */
 export const EVENTS_KEY = "events";
+/** 成功摘要周期，同样不是推送渠道。 */
+export const DIGEST_INTERVAL_KEY = "SUCCESS_DIGEST_MINUTES";
+export const DEFAULT_DIGEST_INTERVAL = "10";
+
+export const DIGEST_INTERVALS = [
+  { value: "0", label: "关闭" },
+  { value: "5", label: "每 5 分钟" },
+  { value: "10", label: "每 10 分钟" },
+  { value: "30", label: "每 30 分钟" },
+  { value: "60", label: "每 60 分钟" },
+] as const;
 
 /** 与后端 `poc/notify/events.go` 的 `EventNames()` 同名同序。 */
 export const NOTIFY_EVENTS = [
-  { value: "download_done", label: "下载完成" },
-  { value: "download_failed", label: "下载失败" },
-  { value: "disk_low", label: "磁盘空间不足" },
-  { value: "task_failed", label: "任务失败" },
+  { value: "download_done", label: "下载成功（进入摘要）" },
+  { value: "download_failed", label: "下载失败（实时）" },
+  { value: "disk_low", label: "磁盘空间不足（实时）" },
+  { value: "task_failed", label: "任务失败（实时）" },
 ] as const;
 
 export type NotifyEventKey = (typeof NOTIFY_EVENTS)[number]["value"];
 
 const EVENT_KEYS: readonly string[] = NOTIFY_EVENTS.map((event) => event.value);
 
-/** 推送渠道条目：除 `events` 之外的键，`events` 绝不能被当成渠道渲染。 */
+/** 推送渠道条目：通知策略键不能当成渠道渲染。 */
 export function channelEntries(pushConfig: PushConfig): [string, PushValue][] {
-  return Object.entries(pushConfig).filter(([key]) => key !== EVENTS_KEY);
+  return Object.entries(pushConfig).filter(
+    ([key]) => key !== EVENTS_KEY && key !== DIGEST_INTERVAL_KEY,
+  );
+}
+
+/** 读取成功摘要周期；缺省、未知或非法值回显默认 10 分钟。 */
+export function selectedDigestInterval(raw: unknown): string {
+  const value = String(raw ?? "").trim();
+  return DIGEST_INTERVALS.some((option) => option.value === value)
+    ? value
+    : DEFAULT_DIGEST_INTERVAL;
+}
+
+/** 10 分钟是默认值，写回时删键以便以后跟随版本默认。 */
+export function applyDigestInterval(
+  pushConfig: PushConfig,
+  interval: string,
+): PushConfig {
+  const next: PushConfig = { ...pushConfig };
+  if (interval === DEFAULT_DIGEST_INTERVAL) {
+    delete next[DIGEST_INTERVAL_KEY];
+  } else {
+    next[DIGEST_INTERVAL_KEY] = interval;
+  }
+  return next;
 }
 
 /** `events` 也接受逗号分隔的字符串（后端为了兼容环境变量写法），解析成名单。 */

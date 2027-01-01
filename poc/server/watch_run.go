@@ -15,6 +15,7 @@ type watchRunResult struct {
 	Saved   int
 	Queued  bool
 	Failed  bool
+	Reason  string
 }
 
 func (s *Server) executeWatchTask(
@@ -67,7 +68,7 @@ func (s *Server) executeWatchTask(
 	fail := func(reason string) watchRunResult {
 		summary.Notes = append([]string{reason}, summary.Notes...)
 		commit("failed")
-		return watchRunResult{Failed: true}
+		return watchRunResult{Failed: true, Reason: reason}
 	}
 
 	skip, err := parseWatchSkipUnitsForSeason(watch.SkipUnits, watch.EffectiveSeason())
@@ -289,7 +290,7 @@ func (s *Server) executeWatchTask(
 		reason := fmt.Sprintf("%d 个文件转存失败", failedFiles)
 		summary.Notes = append([]string{reason}, summary.Notes...)
 		commit("failed")
-		return watchRunResult{Saved: len(saves) - failedFiles, Failed: true}
+		return watchRunResult{Saved: len(saves) - failedFiles, Failed: true, Reason: reason}
 	}
 	if !s.watchIdentityCurrent(task, identity) {
 		return fail("运行期间任务身份已变化")

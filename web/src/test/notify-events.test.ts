@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   applyEvents,
+  applyDigestInterval,
   canUncheckEvent,
   channelEntries,
+  DIGEST_INTERVAL_KEY,
   EVENTS_KEY,
   nextEventsValue,
   NOTIFY_EVENTS,
   selectedEvents,
+  selectedDigestInterval,
   type PushConfig,
 } from "../features/settings/notifyEvents";
 
@@ -84,11 +87,26 @@ describe("push_config.events", () => {
   });
 
   it("events 不是渠道：渠道列表里不会出现它", () => {
-    const keys = channelEntries({ ...basePush, events: ["task_failed"] }).map(
-      ([key]) => key,
-    );
+    const keys = channelEntries({
+      ...basePush,
+      events: ["task_failed"],
+      [DIGEST_INTERVAL_KEY]: "30",
+    }).map(([key]) => key);
     expect(keys).toEqual(["BARK_PUSH", "TG_RUN_NOTIFY"]);
     expect(keys).not.toContain(EVENTS_KEY);
+    expect(keys).not.toContain(DIGEST_INTERVAL_KEY);
+  });
+
+  it("成功摘要默认 10 分钟，选默认值不写死配置，关闭时显式写 0", () => {
+    expect(selectedDigestInterval(undefined)).toBe("10");
+    expect(selectedDigestInterval("bad")).toBe("10");
+    expect(applyDigestInterval(basePush, "10")).toEqual(basePush);
+    expect(applyDigestInterval(basePush, "30")[DIGEST_INTERVAL_KEY]).toBe(
+      "30",
+    );
+    expect(applyDigestInterval({ ...basePush, SUCCESS_DIGEST_MINUTES: "30" }, "0")[
+      DIGEST_INTERVAL_KEY
+    ]).toBe("0");
   });
 
   it("配置里的未知事件名保存时原样带回，不会被前端吞掉", () => {

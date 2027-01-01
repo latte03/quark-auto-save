@@ -73,6 +73,7 @@ var knownKeys = []string{
 	"WXPUSHER_APP_TOKEN", "WXPUSHER_TOPIC_IDS", "WXPUSHER_UIDS",
 	"QUARK_SIGN_NOTIFY",
 	"QUARK_RUN_NOTIFY",
+	SuccessDigestMinutesKey,
 }
 
 var registry = []channel{

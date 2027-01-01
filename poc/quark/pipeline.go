@@ -115,15 +115,18 @@ func printChildren(w io.Writer, node *TreeNode, prefix string) {
 }
 
 type Runner struct {
-	api           API
-	rules         []Rule
-	DryRun        bool
-	CreateDirs    bool
-	Out           io.Writer
-	Now           func() time.Time
-	SaveBatch     int
-	savepathFID   map[string]string
-	Notifications []string
+	api         API
+	rules       []Rule
+	DryRun      bool
+	CreateDirs  bool
+	Out         io.Writer
+	Now         func() time.Time
+	SaveBatch   int
+	savepathFID map[string]string
+	// Notices are structured task outcomes. The console routes them into
+	// immediate incidents or the success digest; one-shot CLI mode can still
+	// render them as a single message through NotificationMessages.
+	Notices []Notice
 	// episodes is the task's current selector (empty = no filter), and the two
 	// counters feed the single "按 episodes 过滤" line per task.
 	episodes       EpisodeFilter
@@ -146,6 +149,22 @@ type Runner struct {
 	subdirFiles map[string][]ShareFile
 }
 
+const (
+	NoticeSaveSuccess = "save_success"
+	NoticeSaveFailed  = "save_failed"
+	NoticeSaveSkipped = "save_skipped"
+)
+
+// Notice describes one outcome without relying on its human-readable wording.
+type Notice struct {
+	Kind     string
+	TaskName string
+	Reason   string
+	Content  string
+	Count    int
+	Items    []string
+}
+
 func NewRunner(api API, rules []Rule) *Runner {
 	return &Runner{
 		api:         api,
@@ -166,9 +185,23 @@ func (r *Runner) logf(format string, args ...any) {
 	fmt.Fprintf(r.Out, format+"\n", args...)
 }
 
-func (r *Runner) notify(text string) {
-	r.Notifications = append(r.Notifications, text)
-	fmt.Fprintln(r.Out, "📢", text)
+func (r *Runner) recordNotice(notice Notice) {
+	r.Notices = append(r.Notices, notice)
+	if notice.Content != "" {
+		fmt.Fprintln(r.Out, "📢", notice.Content)
+	}
+}
+
+// NotificationMessages renders notices for the one-shot CLI, which has no
+// persistent digest window and sends one aggregate message per invocation.
+func (r *Runner) NotificationMessages() []string {
+	out := make([]string, 0, len(r.Notices))
+	for _, notice := range r.Notices {
+		if strings.TrimSpace(notice.Content) != "" {
+			out = append(out, notice.Content)
+		}
+	}
+	return out
 }
 
 // UpdateSavepathFID resolves (and, unless in dry-run, creates) every
@@ -234,6 +267,9 @@ func (r *Runner) DoSaveTask(task *Task) (*Tree, error) {
 	r.subdirFiles = map[string][]ShareFile{}
 	if task.ShareURLBan != "" {
 		r.logf("《%s》：%s", task.TaskName, task.ShareURLBan)
+		r.recordNotice(Notice{
+			Kind: NoticeSaveSkipped, TaskName: task.TaskName, Reason: task.ShareURLBan,
+		})
 		return nil, nil
 	}
 	if filter, err := task.EpisodesOf(); err != nil {
@@ -253,10 +289,18 @@ func (r *Runner) DoSaveTask(task *Task) (*Tree, error) {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.Status == 500 {
 			r.logf("跳过任务：网络异常 %s", apiErr.Message)
+			r.recordNotice(Notice{
+				Kind: NoticeSaveSkipped, TaskName: task.TaskName,
+				Reason: "网络异常：" + apiErr.Message,
+			})
 			return nil, nil
 		}
 		message := errorMessage(err)
-		r.notify(fmt.Sprintf("❌《%s》：%s", task.TaskName, message))
+		display := fmt.Sprintf("❌《%s》：%s", task.TaskName, message)
+		r.recordNotice(Notice{
+			Kind: NoticeSaveFailed, TaskName: task.TaskName,
+			Reason: message, Content: display,
+		})
 		task.ShareURLBan = message
 		return nil, nil
 	}
@@ -272,7 +316,18 @@ func (r *Runner) DoSaveTask(task *Task) (*Tree, error) {
 		r.logf("")
 		var buf strings.Builder
 		tree.Print(&buf)
-		r.notify(fmt.Sprintf("✅《%s》添加追更：\n%s", task.TaskName, strings.TrimRight(buf.String(), "\n")))
+		items := make([]string, 0)
+		tree.Walk(func(node *TreeNode, isRoot bool) {
+			if !isRoot && len(items) < 20 {
+				items = append(items, node.Name)
+			}
+		})
+		r.recordNotice(Notice{
+			Kind: NoticeSaveSuccess, TaskName: task.TaskName,
+			Count: tree.Size(), Items: items,
+			Content: fmt.Sprintf("✅《%s》添加追更：\n%s",
+				task.TaskName, strings.TrimRight(buf.String(), "\n")),
+		})
 		return tree, nil
 	}
 	if hint := r.subdirHint(task); hint != "" {
@@ -343,7 +398,11 @@ func (r *Runner) dirCheckAndSave(task *Task, pwdID, stoken, pdirFID, subdirPath 
 	if len(shareFiles) == 0 {
 		if subdirPath == "" {
 			task.ShareURLBan = "分享为空，文件已被分享者删除"
-			r.notify(fmt.Sprintf("❌《%s》：%s", task.TaskName, task.ShareURLBan))
+			r.recordNotice(Notice{
+				Kind: NoticeSaveFailed, TaskName: task.TaskName,
+				Reason:  task.ShareURLBan,
+				Content: fmt.Sprintf("❌《%s》：%s", task.TaskName, task.ShareURLBan),
+			})
 		}
 		return tree, nil
 	}
@@ -721,6 +780,7 @@ func (r *Runner) saveBatch(task *Task, needSave []*ShareFile, toPdirFID, pwdID, 
 	var errMsg string
 	remaining := needSave
 	for len(remaining) > 0 {
+		errMsg = ""
 		n := min(batchSize, len(remaining))
 		batch := remaining[:n]
 		remaining = remaining[n:]
@@ -743,7 +803,11 @@ func (r *Runner) saveBatch(task *Task, needSave []*ShareFile, toPdirFID, pwdID, 
 			topFIDs = append(topFIDs, got...)
 		}
 		if errMsg != "" {
-			r.notify(fmt.Sprintf("❌《%s》转存失败：%s", task.TaskName, errMsg))
+			display := fmt.Sprintf("❌《%s》转存失败：%s", task.TaskName, errMsg)
+			r.recordNotice(Notice{
+				Kind: NoticeSaveFailed, TaskName: task.TaskName,
+				Reason: "转存失败：" + errMsg, Content: display,
+			})
 		}
 	}
 	if !r.DryRun && len(needSave) != len(topFIDs) {

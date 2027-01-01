@@ -178,6 +178,9 @@ func (s *Server) installRestore(w http.ResponseWriter, restore func([]byte) ([]b
 	if err := s.scheduler.Reload(); err != nil {
 		s.logger.Printf("恢复配置后调度器重载失败: %v", err)
 	}
+	if s.notifications != nil {
+		s.notifications.Reconfigure()
+	}
 	s.downloads.applyDownloadPolicy(s.store.LocalDownload())
 	s.syncDownloadSessionCookie()
 	webUIChanged := rawSectionChanged(previous, installed, "webui")

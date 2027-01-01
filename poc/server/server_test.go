@@ -48,6 +48,7 @@ func newTestServerWithConfig(t *testing.T, config string) (*Server, *httptest.Se
 		if instance.scheduler != nil && instance.scheduler.current != nil {
 			instance.scheduler.current.Stop()
 		}
+		instance.FlushNotifications()
 	})
 	return instance, httptest.NewServer(instance.Handler())
 }

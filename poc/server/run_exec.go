@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -55,29 +54,26 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 	logf("⏰ 执行时间: %s", started.Format("2006-01-02 15:04:05"))
 	logf("")
 
-	var collected []string
 	if spec.SignOnly || (write && len(indices) == 0 && spec.Inline == nil) {
 		logf("===============签到任务===============")
 		accounts := make([]*quark.Client, 0, len(snapshot.Cookies))
 		for _, cookie := range snapshot.Cookies {
 			accounts = append(accounts, s.clientFor(cookie))
 		}
-		results := signin.Run(accounts, signin.Options{
-			Out:        out,
-			Collect:    func(text string) { collected = append(collected, text) },
-			SignNotify: snapshot.Push.SignNotifyEnabled(),
-		})
+		results := signin.Run(accounts, signin.Options{Out: out})
 		signed := 0
 		for _, result := range results {
 			if result.Signed {
 				signed++
 			}
 		}
+		if write {
+			s.routeSignResults(results, snapshot.Push)
+		}
 		logf("签到账号 %d 个，新签 %d 个", len(results), signed)
 		logf("")
 	}
 	if spec.SignOnly {
-		s.sendNotifications(out, snapshot.Push, nil, collected)
 		logf("===============程序结束===============")
 		return nil
 	}
@@ -137,9 +133,9 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 	} else {
 		logf("模式：演练（不会写入网盘）")
 	}
-	// 事件告警：download_done / download_failed / disk_low 由队列在批次终结时发
-	// （download_queue.go 的 raiseEvent），task_failed 在本循环里逐任务发。
-	// push_config.events 决定哪些事件真的推送；演练不推送任何事件。
+	// 事件结果：download_done / download_failed / disk_low 由队列在批次终结时
+	// 产生（download_queue.go 的 raiseEvent），task_failed 在本循环里逐任务
+	// 产生。服务端把它们交给持久化事故/摘要策略；演练不产生任何通知状态。
 	var alerts *notify.Emitter
 	if write {
 		// 按本次运行的配置重挂一次：队列只刷新同一个 emitter 的配置（见 alerts.go），
@@ -171,8 +167,8 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 	// Tasks that hit their own error: the run as a whole still "finishes", but
 	// the UI must not present that as success.
 	failedTasks := 0
-	// task_failed 是单任务级事件：运行摘要照样推，但用户不必等摘要才知道哪个
-	// 任务挂了。去重键带本次运行 ID，一个任务在一次运行里只发一条。
+	// task_failed 是单任务级实时故障。Emitter 的短去重键带本次运行 ID，
+	// DigestStore 再按任务身份和归一化原因跨运行去重，直到该任务恢复。
 	taskFailed := func(task *quark.Task, reason string) {
 		failedTasks++
 		if !write || task == nil {
@@ -220,6 +216,9 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		}
 		if task.Watch == nil && task.ShareURLBan != "" {
 			logf("《%s》：%s", task.TaskName, task.ShareURLBan)
+			// 已落盘的失效任务仍处于故障状态；走同一事故键可让首次
+			// 升级/恢复后报警，同时后续运行不会重复推送。
+			taskFailed(task, task.ShareURLBan)
 			continue
 		}
 
@@ -272,7 +271,13 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 			}
 			watchFailed := result.Failed || (taskWrite && run.HasErrorSince(markerLine))
 			if watchFailed {
-				taskFailed(task, "追更执行出现错误，详见运行日志")
+				reason := strings.TrimSpace(result.Reason)
+				if reason == "" {
+					reason = "追更执行出现错误，详见运行日志"
+				}
+				taskFailed(task, reason)
+			} else if taskWrite {
+				s.recordTaskOutcome(task.TaskName, result.Saved, nil, snapshot.Push.RunNotifyEnabled())
 			}
 			if taskWrite && !watchFailed {
 				finishOnce(!result.Queued)
@@ -301,9 +306,17 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 				queued, count := s.enqueueTaskDownload(task, nil, snapshot, client, logf, onDownloadDone)
 				stats[task.TaskName] = count
 				saved += count
-				if !counted && run.HasErrorSince(markerLine) {
+				taskHadError := run.HasErrorSince(markerLine)
+				if !counted && taskHadError {
 					// 云端目录读取失败等 pipeline 级 ❌：任务没有完成同步。
 					taskFailed(task, "云端目录读取失败，任务没有完成同步")
+					counted = true
+				}
+				if !counted && !taskHadError {
+					// A clean download-only run (including "already up to date")
+					// proves configuration/read failures for this task recovered,
+					// even when success notifications are disabled.
+					s.recordTaskOutcome(task.TaskName, 0, nil, snapshot.Push.RunNotifyEnabled())
 				}
 				finishOnce(queued)
 				continue
@@ -321,18 +334,43 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 			continue
 		}
 
+		noticeStart := len(runner.Notices)
 		tree, err := runner.DoSaveTask(task)
+		taskNotices := append([]quark.Notice(nil), runner.Notices[noticeStart:]...)
+		reasons, successes, held := noticeOutcomes(taskNotices)
+		recordSuccessOutcomes := func() {
+			if !write || counted || held {
+				return
+			}
+			total := 0
+			var items []string
+			for _, success := range successes {
+				if success.Count > 0 {
+					total += success.Count
+					items = append(items, success.Items...)
+				}
+			}
+			s.recordTaskOutcome(task.TaskName, total, items, snapshot.Push.RunNotifyEnabled())
+		}
+		if err != nil {
+			reasons = append(reasons, fmt.Sprintf("任务失败: %v", err))
+		}
+		if len(reasons) > 0 {
+			taskFailed(task, strings.Join(uniqueStrings(reasons), "；"))
+			counted = true
+		}
 		if err != nil {
 			logf("✗ 任务失败: %v", err)
-			taskFailed(task, fmt.Sprintf("任务失败: %v", err))
-			counted = true
 			continue
 		}
-		if task.ShareURLBan != "" && (index < 0 || task.ShareURLBan != snapshot.Tasks[index].ShareURLBan) {
-			// 本次运行发现分享失效：任务没有完成转存，计入失败数。
-			taskFailed(task, task.ShareURLBan)
+		if task.ShareURLBan != "" {
+			// 失效标记仍在：保持失败事故，不能把“跳过”当作恢复；只有新
+			// 发现的标记才需要回写配置。
+			if !counted {
+				taskFailed(task, task.ShareURLBan)
+			}
 			counted = true
-			if write && index >= 0 {
+			if write && index >= 0 && task.ShareURLBan != snapshot.Tasks[index].ShareURLBan {
 				// 立即落盘，运行过程被打断时封锁标记也不会丢。
 				if err := s.store.ApplyRunResults(map[int]string{index: task.ShareURLBan}, nil, nil); err != nil {
 					logf("✗ 回写封锁标记失败: %v", err)
@@ -355,6 +393,10 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 			if !counted && run.HasErrorSince(markerLine) {
 				// pipeline 容错继续了（转存失败兜底、目录缺失），但任务没转成。
 				taskFailed(task, "执行过程中出现错误，详见运行日志")
+				counted = true
+			}
+			if !counted {
+				recordSuccessOutcomes()
 			}
 			finishOnce(queued)
 			continue
@@ -381,6 +423,10 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 		queued, _ := s.enqueueTaskDownload(task, tree, snapshot, client, logf, onDownloadDone)
 		if !counted && run.HasErrorSince(markerLine) {
 			taskFailed(task, "执行过程中出现错误，详见运行日志")
+			counted = true
+		}
+		if !counted {
+			recordSuccessOutcomes()
 		}
 		finishOnce(queued)
 	}
@@ -400,30 +446,6 @@ func (s *Server) executeRun(run *Run, spec runSpec) error {
 	logf("执行 %d 个任务，%d 个文件%s", executed, saved, map[bool]string{true: "已转存", false: "待转存（演练）"}[write])
 	logf("😃 运行时长: %.2fs", time.Since(started).Seconds())
 
-	messages := append(collected, runner.Notifications...)
-	// 运行摘要推送：即使本次没有任何更新/失败事件，正式运行结束也推一条
-	// 执行结果，让「任务跑完了」本身可感知；QUARK_RUN_NOTIFY=false 可关闭。
-	if write && executed > 0 && snapshot.Push.RunNotifyEnabled() {
-		summary := fmt.Sprintf("执行 %d 个任务，%d 个文件已转存", executed, saved)
-		if failedTasks > 0 {
-			summary += fmt.Sprintf("，%d 个任务失败", failedTasks)
-		}
-		summary += fmt.Sprintf("\n运行时长: %.2fs", time.Since(started).Seconds())
-		messages = append([]string{summary}, messages...)
-	}
-	// 本次运行期间排队的事件（如 task_failed）从批处理缓冲里取出，和运行摘要
-	// 合并成一条推送；没被取走的下载完成/失败等事件由批处理定时器合并发送。
-	var pending []notify.BatchItem
-	if write && alerts != nil {
-		pending = alerts.Drain()
-	}
-	if len(messages) > 0 || len(pending) > 0 {
-		if write {
-			s.sendNotifications(out, snapshot.Push, pending, messages)
-		} else if len(messages) > 0 {
-			logf("（演练）跳过推送：%d 条通知", len(messages))
-		}
-	}
 	return nil
 }
 
@@ -451,6 +473,7 @@ func (s *Server) onceDoneCallback(task *quark.Task) func(string) {
 // the run id, so one task raises one alert per run even when several failure
 // signals point at the same task.
 func raiseTaskFailed(alerts *notify.Emitter, run *Run, taskName, reason string) {
+	taskName = strings.TrimSpace(taskName)
 	if taskName == "" {
 		return
 	}
@@ -461,31 +484,208 @@ func raiseTaskFailed(alerts *notify.Emitter, run *Run, taskName, reason string) 
 	if strings.TrimSpace(reason) == "" {
 		reason = "未知原因，详见运行日志"
 	}
-	alerts.Emit(context.Background(), notify.EventTaskFailed, key,
-		fmt.Sprintf("任务：%s\n原因：%s", taskName, reason))
+	alerts.EmitAlert(context.Background(), notify.Alert{
+		Event:       notify.EventTaskFailed,
+		Key:         key,
+		Content:     fmt.Sprintf("任务：%s\n原因：%s", taskName, reason),
+		IncidentKey: taskIncidentTarget(taskName),
+		Fingerprint: strings.TrimSpace(reason),
+		Label:       taskName,
+	})
 }
 
-// sendNotifications pushes the aggregated run summary merged with any events
-// that were still buffered during the run (pending); failures stay in the run
-// log and never abort the transfer.
-func (s *Server) sendNotifications(out io.Writer, cfg notify.Config, pending []notify.BatchItem, messages []string) {
-	body := strings.TrimSpace(strings.Join(messages, "\n"))
-	items := make([]notify.BatchItem, 0, len(pending)+1)
-	if body != "" {
-		items = append(items, notify.BatchItem{Title: notify.TitlePrefix, Content: body})
-	}
-	items = append(items, pending...)
-	if len(items) == 0 {
+func (s *Server) recordSaveSuccess(taskName string, count int, items []string) {
+	if count <= 0 {
 		return
 	}
-	title, content := notify.MergeBatch(items)
-	logf := func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }
-	logf("===============推送通知===============")
-	results := notify.New(out).Send(context.Background(), cfg, title, content)
-	if summary := notify.Summarize(results); summary != "" {
-		logf("%s", summary)
+	s.recordTaskOutcome(taskName, count, items, true)
+}
+
+func (s *Server) recordTaskOutcome(taskName string, count int, items []string, notifyEnabled bool) {
+	if s == nil || s.notifications == nil {
+		return
 	}
-	logf("")
+	taskName = normalizedTaskName(taskName)
+	detail := ""
+	if count > 0 {
+		detail = compactNoticeItems(items)
+	}
+	s.notifications.RecordSuccess(notify.SuccessNotice{
+		Category:        "save",
+		Target:          taskIncidentTarget(taskName),
+		Label:           taskName,
+		Count:           count,
+		Detail:          detail,
+		SuppressSuccess: !notifyEnabled,
+	})
+}
+
+func normalizedTaskName(taskName string) string {
+	taskName = strings.TrimSpace(taskName)
+	if taskName == "" {
+		return "未命名任务"
+	}
+	return taskName
+}
+
+func taskIncidentTarget(taskName string) string {
+	return "task:" + normalizedTaskName(taskName)
+}
+
+func (s *Server) routeSignResults(results []signin.Result, push notify.Config) {
+	if s == nil || s.notifications == nil {
+		return
+	}
+	for _, result := range results {
+		target := signAccountTarget(result)
+		label := strings.TrimSpace(result.Nickname)
+		if label == "" {
+			label = fmt.Sprintf("账号 %d", result.Index)
+		}
+		if result.Err != "" {
+			message := strings.TrimSpace(result.Message)
+			if message == "" {
+				message = "签到失败：" + result.Err
+			}
+			if recovered := signFailureRecoveryTargets(result); len(recovered) > 0 {
+				s.notifications.RecordSuccess(notify.SuccessNotice{
+					Category:        "sign",
+					Target:          target,
+					Label:           label,
+					RecoveryTargets: recovered,
+					SuppressSuccess: true,
+				})
+			}
+			s.notifications.RecordFailure(
+				notify.EventSignFailed,
+				signIncidentTarget(result),
+				result.ErrorKind+"|"+result.Err,
+				label,
+				fmt.Sprintf("账号：%s\n原因：%s", label, message),
+			)
+			continue
+		}
+		if result.Active || result.Already || result.Signed {
+			count, detail := 0, ""
+			if result.Signed {
+				count = 1
+				detail = fmt.Sprintf("+%d MB", result.Reward/1024/1024)
+			}
+			s.notifications.RecordSuccess(notify.SuccessNotice{
+				Category:        "sign",
+				Target:          target,
+				Label:           label,
+				Count:           count,
+				Detail:          detail,
+				RecoveryTargets: signRecoveryTargets(result),
+				SuppressSuccess: !push.SignNotifyEnabled() || !result.Signed,
+			})
+		}
+	}
+}
+
+// A later-stage failure still proves that every earlier check succeeded.
+// Resolve those earlier incidents before recording the new stage-specific one
+// so a future regression is not hidden behind a stale incident.
+func signFailureRecoveryTargets(result signin.Result) []string {
+	target := signAccountTarget(result)
+	switch result.ErrorKind {
+	case signin.ErrorProgress:
+		return []string{target, target + ":" + signin.ErrorLogin}
+	case signin.ErrorSign:
+		return []string{
+			target,
+			target + ":" + signin.ErrorLogin,
+			target + ":" + signin.ErrorProgress,
+		}
+	default:
+		return nil
+	}
+}
+
+func signAccountTarget(result signin.Result) string {
+	if key := strings.TrimSpace(result.AccountKey); key != "" {
+		return "sign:" + key
+	}
+	return fmt.Sprintf("sign:%d", result.Index)
+}
+
+func signIncidentTarget(result signin.Result) string {
+	target := signAccountTarget(result)
+	switch result.ErrorKind {
+	case signin.ErrorLogin, signin.ErrorProgress, signin.ErrorSign:
+		return target + ":" + result.ErrorKind
+	default:
+		return target
+	}
+}
+
+func signRecoveryTargets(result signin.Result) []string {
+	target := signAccountTarget(result)
+	if !result.Active && !result.Already && !result.Signed {
+		return []string{target}
+	}
+	if result.Already || result.Signed {
+		return []string{
+			target,
+			target + ":" + signin.ErrorLogin,
+			target + ":" + signin.ErrorProgress,
+			target + ":" + signin.ErrorSign,
+		}
+	}
+	// Login succeeded, but without mobile parameters neither the progress
+	// lookup nor the sign call ran. Only the login incident is proven recovered.
+	return []string{target, target + ":" + signin.ErrorLogin}
+}
+
+func noticeOutcomes(notices []quark.Notice) (reasons []string, successes []quark.Notice, held bool) {
+	for _, notice := range notices {
+		switch notice.Kind {
+		case quark.NoticeSaveSuccess:
+			successes = append(successes, notice)
+			continue
+		case quark.NoticeSaveSkipped:
+			held = true
+			continue
+		}
+		reason := strings.TrimSpace(notice.Reason)
+		if reason == "" {
+			reason = strings.TrimSpace(notice.Content)
+		}
+		if reason != "" {
+			reasons = append(reasons, reason)
+		}
+	}
+	return reasons, successes, held
+}
+
+func uniqueStrings(values []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	return out
+}
+
+func compactNoticeItems(items []string) string {
+	if len(items) == 0 {
+		return ""
+	}
+	limit := len(items)
+	if limit > 4 {
+		limit = 4
+	}
+	value := strings.Join(items[:limit], "、")
+	if len(items) > limit {
+		value += fmt.Sprintf(" 等 %d 项", len(items))
+	}
+	return value
 }
 
 // countSavedFiles counts leaves in the saved tree (dry-run nodes included).

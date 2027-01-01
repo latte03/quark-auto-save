@@ -27,6 +27,9 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if s.notifications != nil {
+		s.notifications.Reconfigure()
+	}
 	s.downloads.applyDownloadPolicy(s.store.LocalDownload())
 	s.syncDownloadSessionCookie()
 	if err := s.scheduler.Reload(); err != nil {

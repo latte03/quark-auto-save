@@ -16,16 +16,25 @@ import (
 type pushRecorder struct {
 	mu     sync.Mutex
 	titles []string
+	bodies []string
 }
 
 func (r *pushRecorder) serve(w http.ResponseWriter, request *http.Request) {
 	var payload map[string]any
 	_ = json.NewDecoder(request.Body).Decode(&payload)
 	title, _ := payload["title"].(string)
+	content, _ := payload["body"].(string)
 	r.mu.Lock()
 	r.titles = append(r.titles, title)
+	r.bodies = append(r.bodies, content)
 	r.mu.Unlock()
 	_ = json.NewEncoder(w).Encode(map[string]any{"code": 200})
+}
+
+func (r *pushRecorder) messages() ([]string, []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.titles...), append([]string(nil), r.bodies...)
 }
 
 func (r *pushRecorder) seen() []string {

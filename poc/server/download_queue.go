@@ -92,8 +92,11 @@ type downloadJob struct {
 	speedWin int64
 	lastRead time.Time
 	message  string
-	started  time.Time
-	finished time.Time
+	// failureKind is the stable classification of the first file-level error;
+	// message remains the full human-readable text shown in the UI.
+	failureKind string
+	started     time.Time
+	finished    time.Time
 
 	// OnFinish runs once the job reaches a terminal status.
 	OnFinish func(status string)
@@ -140,10 +143,12 @@ type downloadJobView struct {
 	QueuePos   int    `json:"queue_pos,omitempty"`
 	// Priority is omitted for a normal batch - that is what the UI shows by
 	// default - so only the exceptions need a badge.
-	Priority   string `json:"priority,omitempty"`
-	Message    string `json:"message,omitempty"`
-	StartedAt  string `json:"started_at,omitempty"`
-	FinishedAt string `json:"finished_at,omitempty"`
+	Priority string `json:"priority,omitempty"`
+	Message  string `json:"message,omitempty"`
+	// FailureKind is internal incident metadata and is not exposed by the API.
+	FailureKind string `json:"-"`
+	StartedAt   string `json:"started_at,omitempty"`
+	FinishedAt  string `json:"finished_at,omitempty"`
 	// Items is filled only for GET /api/downloads?detail=1; the plain list view
 	// keeps its old shape so existing clients do not grow a large payload.
 	Items []downloadItemView `json:"items,omitempty"`
@@ -942,6 +947,9 @@ func (j *downloadJob) fail(message string) {
 	if j.message == "" {
 		j.message = message
 	}
+	if j.failureKind == "" {
+		j.failureKind = downloadFailureFingerprint(message)
+	}
 	j.mu.Unlock()
 	j.aborted.Store(true)
 	j.cancelRun()
@@ -1001,10 +1009,21 @@ func (j *downloadJob) addSkipped() {
 }
 
 func (j *downloadJob) addFailed(message string) {
+	j.addFailedWithKind("", message)
+}
+
+func (j *downloadJob) addFailedWithKind(kind, message string) {
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		kind = downloadFailureFingerprint(message)
+	}
 	j.mu.Lock()
 	j.failed++
 	if j.message == "" {
 		j.message = message
+	}
+	if j.failureKind == "" {
+		j.failureKind = kind
 	}
 	j.mu.Unlock()
 }
@@ -1213,16 +1232,169 @@ func (q *downloadQueue) raiseEvent(job *downloadJob, status string) {
 	view := job.view()
 	switch status {
 	case "done":
-		emitter.Emit(context.Background(), notify.EventDownloadDone, job.ID, downloadDoneBody(view))
-	case "failed":
-		// disk_low is the actionable half of a full-storage failure; the batch
-		// also reports download_failed, so a user who only wants "the batch
-		// broke" can filter the two types apart.
-		if reason := diskLowReason(view.Message); reason != "" {
-			emitter.Emit(context.Background(), notify.EventDiskLow, job.ID, diskLowBody(view, reason))
+		content := ""
+		if view.Done > 0 {
+			content = downloadDoneBody(view)
 		}
-		emitter.Emit(context.Background(), notify.EventDownloadFailed, job.ID, downloadFailedBody(view))
+		emitter.EmitAlert(context.Background(), notify.Alert{
+			Event:   notify.EventDownloadDone,
+			Key:     job.ID,
+			Content: content,
+			Success: &notify.SuccessNotice{
+				Category:    "download",
+				Target:      downloadJobTarget(view),
+				Label:       downloadJobLabel(view),
+				Count:       view.Done,
+				Bytes:       view.Bytes,
+				Occurrences: 1,
+				RecoveryTargets: []string{
+					downloadStorageTarget(view),
+				},
+			},
+		})
+	case "failed":
+		if reason := diskLowReason(view.Message); reason != "" {
+			emitter.EmitAlert(context.Background(), notify.Alert{
+				Event:       notify.EventDiskLow,
+				Key:         job.ID,
+				Content:     diskLowBody(view, reason),
+				IncidentKey: downloadStorageTarget(view),
+				Fingerprint: "disk_low",
+				Label:       downloadJobLabel(view),
+			})
+			if emitter.Enabled(notify.EventDiskLow) {
+				return
+			}
+		}
+		fingerprint := strings.TrimSpace(view.FailureKind)
+		if fingerprint == "" {
+			fingerprint = downloadFailureFingerprint(view.Message)
+		}
+		emitter.EmitAlert(context.Background(), notify.Alert{
+			Event:       notify.EventDownloadFailed,
+			Key:         job.ID,
+			Content:     downloadFailedBody(view),
+			IncidentKey: downloadJobTarget(view),
+			Fingerprint: fingerprint,
+			Label:       downloadJobLabel(view),
+		})
 	}
+}
+
+func downloadJobTarget(view downloadJobView) string {
+	if taskName := strings.TrimSpace(view.TaskName); taskName != "" {
+		return "download:" + taskName
+	}
+	if root := strings.TrimSpace(view.Root); root != "" {
+		return "download:" + root
+	}
+	return "download:" + strings.TrimSpace(view.ID)
+}
+
+func downloadStorageTarget(view downloadJobView) string {
+	root := strings.TrimSpace(view.Root)
+	if root == "" {
+		root = strings.TrimSpace(view.TaskName)
+	}
+	if root == "" {
+		root = strings.TrimSpace(view.ID)
+	}
+	return "storage:" + root
+}
+
+func downloadJobLabel(view downloadJobView) string {
+	if label := strings.TrimSpace(view.TaskName); label != "" {
+		return label
+	}
+	if label := strings.TrimSpace(view.Root); label != "" {
+		return label
+	}
+	return strings.TrimSpace(view.ID)
+}
+
+func downloadFailureFingerprint(message string) string {
+	message = strings.TrimSpace(message)
+	lower := strings.ToLower(message)
+	switch {
+	case message == "":
+		return "unknown"
+	case strings.Contains(message, diskLowMarker):
+		return "disk_low"
+	case strings.HasPrefix(message, "非法路径 "):
+		return "invalid_path"
+	case strings.HasPrefix(message, "路径越界 "):
+		return "path_escape"
+	case strings.Contains(message, "创建目录失败"):
+		return "create_directory_failed"
+	case strings.Contains(message, "获取下载地址失败"):
+		return "resolve_download_url"
+	case strings.Contains(lower, "permission denied") ||
+		strings.Contains(lower, "access is denied") ||
+		strings.Contains(message, "拒绝访问"):
+		return "permission_denied"
+	case strings.Contains(lower, "being used by another process"):
+		return "file_in_use"
+	case strings.Contains(lower, "no space left") ||
+		strings.Contains(lower, "not enough space") ||
+		strings.Contains(lower, "drive is full"):
+		return "disk_write_no_space"
+	case strings.Contains(lower, "read-only file system"):
+		return "read_only"
+	case strings.Contains(lower, "no such file or directory") ||
+		strings.Contains(lower, "cannot find the file"):
+		return "path_not_found"
+	case strings.Contains(lower, "timeout") || strings.Contains(message, "超时"):
+		return "network_timeout"
+	case strings.Contains(lower, "eof"):
+		return "network_eof"
+	case strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "broken pipe") ||
+		strings.Contains(lower, "dial tcp"):
+		return "network_connection"
+	}
+	if status := downloadFailureHTTPStatus(message); status != "" {
+		return "http_" + status
+	}
+	if stripped := downloadFailureCause(message); stripped != message {
+		return stripped
+	}
+	return message
+}
+
+func downloadFailureCause(message string) string {
+	if index := strings.Index(message, ": "); index > 0 {
+		if cause := strings.TrimSpace(message[index+2:]); cause != "" {
+			return cause
+		}
+	}
+	return message
+}
+
+func downloadFailureHTTPStatus(message string) string {
+	lower := strings.ToLower(message)
+	for _, marker := range []string{"http ", "http:", "status=", "status ", "status code ", "error ", "code "} {
+		offset := 0
+		for {
+			index := strings.Index(lower[offset:], marker)
+			if index < 0 {
+				break
+			}
+			cursor := offset + index + len(marker)
+			for cursor < len(lower) && (lower[cursor] < '0' || lower[cursor] > '9') {
+				cursor++
+			}
+			end := cursor
+			for end < len(lower) && lower[end] >= '0' && lower[end] <= '9' {
+				end++
+			}
+			if end-cursor == 3 && lower[cursor] >= '4' && lower[cursor] <= '5' {
+				return lower[cursor:end]
+			}
+			offset = offset + index + len(marker)
+		}
+	}
+	return ""
 }
 
 // diskLowMarker is the opening of the message ensureFreeSpace returns
@@ -1282,17 +1454,18 @@ func (j *downloadJob) viewWithItems(detail bool) downloadJobView {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	view := downloadJobView{
-		ID:         j.ID,
-		TaskName:   j.TaskName,
-		Root:       j.Root,
-		Status:     j.status,
-		Total:      len(j.Items),
-		Done:       j.done,
-		Failed:     j.failed,
-		Skipped:    j.skipped,
-		Bytes:      j.bytes + j.pending,
-		TotalBytes: j.TotalBytes,
-		Message:    j.message,
+		ID:          j.ID,
+		TaskName:    j.TaskName,
+		Root:        j.Root,
+		Status:      j.status,
+		Total:       len(j.Items),
+		Done:        j.done,
+		Failed:      j.failed,
+		Skipped:     j.skipped,
+		Bytes:       j.bytes + j.pending,
+		TotalBytes:  j.TotalBytes,
+		Message:     j.message,
+		FailureKind: j.failureKind,
 	}
 	// Speed is only meaningful while bytes are flowing; a stalled transfer
 	// must not keep showing the last sample.

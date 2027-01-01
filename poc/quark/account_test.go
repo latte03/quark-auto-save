@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -185,5 +186,29 @@ func TestAccountInfoAcceptsStringCode(t *testing.T) {
 	}
 	if info.Nickname != "大气的熊狸" {
 		t.Fatalf("nickname = %q", info.Nickname)
+	}
+}
+
+func TestAccountKeyUsesStableUIDSeparatelyFromRollingCookie(t *testing.T) {
+	first := New("__uid=10001; __puus=rolling-one; kps=k; sign=s; vcode=v").AccountKey()
+	refreshed := New("__uid=10001; __puus=rolling-two; kps=k2; sign=s2; vcode=v2").AccountKey()
+	other := New("__uid=10002; __puus=rolling-one; kps=k; sign=s; vcode=v").AccountKey()
+	if first == "" || first != refreshed {
+		t.Fatalf("stable UID changed key: %q vs %q", first, refreshed)
+	}
+	if first == other {
+		t.Fatalf("different UIDs shared key %q", first)
+	}
+	if strings.Contains(first, "10001") {
+		t.Fatalf("key exposes raw UID: %q", first)
+	}
+}
+
+func TestAccountKeyFallsBackForMobileOnlyCredentials(t *testing.T) {
+	first := New("kps=k; sign=s; vcode=v").AccountKey()
+	same := New("kps=k; sign=s; vcode=v").AccountKey()
+	other := New("kps=k; sign=other; vcode=v").AccountKey()
+	if first == "" || first != same || first == other {
+		t.Fatalf("mobile keys = %q / %q / %q", first, same, other)
 	}
 }

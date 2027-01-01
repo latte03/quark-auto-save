@@ -1,6 +1,8 @@
 package quark
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -33,6 +35,31 @@ type GrowthInfo struct {
 // without it are treated as mobile-only credentials for signing.
 func (c *Client) HasUID() bool {
 	return strings.Contains(c.cookie, "__uid")
+}
+
+// AccountKey returns a stable, non-secret key for notification state. The web
+// UID is preferred because rolling session cookies change during refreshes.
+// Mobile-only credentials have no UID, so their configured credential string is
+// used instead. The raw identifier never leaves this method.
+func (c *Client) AccountKey() string {
+	if c == nil {
+		return ""
+	}
+	identity := ""
+	for _, pair := range parseCookiePairs(c.cookie) {
+		if strings.EqualFold(pair.name, "__uid") && strings.TrimSpace(pair.value) != "" {
+			identity = strings.TrimSpace(pair.value)
+			break
+		}
+	}
+	if identity == "" {
+		identity = strings.TrimSpace(c.cookie)
+	}
+	if identity == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("qas-account-v1\x00" + identity))
+	return hex.EncodeToString(sum[:12])
 }
 
 func (c *Client) SetAccountURL(raw string) {

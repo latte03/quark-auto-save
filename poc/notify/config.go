@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config is the push_config object as stored in quark_config.json.
@@ -94,9 +95,9 @@ func (c Config) Int(key string) int {
 	return 0
 }
 
-// RunNotifyEnabled reports whether every finished run pushes a summary, even
-// when nothing new was transferred. Defaults to enabled; set QUARK_RUN_NOTIFY
-// to false (config or env) to keep the old event-only behavior.
+// RunNotifyEnabled reports whether changed save/watch outcomes join the
+// success digest. No-change runs are silent regardless. Defaults to enabled;
+// set QUARK_RUN_NOTIFY to false (config or env) to disable that category.
 func (c Config) RunNotifyEnabled() bool {
 	if strings.EqualFold(os.Getenv("QUARK_RUN_NOTIFY"), "false") {
 		return false
@@ -108,7 +109,9 @@ func (c Config) RunNotifyEnabled() bool {
 	return c.Truthy("QUARK_RUN_NOTIFY")
 }
 
-// SignNotifyEnabled reports whether daily sign results join the push body.
+// SignNotifyEnabled reports whether newly completed daily sign results join
+// the success digest. Sign failures remain immediate and are not controlled by
+// this switch.
 func (c Config) SignNotifyEnabled() bool {
 	if strings.EqualFold(os.Getenv("QUARK_SIGN_NOTIFY"), "false") {
 		return false
@@ -118,4 +121,30 @@ func (c Config) SignNotifyEnabled() bool {
 		return true
 	}
 	return c.Truthy("QUARK_SIGN_NOTIFY")
+}
+
+// SuccessDigestInterval is the cadence of successful-change digests. The
+// default is ten minutes. A configured zero disables successful digests
+// without disabling immediate failures. Values are clamped to one day so a
+// malformed config cannot leave pending items indefinitely.
+func (c Config) SuccessDigestInterval() time.Duration {
+	raw := strings.TrimSpace(os.Getenv(SuccessDigestMinutesKey))
+	if raw == "" {
+		value, ok := c[SuccessDigestMinutesKey]
+		if !ok || value == nil {
+			return time.Duration(DefaultSuccessDigestMinutes) * time.Minute
+		}
+		raw = c.Str(SuccessDigestMinutesKey)
+	}
+	minutes, err := strconv.Atoi(raw)
+	if err != nil {
+		return time.Duration(DefaultSuccessDigestMinutes) * time.Minute
+	}
+	if minutes <= 0 {
+		return 0
+	}
+	if minutes > 24*60 {
+		minutes = 24 * 60
+	}
+	return time.Duration(minutes) * time.Minute
 }

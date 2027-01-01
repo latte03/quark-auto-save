@@ -8,14 +8,16 @@ import (
 	"time"
 )
 
-// Event-granularity alerts. push_config.events selects which of them are
-// pushed; the run summary switch (QUARK_RUN_NOTIFY) is separate and does not
-// depend on this list, and neither does the daily sign push.
+// Event-granularity alerts. push_config.events selects which of them may be
+// pushed; success outcomes are also gated by their feature switch and success
+// digest cadence. The structured delivery path still records disabled outcomes
+// so incident recovery is independent of notification preferences.
 const (
 	EventDownloadDone   = "download_done"
 	EventDownloadFailed = "download_failed"
 	EventDiskLow        = "disk_low"
 	EventTaskFailed     = "task_failed"
+	EventSignFailed     = "sign_failed"
 )
 
 // eventTitles are the push titles of the built-in events. A title is part of
@@ -127,6 +129,10 @@ type Emitter struct {
 	cfg    Config
 	events eventSet
 	seen   map[string]struct{}
+	// delivery routes accepted alerts to a higher-level policy, such as the
+	// success digest and incident tracker. A plain emitter keeps the legacy
+	// immediate/batched send path.
+	delivery DeliveryFunc
 
 	// Message merging. quiet and maxWait are fixed at construction; zero
 	// windows keep the immediate push of a plain emitter.
@@ -220,26 +226,43 @@ func (e *Emitter) Enabled(event string) bool {
 // with the other buffered pushes, so Emit returns nil; the event filter and
 // the dedup memory are still applied when Emit is called.
 func (e *Emitter) Emit(ctx context.Context, event, key, content string) []Result {
-	if e == nil || strings.TrimSpace(content) == "" {
+	return e.EmitAlert(ctx, Alert{Event: event, Key: key, Content: content})
+}
+
+// EmitAlert is Emit with structured routing metadata. The event filter and
+// dedup memory are applied before the legacy send path. A configured delivery
+// policy also observes disabled events, with Alert.Enabled false, so it can
+// clear or track incident state without sending a message.
+func (e *Emitter) EmitAlert(ctx context.Context, alert Alert) []Result {
+	if e == nil || (strings.TrimSpace(alert.Content) == "" && alert.Success == nil) {
 		return nil
 	}
-	cfg, ok := e.accept(event, key)
+	cfg, delivery, ok := e.accept(alert.Event, alert.Key)
 	if !ok {
 		return nil
 	}
-	title := EventTitle(event)
+	if delivery != nil {
+		alert.Content = strings.TrimSpace(alert.Content)
+		events, _ := cfg.resolveEvents()
+		alert.Enabled = events.has(alert.Event)
+		return delivery(ctx, alert, cfg)
+	}
+	if strings.TrimSpace(alert.Content) == "" {
+		return nil
+	}
+	title := EventTitle(alert.Event)
 	if title == "" {
 		title = TitlePrefix
 	}
 	if e.batching() {
-		e.enqueue(title, content)
+		e.enqueue(title, alert.Content)
 		return nil
 	}
 	sender := e.Sender
 	if sender == nil {
 		sender = New(nil)
 	}
-	return sender.Send(ctx, cfg, title, content)
+	return sender.Send(ctx, cfg, title, alert.Content)
 }
 
 // enqueue buffers one push and schedules the merge timer for the earliest
@@ -339,31 +362,50 @@ func (e *Emitter) sendBatch(ctx context.Context, cfg Config, items []BatchItem) 
 	return sender.Send(ctx, cfg, title, body)
 }
 
-// accept checks the event filter and records (event, key) in one critical
-// section, and returns the configuration the push must use. Recording before the
-// channel calls means two concurrent emits of one subject cannot both get
-// through.
-func (e *Emitter) accept(event, key string) (Config, bool) {
+// accept snapshots the configuration and delivery policy in one critical
+// section. Legacy sends enforce the event filter and dedup here. A structured
+// delivery policy also receives disabled events (with Enabled=false) so state
+// can clear, while enabled events still use the per-process dedup key before
+// reaching the durable policy.
+func (e *Emitter) accept(event, key string) (Config, DeliveryFunc, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.events.has(event) {
-		return nil, false
+	enabled := e.events.has(event)
+	if e.delivery != nil {
+		if !enabled {
+			return e.cfg, e.delivery, true
+		}
+		if !e.rememberLocked(event, key) {
+			return nil, nil, false
+		}
+		return e.cfg, e.delivery, true
 	}
-	if key != "" {
-		if e.seen == nil {
-			e.seen = map[string]struct{}{}
-		}
-		token := event + "\x00" + key
-		if _, ok := e.seen[token]; ok {
-			return nil, false
-		}
-		// The map only remembers what must not repeat; after a very long-lived
-		// process, dropping the oldest entries changes nothing because their
-		// batches are long gone.
-		if len(e.seen) >= 512 {
-			e.seen = map[string]struct{}{}
-		}
-		e.seen[token] = struct{}{}
+	if !enabled {
+		return nil, nil, false
 	}
-	return e.cfg, true
+	if !e.rememberLocked(event, key) {
+		return nil, nil, false
+	}
+	return e.cfg, nil, true
+}
+
+func (e *Emitter) rememberLocked(event, key string) bool {
+	if key == "" {
+		return true
+	}
+	if e.seen == nil {
+		e.seen = map[string]struct{}{}
+	}
+	token := event + "\x00" + key
+	if _, ok := e.seen[token]; ok {
+		return false
+	}
+	// The map only remembers what must not repeat; after a very long-lived
+	// process, dropping the oldest entries changes nothing because their
+	// batches are long gone.
+	if len(e.seen) >= 512 {
+		e.seen = map[string]struct{}{}
+	}
+	e.seen[token] = struct{}{}
+	return true
 }

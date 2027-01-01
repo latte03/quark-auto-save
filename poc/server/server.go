@@ -11,6 +11,7 @@ import (
 
 	"qas-poc/backup"
 	"qas-poc/mcp"
+	"qas-poc/notify"
 	"qas-poc/quark"
 )
 
@@ -41,6 +42,7 @@ type Server struct {
 	mcp             *mcp.Server
 	newClient       func(string) *quark.Client
 	downloads       *downloadQueue
+	notifications   *notify.DigestStore
 	runLogs         *runLogStore
 	watchState      *watchStateStore
 	watchIdentityMu sync.Mutex
@@ -106,6 +108,12 @@ func New(opts Options) (*Server, error) {
 		server.downloads.setSessionCookie(cookies[0])
 	}
 	server.downloads.setOnCookieRefreshed(server.persistCookie)
+	server.notifications = notify.NewDigestStore(
+		filepath.Join(dataDir, notificationStateFileName),
+		notify.New(server.alertWriter()),
+		store.Push,
+		logger.Printf,
+	)
 	// 事件告警：队列是进程级的，恢复自 downloads.json 的批次（下一行）可能在任何
 	// 任务运行之前就 prepare 失败（存储空间还没挂载），所以先挂上告警配置；
 	// run_exec 之后按当次配置重挂，只刷新同一个 emitter，不会出现两份各推一次。

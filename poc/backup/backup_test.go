@@ -124,6 +124,11 @@ func TestMeaningfulAndPristineUseOriginalSchema(t *testing.T) {
 	if !IsMeaningful(mustJSON(t, doc)) {
 		t.Fatal("enabled search source must be meaningful")
 	}
+	sourceSection["cloudsaver"].(map[string]any)["enable"] = false
+	doc["push_config"].(map[string]any)["SUCCESS_DIGEST_MINUTES"] = "0"
+	if !IsMeaningful(mustJSON(t, doc)) {
+		t.Fatal("explicitly disabled success digest must be meaningful")
+	}
 }
 
 func TestSnapshotRotationDedupAndCollision(t *testing.T) {

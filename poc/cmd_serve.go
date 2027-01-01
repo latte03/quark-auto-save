@@ -90,6 +90,7 @@ func cmdServe(args []string) {
 	// the last seconds: the queue writer coalesces its writes, so flush once more
 	// here before the process goes away.
 	instance.FlushDownloads()
+	instance.FlushNotifications()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fatalf("启动失败: %v", err)
 	}

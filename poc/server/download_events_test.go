@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log"
@@ -118,6 +119,21 @@ func newBatchedEventQueue(t *testing.T, events any, quiet, maxWait time.Duration
 	return queue, recorder
 }
 
+// newRoutedEventQueue uses the production delivery path: failures pass through
+// durable incident dedup, while download successes accumulate in one digest.
+func newRoutedEventQueue(t *testing.T, events any) (*downloadQueue, *eventRecorder, *notify.DigestStore) {
+	t.Helper()
+	recorder, encoded := eventChannel(t, events)
+	cfg := notify.Decode(encoded)
+	sender := notify.New(io.Discard)
+	store := notify.NewDigestStore("", sender, func() notify.Config { return cfg }, nil)
+	t.Cleanup(store.Close)
+	queue := &downloadQueue{jobs: map[string]*downloadJob{}, logger: log.New(io.Discard, "", 0)}
+	queue.bindAlerts(sender, cfg)
+	queue.alertEmitter().SetDelivery(store.DeliverAlert)
+	return queue, recorder, store
+}
+
 // TestBatchedEventsMergeIntoOneMessage pins the merging behavior: two batches
 // finishing inside the window arrive as one push carrying both bodies.
 func TestBatchedEventsMergeIntoOneMessage(t *testing.T) {
@@ -140,9 +156,10 @@ func TestBatchedEventsMergeIntoOneMessage(t *testing.T) {
 	}
 }
 
-// TestBatchedDiskLowMergesWithDownloadFailed keeps both events of a full-disk
-// failure in one merged message instead of pushing twice.
-func TestBatchedDiskLowMergesWithDownloadFailed(t *testing.T) {
+// TestBatchedDiskLowSuppressesRedundantDownloadFailed keeps one actionable
+// root-cause alert for a full-disk failure instead of also reporting the
+// derived download_failed event.
+func TestBatchedDiskLowSuppressesRedundantDownloadFailed(t *testing.T) {
 	queue, recorder := newBatchedEventQueue(t, nil, 40*time.Millisecond, time.Second)
 	job := &downloadJob{ID: "dl-merge-low", TaskName: "磁盘测试", Root: t.TempDir()}
 	job.fail(ensureFreeSpace(job.Root, 1<<20))
@@ -151,12 +168,194 @@ func TestBatchedDiskLowMergesWithDownloadFailed(t *testing.T) {
 	recorder.waitHit(t)
 	recorder.expectNoMore(t)
 	titles, bodies := recorder.seen()
-	want := notify.TitlePrefix + "磁盘空间不足、下载失败"
+	want := notify.TitlePrefix + "磁盘空间不足"
 	if len(titles) != 1 || titles[0] != want {
 		t.Fatalf("titles = %v, want [%q]", titles, want)
 	}
-	if !strings.Contains(bodies[0], "—— 磁盘空间不足 ——") || !strings.Contains(bodies[0], "—— 下载失败 ——") {
-		t.Fatalf("合并正文缺少分节：%q", bodies[0])
+	if !strings.Contains(bodies[0], "可用空间不足") || strings.Contains(bodies[0], "下载失败") {
+		t.Fatalf("根因告警正文不正确：%q", bodies[0])
+	}
+}
+
+func TestRoutedDownloadSuccessesShareOneDigest(t *testing.T) {
+	queue, recorder, store := newRoutedEventQueue(t, nil)
+	root := t.TempDir()
+	first := &downloadJob{ID: "dl-digest-1", TaskName: "第一批", Root: root}
+	first.status, first.done, first.bytes = "done", 2, 1<<20
+	second := &downloadJob{ID: "dl-digest-2", TaskName: "第二批", Root: root}
+	second.status, second.done, second.bytes = "done", 3, 2<<20
+	queue.finishJob(first, "done")
+	queue.finishJob(second, "done")
+
+	if titles, _ := recorder.seen(); len(titles) != 0 {
+		t.Fatalf("download success was pushed immediately: %v", titles)
+	}
+	results := store.Flush(context.Background())
+	if len(results) != 1 || results[0].Err != nil {
+		t.Fatalf("digest results = %+v", results)
+	}
+	titles, bodies := recorder.seen()
+	if len(titles) != 1 || !strings.Contains(titles[0], "成功摘要") {
+		t.Fatalf("titles = %v", titles)
+	}
+	if !strings.Contains(bodies[0], "下载（2 个批次，完成 5 个文件，3.0 MB）") {
+		t.Fatalf("download digest not aggregated:\n%s", bodies[0])
+	}
+	if !strings.Contains(bodies[0], "第一批") || !strings.Contains(bodies[0], "第二批") {
+		t.Fatalf("download digest lost task identity:\n%s", bodies[0])
+	}
+}
+
+func TestRoutedDownloadRecoveryIsPerTask(t *testing.T) {
+	queue, recorder, store := newRoutedEventQueue(t, nil)
+	root := t.TempDir()
+
+	failedA := &downloadJob{ID: "dl-A-1", TaskName: "任务A", Root: root}
+	failedA.fail("网络中断")
+	queue.raiseEvent(failedA, "failed")
+	if titles, _ := recorder.seen(); len(titles) != 1 {
+		t.Fatalf("task A failure titles = %v", titles)
+	}
+
+	doneB := &downloadJob{ID: "dl-B-1", TaskName: "任务B", Root: root}
+	doneB.status, doneB.done = "done", 1
+	queue.finishJob(doneB, "done")
+	store.Flush(context.Background())
+	titles, bodies := recorder.seen()
+	if len(titles) != 2 || strings.Contains(bodies[1], "已恢复") {
+		t.Fatalf("task B falsely recovered task A: %v / %q", titles, bodies)
+	}
+
+	failedAgain := &downloadJob{ID: "dl-A-2", TaskName: "任务A", Root: root}
+	failedAgain.fail("网络中断")
+	queue.raiseEvent(failedAgain, "failed")
+	if titles, _ := recorder.seen(); len(titles) != 2 {
+		t.Fatalf("still-active task A failure repeated: %v", titles)
+	}
+
+	doneA := &downloadJob{ID: "dl-A-3", TaskName: "任务A", Root: root}
+	doneA.status, doneA.done = "done", 1
+	queue.finishJob(doneA, "done")
+	store.Flush(context.Background())
+	titles, bodies = recorder.seen()
+	if len(titles) != 3 || !strings.Contains(bodies[2], "已恢复（1 项）") ||
+		!strings.Contains(bodies[2], "任务A") {
+		t.Fatalf("task A recovery missing: %v / %q", titles, bodies)
+	}
+}
+
+func TestRoutedDownloadSuccessCannotClearTaskSaveFailure(t *testing.T) {
+	queue, recorder, store := newRoutedEventQueue(t, nil)
+	root := t.TempDir()
+	if results := store.RecordFailure(
+		notify.EventTaskFailed, "task:任务A", "分享失效", "任务A", "任务：任务A\n原因：分享失效",
+	); len(results) != 1 {
+		t.Fatalf("task failure = %+v", results)
+	}
+	done := &downloadJob{ID: "dl-old-files", TaskName: "任务A", Root: root}
+	done.status, done.done = "done", 1
+	queue.finishJob(done, "done")
+	store.Flush(context.Background())
+	titles, bodies := recorder.seen()
+	if len(titles) != 2 || strings.Contains(bodies[1], "已恢复") {
+		t.Fatalf("old-file download falsely cleared save failure: %v / %q", titles, bodies)
+	}
+	if results := store.RecordFailure(
+		notify.EventTaskFailed, "task:任务A", "分享失效", "任务A", "任务：任务A\n原因：分享失效",
+	); results != nil {
+		t.Fatalf("still-active save failure repeated: %+v", results)
+	}
+}
+
+func TestRoutedDiskLowIgnoresChangingSpaceNumbers(t *testing.T) {
+	queue, recorder, _ := newRoutedEventQueue(t, nil)
+	root := t.TempDir()
+	first := &downloadJob{ID: "dl-low-a", TaskName: "任务A", Root: root}
+	first.fail("可用空间不足：剩余 1 GB，至少需要预留 2 GB")
+	queue.raiseEvent(first, "failed")
+	second := &downloadJob{ID: "dl-low-b", TaskName: "任务B", Root: root}
+	second.fail("可用空间不足：剩余 512 MB，至少需要预留 2 GB")
+	queue.raiseEvent(second, "failed")
+	titles, _ := recorder.seen()
+	if len(titles) != 1 || !strings.Contains(titles[0], "磁盘空间不足") {
+		t.Fatalf("changing free-space numbers repeated disk alert: %v", titles)
+	}
+}
+
+func TestDownloadFailureFingerprintIgnoresFileName(t *testing.T) {
+	cases := []struct {
+		first  string
+		second string
+		want   string
+	}{
+		{"Show/E01.mkv: HTTP 503 Service Unavailable", "Show/E02.mkv: HTTP 503 Service Unavailable", "http_503"},
+		{"E01.mkv: no space left on device", "E02.mkv: no space left on device", "disk_write_no_space"},
+		{"Show/E01.mkv: custom upstream failure", "Show/E02.mkv: custom upstream failure", "custom upstream failure"},
+	}
+	for _, tc := range cases {
+		first := downloadFailureFingerprint(tc.first)
+		second := downloadFailureFingerprint(tc.second)
+		if first != tc.want || second != tc.want {
+			t.Errorf("fingerprints = %q / %q, want %q", first, second, tc.want)
+		}
+	}
+}
+
+func TestRoutedDownloadFailureDedupsAndRecoveryEntersDigest(t *testing.T) {
+	queue, recorder, store := newRoutedEventQueue(t, nil)
+	root := t.TempDir()
+	first := &downloadJob{ID: "dl-fail-1", TaskName: "任务A", Root: root}
+	first.fail("网络中断")
+	queue.raiseEvent(first, "failed")
+	second := &downloadJob{ID: "dl-fail-2", TaskName: "任务A", Root: root}
+	second.fail("网络中断")
+	queue.raiseEvent(second, "failed")
+	if titles, _ := recorder.seen(); len(titles) != 1 {
+		t.Fatalf("same root cause pushed %d times: %v", len(titles), titles)
+	}
+
+	done := &downloadJob{ID: "dl-recovered", TaskName: "任务A", Root: root}
+	// 文件已存在时 done=0；虽然没有新的成功项，但成功完成本身应清除故障事故。
+	done.status, done.done = "done", 0
+	queue.finishJob(done, "done")
+	store.Flush(context.Background())
+	titles, bodies := recorder.seen()
+	if len(titles) != 2 || !strings.Contains(titles[1], "成功摘要") {
+		t.Fatalf("titles = %v", titles)
+	}
+	if !strings.Contains(bodies[1], "已恢复（1 项）") || !strings.Contains(bodies[1], "下载失败") {
+		t.Fatalf("recovery missing from digest:\n%s", bodies[1])
+	}
+	if strings.Contains(bodies[1], "下载（") {
+		t.Fatalf("no-change retry entered the success section:\n%s", bodies[1])
+	}
+}
+
+func TestRoutedDiskLowRecoversWithStorageTarget(t *testing.T) {
+	queue, recorder, store := newRoutedEventQueue(t, nil)
+	root := t.TempDir()
+	first := &downloadJob{ID: "dl-low-1", TaskName: "任务A", Root: root}
+	first.fail(ensureFreeSpace(root, 1<<20))
+	queue.raiseEvent(first, "failed")
+	if titles, _ := recorder.seen(); len(titles) != 1 || !strings.Contains(titles[0], "磁盘空间不足") {
+		t.Fatalf("disk_low titles = %v", titles)
+	}
+
+	done := &downloadJob{ID: "dl-low-recovered", TaskName: "任务A", Root: root}
+	done.status, done.done = "done", 1
+	queue.finishJob(done, "done")
+	store.Flush(context.Background())
+	titles, bodies := recorder.seen()
+	if len(titles) != 2 || !strings.Contains(bodies[1], "已恢复（1 项）") {
+		t.Fatalf("disk_low recovery missing: %v / %q", titles, bodies)
+	}
+
+	again := &downloadJob{ID: "dl-low-2", TaskName: "任务A", Root: root}
+	again.fail(ensureFreeSpace(root, 1<<20))
+	queue.raiseEvent(again, "failed")
+	titles, _ = recorder.seen()
+	if len(titles) != 3 || !strings.Contains(titles[2], "磁盘空间不足") {
+		t.Fatalf("new disk_low after recovery was suppressed: %v", titles)
 	}
 }
 
@@ -184,10 +383,10 @@ func TestFailedBatchAlertsDiskLowOnce(t *testing.T) {
 		queue.raiseEvent(job, "failed")
 	}
 	titles, bodies := recorder.seen()
-	if len(titles) != 2 {
+	if len(titles) != 1 {
 		t.Fatalf("titles = %v", titles)
 	}
-	if titles[0] != notify.EventTitle(notify.EventDiskLow) || titles[1] != notify.EventTitle(notify.EventDownloadFailed) {
+	if titles[0] != notify.EventTitle(notify.EventDiskLow) {
 		t.Fatalf("titles = %v", titles)
 	}
 	if !strings.Contains(bodies[0], "可用空间不足") {

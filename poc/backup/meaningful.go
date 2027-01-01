@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"qas-poc/notify"
 	"qas-poc/plugins"
 	"qas-poc/quark"
 	"qas-poc/source"
@@ -233,7 +234,7 @@ func pushMeaningful(raw json.RawMessage) bool {
 			}
 			continue
 		}
-		if key == "QUARK_RUN_NOTIFY" || key == "QUARK_SIGN_NOTIFY" {
+		if key == "QUARK_RUN_NOTIFY" || key == "QUARK_SIGN_NOTIFY" || key == notify.SuccessDigestMinutesKey {
 			return true
 		}
 		if rawValueMeaningful(value) {

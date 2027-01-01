@@ -42,6 +42,10 @@ func TestDoSaveTaskBansInvalidShare(t *testing.T) {
 	if !strings.Contains(out.String(), "❌《测试》：分享已失效") {
 		t.Fatalf("missing failure notice:\n%s", out.String())
 	}
+	if len(runner.Notices) != 1 || runner.Notices[0].Kind != NoticeSaveFailed ||
+		runner.Notices[0].TaskName != "测试" || runner.Notices[0].Reason != "分享已失效" {
+		t.Fatalf("structured failure notice = %#v", runner.Notices)
+	}
 }
 
 func TestDoSaveTaskSkipsOnNetworkError(t *testing.T) {
@@ -56,6 +60,27 @@ func TestDoSaveTaskSkipsOnNetworkError(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "跳过任务：网络异常") {
 		t.Fatalf("missing skip log:\n%s", out.String())
+	}
+	if len(runner.Notices) != 1 || runner.Notices[0].Kind != NoticeSaveSkipped ||
+		!strings.Contains(runner.Notices[0].Reason, "网络异常") {
+		t.Fatalf("structured skip notice = %#v", runner.Notices)
+	}
+}
+
+func TestDoSaveTaskReportsExistingBanAsSkipped(t *testing.T) {
+	runner, out := newFakeRunner(&fakeAPI{})
+	task := newPipelineTask("/tv")
+	task.ShareURLBan = "分享已失效"
+	tree, err := runner.DoSaveTask(task)
+	if err != nil || tree != nil {
+		t.Fatalf("tree=%v err=%v", tree, err)
+	}
+	if !strings.Contains(out.String(), "《测试》：分享已失效") {
+		t.Fatalf("missing persisted ban log:\n%s", out.String())
+	}
+	if len(runner.Notices) != 1 || runner.Notices[0].Kind != NoticeSaveSkipped ||
+		runner.Notices[0].Reason != "分享已失效" {
+		t.Fatalf("structured skipped ban = %#v", runner.Notices)
 	}
 }
 
@@ -477,6 +502,10 @@ func TestResaveReplacesExistingFile(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "重存：删除 剧集.S01E02.mkv（旧 old-2）") {
 		t.Fatalf("missing resave log:\n%s", out.String())
+	}
+	if len(runner.Notices) != 1 || runner.Notices[0].Kind != NoticeSaveSuccess ||
+		runner.Notices[0].Count != 1 || len(runner.Notices[0].Items) != 1 {
+		t.Fatalf("structured success notice = %#v", runner.Notices)
 	}
 }
 

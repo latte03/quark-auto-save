@@ -66,6 +66,7 @@ var pushKeyKinds = map[string]string{
 	"WXPUSHER_APP_TOKEN": fieldSecret, "WXPUSHER_TOPIC_IDS": fieldSafe,
 	"WXPUSHER_UIDS":     fieldSafe,
 	"QUARK_SIGN_NOTIFY": fieldSafe, "QUARK_RUN_NOTIFY": fieldSafe,
+	notify.SuccessDigestMinutesKey: fieldSafe,
 }
 
 var pluginFieldKinds = map[string]string{

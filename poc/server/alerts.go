@@ -2,18 +2,22 @@ package server
 
 import (
 	"io"
+	"path/filepath"
 
 	"qas-poc/notify"
 )
 
-// The event batcher merges pushes that arrive close together into one message:
-// the download batches of a run usually finish within seconds of each other,
-// and a full-storage failure raises disk_low plus download_failed at once.
-// Variables rather than constants so tests can shrink the windows.
+// The event batcher remains the fallback for plain emitters and tests. The
+// console installs a structured delivery policy, so failures enter durable
+// incident tracking and successes enter the periodic digest instead. A
+// full-storage failure emits only the disk_low root cause, never the derived
+// download_failed event. Variables let tests shrink the legacy batch windows.
 var (
 	notifyBatchQuiet   = notify.DefaultBatchQuiet
 	notifyBatchMaxWait = notify.DefaultBatchMaxWait
 )
+
+const notificationStateFileName = "notification_state.json"
 
 // attachEventAlerts binds the download queue to the event alerts of the push
 // configuration the console has right now.
@@ -33,7 +37,11 @@ func (s *Server) attachEventAlerts() *notify.Emitter {
 		return nil
 	}
 	s.downloads.bindAlerts(notify.New(s.alertWriter()), s.store.Push())
-	return s.downloads.alertEmitter()
+	emitter := s.downloads.alertEmitter()
+	if s.notifications != nil {
+		emitter.SetDelivery(s.notifications.DeliverAlert)
+	}
+	return emitter
 }
 
 // alertWriter is where the event pushes log to. A batch can finish long after
@@ -44,4 +52,21 @@ func (s *Server) alertWriter() io.Writer {
 		return io.Discard
 	}
 	return s.logger.Writer()
+}
+
+// FlushNotifications stores the current digest and incident state. Pending
+// success items are intentionally not sent early during shutdown.
+func (s *Server) FlushNotifications() {
+	if s == nil || s.notifications == nil {
+		return
+	}
+	s.notifications.Close()
+}
+
+// notificationStatePath exposes the persisted location for diagnostics/tests.
+func (s *Server) notificationStatePath() string {
+	if s == nil || s.dataDir == "" {
+		return ""
+	}
+	return filepath.Join(s.dataDir, notificationStateFileName)
 }
